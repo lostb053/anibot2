@@ -229,6 +229,15 @@ function mediaCard(m) {
     h("div", { class: "t" }, title(m.title)),
     h("div", { class: "s" }, sub));
 }
+// Total episodes/chapters, or for an airing anime with no final count, the episodes aired so far.
+function progressCap(m, current) {
+  const total = m.episodes || m.chapters || null;
+  const next = m.type === "ANIME" && !total && m.nextAiringEpisode && m.nextAiringEpisode.episode;
+  const aired = next ? next - 1 : null;
+  const limit = total || (aired == null ? null : Math.max(aired, current || 0));
+  const label = (p) => total ? `${p} / ${total}` : aired != null ? `${p} / ? (${aired} aired)` : String(p);
+  return { total, aired, limit, label };
+}
 function miniCard(img, name, sub, onclick) {
   return h("button", { class: "mini", onclick }, h("img", { src: img, loading: "lazy", alt: "" }),
     h("div", { class: "t" }, name), sub && h("div", { class: "s" }, sub));
@@ -464,12 +473,12 @@ function listEditor(m) {
       return;
     }
     const entry = m.mediaListEntry || {};
-    const total = m.episodes || m.chapters || null;
+    const cap = progressCap(m, entry.progress);
     const draft = { status: entry.status || "", progress: entry.progress || 0, score: entry.score || 0 };
     const progressText = h("span");
     const scoreText = h("span");
     const paint = () => {
-      progressText.textContent = total ? `${draft.progress} / ${total}` : String(draft.progress);
+      progressText.textContent = cap.label(draft.progress);
       scoreText.textContent = draft.score ? draft.score.toFixed(1) : "–";
     };
     const step = (key, delta, max) => () => {
@@ -497,8 +506,8 @@ function listEditor(m) {
       h("div", { class: "field", style: "margin-top:0" }, h("label", {}, "Status"), statusSel),
       h("div", { class: "row field" },
         h("div", { class: "grow" }, h("label", { class: "hint" }, m.type === "MANGA" ? "Chapters" : "Episodes"),
-          h("div", { class: "stepper" }, h("button", { onclick: step("progress", -1, total || 1e5) }, "−"), progressText,
-            h("button", { onclick: step("progress", 1, total || 1e5) }, "+"))),
+          h("div", { class: "stepper" }, h("button", { onclick: step("progress", -1, cap.limit ?? 1e5) }, "−"), progressText,
+            h("button", { onclick: step("progress", 1, cap.limit ?? 1e5) }, "+"))),
         h("div", { class: "grow" }, h("label", { class: "hint" }, "Score"),
           h("div", { class: "stepper" }, h("button", { onclick: step("score", -0.5, 10) }, "−"), scoreText,
             h("button", { onclick: step("score", 0.5, 10) }, "+")))),
@@ -612,14 +621,15 @@ function renderList(view) {
       if (!entries.length) { body.append(h("div", { class: "empty" }, "Nothing here yet.")); return; }
       for (const e of entries) {
         const m = e.media;
-        const total = m.episodes || m.chapters;
+        const cap = progressCap(m, e.progress);
+        const total = cap.total;
         const prog = h("span", { class: "hint" });
-        const paint = () => (prog.textContent = `${e.progress || 0}${total ? " / " + total : ""}` + (e.score ? ` · ★ ${e.score}` : ""));
+        const paint = () => (prog.textContent = cap.label(e.progress || 0) + (e.score ? ` · ★ ${e.score}` : ""));
         paint();
         const plus = (L.status === "CURRENT" || L.status === "REPEATING") && h("button", { class: "btn ghost", onclick: async (ev) => {
           ev.stopPropagation(); haptic();
           const next = (e.progress || 0) + 1;
-          if (total && next > total) return;
+          if (cap.limit != null && next > cap.limit) { toast(cap.total ? "Already finished" : "No newer episode has aired yet"); return; }
           plus.disabled = true;
           try {
             const body = { mediaId: m.id, progress: next };

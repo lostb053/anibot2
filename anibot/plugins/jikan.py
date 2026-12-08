@@ -7,7 +7,7 @@ import aiohttp
 from pyrogram import Client, filters
 from pyrogram.enums import ParseMode
 from pyrogram.errors import MessageNotModified
-from pyrogram.types import CallbackQuery, Message
+from pyrogram.types import CallbackQuery, LinkPreviewOptions, Message
 
 from .. import BOT_NAME, TRIGGERS, anibot
 from ..utils.data_parser import get_scheduled
@@ -46,7 +46,10 @@ async def get_scheduled_cmd(client: Client, message: Message):
     buttons = get_btns("SCHEDULED", result=[weekday_idx], user=user_id)
     with suppress(MessageNotModified):
         await status_msg.edit_text(
-            truncate_text(schedule_text), reply_markup=buttons, parse_mode=ParseMode.HTML
+            truncate_text(schedule_text),
+            reply_markup=buttons,
+            parse_mode=ParseMode.HTML,
+            link_preview_options=LinkPreviewOptions(is_disabled=True),
         )
 
 
@@ -77,6 +80,9 @@ async def schedule_cb(client: Client, cq: CallbackQuery):
     buttons = get_btns("SCHEDULED", result=[day_idx], user=user_id)
     with suppress(MessageNotModified):
         await cq.edit_message_text(
-            truncate_text(schedule_text), reply_markup=buttons, parse_mode=ParseMode.HTML
+            truncate_text(schedule_text),
+            reply_markup=buttons,
+            parse_mode=ParseMode.HTML,
+            link_preview_options=LinkPreviewOptions(is_disabled=True),
         )
     await cq.answer()

@@ -303,14 +303,37 @@ async def get_media_progress(
     raw_total = media.get("episodes") if normalized_type == "ANIME" else media.get("chapters")
     total = raw_total if (isinstance(raw_total, int) and raw_total > 0) else None
     title = _pick_title(media.get("title"), prefer_english=True)
+    progress = int(list_entry.get("progress") or 0)
     return {
         "id": media["id"],
         "type": media.get("type") or normalized_type,
         "title": title,
         "total": total,
-        "progress": int(list_entry.get("progress") or 0),
+        "aired": _aired_episodes(media, normalized_type, total),
+        "progress": progress,
         "status": list_entry.get("status"),
     }
+
+
+def _aired_episodes(media: dict, media_type: str, total: int | None) -> int | None:
+    """Episodes released so far, for an airing anime whose final count is unknown."""
+    if media_type != "ANIME" or total is not None:
+        return None
+    next_ep = (media.get("nextAiringEpisode") or {}).get("episode")
+    # Before episode 1 airs there is nothing to cap against, so leave progress unbounded.
+    if isinstance(next_ep, int) and next_ep > 1:
+        return next_ep - 1
+    return None
+
+
+def progress_limit(info: dict) -> int | None:
+    """Highest progress allowed: the total, else episodes aired so far (never below current)."""
+    if info.get("total"):
+        return info["total"]
+    aired = info.get("aired")
+    if aired is None:
+        return None
+    return max(aired, int(info.get("progress") or 0))
 
 
 async def update_media_progress(
@@ -326,8 +349,9 @@ async def update_media_progress(
 
     total = info["total"]
     clamped = max(0, int(progress))
-    if total is not None and total > 0:
-        clamped = min(total, clamped)
+    limit = progress_limit(info)
+    if limit is not None:
+        clamped = min(limit, clamped)
 
     new_status = info["status"]
     if total is not None and total > 0 and clamped >= total:

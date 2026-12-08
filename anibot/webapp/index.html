@@ -269,15 +269,20 @@ function activeFilterCount(f) {
 
 async function runSearch(reset) {
   const d = state.discover;
-  if (reset) { d.page = 1; d.items = []; }
-  const body = Object.assign({ type: d.type, page: d.page }, d.filters);
+  if (reset) { d.page = 0; d.items = []; }
+  // The page only advances once its results land, so a re-rendered "Load more" can't skip one.
+  const page = d.page + 1;
+  const body = Object.assign({ type: d.type, page }, d.filters);
   if (d.search) body.search = d.search;
   if (!d.search && !body.sort && !activeFilterCount(d.filters)) body.sort = "TRENDING_DESC";
   const seq = ++state.searchSeq;
+  d.loading = !reset;
   let res;
   try { res = await api("search", body); }
-  catch (err) { if (seq !== state.searchSeq) return false; throw err; }  // an outdated failure changes nothing
+  catch (err) { if (seq !== state.searchSeq) return false; d.loading = false; throw err; }  // an outdated failure changes nothing
+  d.loading = false;
   if (seq !== state.searchSeq) return false;
+  d.page = page;
   d.items = d.items.concat(res.items);
   d.hasNext = res.hasNextPage;
   d.loaded = true;
@@ -312,13 +317,14 @@ function renderDiscover(view) {
     if (!d.items.length) { results.append(h("div", { class: "empty" }, "Nothing matches. Try fewer filters.")); return; }
     results.append(h("div", { class: "grid" }, d.items.map(mediaCard)));
     if (d.hasNext) {
-      const more = h("button", { class: "btn ghost", style: "width:100%;margin-top:16px", onclick: async () => {
-        more.disabled = true; d.page += 1;
-        try { if (await runSearch(false)) paint(); } catch (err) { toast(err.message); more.disabled = false; d.page -= 1; }
+      const more = h("button", { class: "btn ghost", style: "width:100%;margin-top:16px", disabled: !!d.loading, onclick: async () => {
+        more.disabled = true;
+        try { if (await runSearch(false)) d.repaint(); } catch (err) { toast(err.message); more.disabled = false; }
       } }, "Load more");
       results.append(more);
     }
   }
+  d.repaint = paint;  // a page that lands after a re-render paints the current view
   view.append(h("div", { class: "page" }, h("div", { class: "row" }, h("div", { class: "grow" }, input), filterBtn), seg, results));
   if (d.loaded) paint(); else refresh();
 }

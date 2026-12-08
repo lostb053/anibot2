@@ -11,6 +11,7 @@ import re
 import secrets
 import time
 from datetime import datetime, timezone
+from itertools import islice
 from typing import Any
 
 import aiohttp
@@ -2885,7 +2886,7 @@ def _media_inline_article(item: dict, media_type: str, bot_handle: str) -> Inlin
     fmt = item.get("format") or "N/A"
     status = item.get("status") or "N/A"
     score = f"{item['averageScore']}%" if item.get("averageScore") is not None else "N/A"
-    genres = ", ".join((item.get("genres") or [])[:5])
+    genres = ", ".join(islice(item.get("genres") or (), 5))
     synopsis = _clean_inline_text(item.get("description"), max_length=350)
     banner_url = f"https://img.anili.st/media/{media_id}"
     thumb_url = (item.get("coverImage") or {}).get("large") or banner_url

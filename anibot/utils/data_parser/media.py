@@ -53,13 +53,18 @@ def _cast_list(media_data: dict[str, Any]) -> tuple[str, dict[str, Any]]:
     return "\n".join(char_lines), page_info
 
 
-def _related_series(media_data: dict[str, Any]) -> str:
-    """Format a media's relations as "• Title (TYPE) `RELATION`" lines."""
+def _related_series(media_data: dict[str, Any], sfw: bool = False) -> str:
+    """Format a media's relations as "• Title (TYPE) `RELATION`" lines.
+
+    With sfw enabled, relations not explicitly marked non-adult are left out.
+    """
     relation_lines: list[str] = []
     for edge in ((media_data.get("relations") or {}).get("edges")) or []:
         if not isinstance(edge, dict):
             continue
         node = edge.get("node") or {}
+        if sfw and node.get("isAdult") is not False:
+            continue
         rel_title = _pick_title(node.get("title"))
         rel_media_type = node.get("type") or "UNKNOWN"
         rel_kind = edge.get("relationType") or "RELATED"
@@ -114,7 +119,7 @@ async def get_additional_info(
         cast_text, page_info = _cast_list(entity_data)
         return media_pic, cast_text, page_info
 
-    return media_pic, _related_series(entity_data)
+    return media_pic, _related_series(entity_data, sfw=sfw)
 
 
 def _extract_relations(

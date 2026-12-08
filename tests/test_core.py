@@ -1078,6 +1078,20 @@ class TestNewAniListFeatures(unittest.TestCase):
                         edit.assert_not_awaited()
                         self.assertTrue(cq.answer.await_args.kwargs["show_alert"])
 
+    def test_relations_drop_adult_and_unrated_titles_in_filtered_groups(self):
+        media = {"isAdult": False, "relations": {"edges": [
+            {"node": {"title": {"romaji": "Safe"}, "type": "ANIME", "isAdult": False}, "relationType": "SEQUEL"},
+            {"node": {"title": {"romaji": "Adult"}, "type": "ANIME", "isAdult": True}, "relationType": "SPIN_OFF"},
+            {"node": {"title": {"romaji": "Unrated"}, "type": "MANGA"}, "relationType": "SOURCE"},
+        ]}}
+        with self._query({"data": {"Media": media}}) as query:
+            _, filtered = _drive(self.dp.get_additional_info(1, "ANI", "ls", sfw=True))
+            _, unfiltered = _drive(self.dp.get_additional_info(1, "ANI", "ls"))
+        self.assertRegex(query.await_args.args[0], r"type\s+isAdult\s+}")
+        self.assertEqual(filtered, "• Safe (ANIME) `SEQUEL`\n")
+        for title in ("Safe", "Adult", "Unrated"):
+            self.assertIn(title, unfiltered)
+
     def test_watch_links_lists_enabled_streaming_sites_once(self):
         links = [
             {"site": "Crunchyroll", "url": "https://cr/x", "type": "STREAMING", "language": "English"},

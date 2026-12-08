@@ -171,6 +171,7 @@ query ($id: Int) {
                         romaji
                     }
                     type
+                    isAdult
                 }
                 relationType
             }

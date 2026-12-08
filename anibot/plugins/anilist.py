@@ -39,6 +39,7 @@ from pyrogram.types import (
 
 from .. import (
     ANILIST_CLIENT,
+    ANILIST_PIN_REDIRECT_URL,
     ANILIST_REDIRECT_URL,
     ANILIST_SECRET,
     BOT_NAME,
@@ -946,8 +947,14 @@ async def auth_link_cmd(client: Client, message: Message):
             "&response_type=code"
             f"&state={oauth_state}"
         )
+        text = "Click the below button to authorize yourself"
+        if ANILIST_REDIRECT_URL == ANILIST_PIN_REDIRECT_URL:
+            text += (
+                "\n\nAniList will then show you a code. Copy it and send it here as "
+                f"<code>{html.escape(TRIGGERS[0])}code your-code</code>."
+            )
         await message.reply_text(
-            text="Click the below button to authorize yourself",
+            text=text,
             reply_markup=InlineKeyboardMarkup(
                 [[InlineKeyboardButton(text="Authorize", url=oauth_url)]]
             ),

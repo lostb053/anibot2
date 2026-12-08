@@ -364,7 +364,18 @@ class TestCoreRuntimeConfig(unittest.TestCase):
     def test_empty_env_overrides_fall_back_to_defaults(self):
         _, triggers, redirect = self._reload_anibot(TRIGGERS="", ANILIST_REDIRECT_URL="")
         self.assertEqual(triggers, ["/", "!"])
-        self.assertTrue(redirect.startswith("https://"))
+        self.assertEqual(redirect, "https://anilist.co/api/v2/oauth/pin")
+        self.assertEqual(self._reload_anibot(ANILIST_REDIRECT_URL="https://me.example/anilist")[2],
+                         "https://me.example/anilist")
+
+    def test_webapp_url_never_derives_from_the_pin_page(self):
+        import anibot
+
+        with mock.patch.dict(os.environ, {"WEBAPP_URL": ""}):
+            for redirect, expected in (("", ""), ("https://anilist.co/api/v2/oauth/pin", ""),
+                                       ("https://me.example/anilist", "https://me.example/app")):
+                with self.subTest(redirect=redirect), mock.patch.dict(os.environ, {"ANILIST_REDIRECT_URL": redirect}):
+                    self.assertEqual(anibot._default_webapp_url(), expected)
 
     def test_invalid_integer_env_raises_clear_error(self):
         import anibot
@@ -855,6 +866,50 @@ class TestOAuthCodeExchange(unittest.TestCase):
                     self.message.reply_text.await_args.args[0],
                     "Please /logout first to connect a different account with /auth",
                 )
+
+    @async_test
+    async def test_auth_cmd_explains_code_step_for_pin_redirect(self):
+        self.message.chat.id = 4242
+        for redirect, mentions_code in (("https://anilist.co/api/v2/oauth/pin", True), ("https://me.example/anilist", False)):
+            self.message.reset_mock()
+            with self.subTest(redirect=redirect), \
+                    mock.patch.object(self.anilist, "ANILIST_REDIRECT_URL", redirect), \
+                    mock.patch.object(self.anilist, "TRIGGERS", ["/"]), \
+                    mock.patch.object(self.anilist, "_is_user_authorized", mock.AsyncMock(return_value=False)), \
+                    mock.patch.object(self.anilist, "create_oauth_state", mock.AsyncMock(return_value="st")):
+                await self.anilist.auth_link_cmd.__wrapped__(None, self.message)
+                self.assertEqual("/code" in self.message.reply_text.await_args.kwargs["text"], mentions_code)
+        with mock.patch.object(self.anilist, "ANILIST_REDIRECT_URL", "https://anilist.co/api/v2/oauth/pin"), \
+                mock.patch.object(self.anilist, "TRIGGERS", ["!"]), \
+                mock.patch.object(self.anilist, "_is_user_authorized", mock.AsyncMock(return_value=False)), \
+                mock.patch.object(self.anilist, "create_oauth_state", mock.AsyncMock(return_value="st")):
+            await self.anilist.auth_link_cmd.__wrapped__(None, self.message)
+            self.assertIn("!code your-code", self.message.reply_text.await_args.kwargs["text"])
+
+    @async_test
+    async def test_code_errors_stay_redacted_with_overlapping_prefixes(self):
+        from pyrogram.enums import ChatType
+
+        from anibot.utils import helper
+
+        async def man_code_cmd(client, message):
+            raise RuntimeError("boom")
+
+        self.message.text = "/code example-pin"
+        self.message.caption = None
+        self.message.chat.type = ChatType.PRIVATE
+        with mock.patch.object(helper, "TRIGGERS", ["/", "/c"]), \
+                mock.patch.object(helper, "is_user_ignored", mock.AsyncMock(return_value=False)), \
+                mock.patch.object(helper, "_record_spam_and_check_ban", mock.AsyncMock(return_value=None)), \
+                mock.patch.object(helper, "clog", mock.AsyncMock()) as clog:
+            self.assertEqual(helper._extract_raw_cmd(self.message.text), "ode")
+            await helper.control_user(man_code_cmd)(None, self.message)
+        clog.assert_awaited_once()
+        report = clog.await_args
+        self.assertIn("/code [redacted]", report.args[1])
+        self.assertIn("RuntimeError", report.args[1])
+        self.assertNotIn("example-pin", repr(report))
+        self.assertIsNone(report.kwargs["msg"])
 
     @async_test
     async def test_manual_code_rejects_callback_code_of_another_user(self):

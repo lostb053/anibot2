@@ -49,7 +49,7 @@ A Telegram Mini App for browsing without typing commands:
 - **My List**: your anime or manga list by status, with a one-tap **+1** button for progress.
 - **Settings** (your picture, top right): opt in to 18+ titles, genres and tags. It's off by default and saved per Telegram user.
 
-The app is served by the built-in web server at `/app`. Its API checks Telegram's signed `initData` on every call, so only the fixed operations the app needs are available and your AniList token never leaves the server. Set `WEBAPP_URL` to its public HTTPS address, or leave it empty to use the `ANILIST_REDIRECT_URL` host. To pin it to the chat's menu button, use BotFather's `/setmenubutton`.
+The app is served by the built-in web server at `/app`. Its API checks Telegram's signed `initData` on every call, so only the fixed operations the app needs are available and your AniList token never leaves the server. Set `WEBAPP_URL` to its public HTTPS address, or leave it empty to use the host of your own `ANILIST_REDIRECT_URL`. With the AniList PIN default there is no host to use, so set `WEBAPP_URL` yourself. To pin it to the chat's menu button, use BotFather's `/setmenubutton`.
 
 ### Inline mode
 Type `@klein_anibot anime|manga|character|staff|flex|user <query>` in any chat to search and share cards without adding the bot.
@@ -112,14 +112,14 @@ python -m anibot
 | `LOG_CHANNEL_ID` | Yes | Private log channel/group ID |
 | `OWNER_ID` | Yes | Space-separated owner Telegram user IDs |
 | `BOT_NAME` | Recommended | Bot `@username` for deep links and group commands |
-| `ANILIST_CLIENT` | Optional | AniList OAuth client ID |
-| `ANILIST_SECRET` | Optional | AniList OAuth client secret |
-| `ANILIST_REDIRECT_URL` | Optional | OAuth redirect URL (e.g. `https://your-domain/anilist`) |
+| `ANILIST_CLIENT` | Yes | AniList OAuth client ID |
+| `ANILIST_SECRET` | Yes | AniList OAuth client secret |
+| `ANILIST_REDIRECT_URL` | Yes | OAuth redirect URL, which must match the one set on your AniList client (e.g. `https://your-domain/anilist`). Default: `https://anilist.co/api/v2/oauth/pin`, where AniList shows a code that users send with `/code` |
 | `SAUCENAO_API_KEY` | Optional | SauceNAO API key for `/sauce` |
 | `TRIGGERS` | Optional | Command prefixes (default: `/ !`) |
 | `PREFERRED_LANGUAGE` | Optional | Target translation language code |
 | `USER_SESSION` | Optional | Pyrogram user session string for preview cache |
-| `WEBAPP_URL` | Optional | Public HTTPS URL of the Mini App (default: `ANILIST_REDIRECT_URL` host + `/app`) |
+| `WEBAPP_URL` | Optional | Public HTTPS URL of the Mini App (default: the host of your own `ANILIST_REDIRECT_URL` + `/app`). With the PIN default there is no host to derive, so set it to your server's `https://…/app` to enable `/app` |
 | `PORT` | Optional | Built-in OAuth HTTP server port (default: `5000`) |
 
 ## Testing

@@ -969,6 +969,21 @@ class TestNewAniListFeatures(unittest.TestCase):
         self.assertNotIn(">B</a>", sfw)
         self.assertIn(">C</a> (❤ 0)", sfw)
 
+    def test_feature_lookups_report_anilist_failures(self):
+        down = {"errors": [{"message": "AniList API is temporarily unreachable."}]}
+        missing = {"errors": [{"message": "Not Found.", "status": 404}], "data": {"Media": None}}
+        with self._query(down):
+            self.assertEqual(
+                _drive(self.dp.get_watch_links(1)),
+                "Couldn't load streaming links: AniList API is temporarily unreachable.",
+            )
+            self.assertEqual(
+                _drive(self.dp.get_birthday_characters()),
+                "Couldn't load today's birthdays: AniList API is temporarily unreachable.",
+            )
+        with self._query(missing):
+            self.assertEqual(_drive(self.dp.get_watch_links(1)), "Anime not found.")
+
     def test_set_score_uses_raw_scale_and_requires_list_entry(self):
         info = {"id": 9, "type": "ANIME", "title": "T", "total": 12, "progress": 3, "status": None}
         progress = mock.AsyncMock(return_value=dict(info))

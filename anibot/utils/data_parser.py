@@ -2857,6 +2857,10 @@ async def get_watch_links(id_: int | str) -> str:
     response = await _query_anilist(WATCH_LINKS_QUERY, {"id": media_id}, auth=False)
     media_data = (response.get("data") or {}).get("Media")
     if not isinstance(media_data, dict):
+        # AniList answers a missing id with a "Not Found." error, so only other errors are failures.
+        error = _extract_error_message(response)
+        if error and "not found" not in error.lower():
+            return f"Couldn't load streaming links: {html.escape(error)}"
         return "Anime not found."
     title = html.escape(_pick_title(media_data.get("title"), prefer_english=True))
     site_url = media_data.get("siteUrl") or f"https://anilist.co/anime/{media_id}"
@@ -2885,7 +2889,11 @@ async def get_watch_links(id_: int | str) -> str:
 async def get_birthday_characters(sfw: bool = False) -> str:
     """Most-favourited characters whose birthday is today on AniList (HTML)."""
     response = await _query_anilist(BIRTHDAY_CHARACTERS_QUERY, {}, auth=False)
-    characters = ((response.get("data") or {}).get("Page") or {}).get("characters") or []
+    page = (response.get("data") or {}).get("Page")
+    error = _extract_error_message(response)
+    if error and not isinstance(page, dict):
+        return f"Couldn't load today's birthdays: {html.escape(error)}"
+    characters = (page or {}).get("characters") or []
     bot_user = _bot_username()
     lines: list[str] = []
     for char in characters:

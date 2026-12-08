@@ -782,6 +782,19 @@ def format_duration_ms(duration_ms) -> str:
     return ", ".join(parts)
 
 
+def format_countdown(seconds_left) -> str:
+    """Format an airing countdown in days, hours and minutes, dropping seconds.
+
+    Under a minute (and above zero) reads as "Less than a minute"; zero or less is "".
+    """
+    total = max(0, int(seconds_left))
+    if total == 0:
+        return ""
+    if total < 60:
+        return "Less than a minute"
+    return format_duration_ms((total // 60) * 60 * 1000)
+
+
 async def _send_log_with_retry(coro_factory: Callable[[], Any]) -> None:
     try:
         await coro_factory()

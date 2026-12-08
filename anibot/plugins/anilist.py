@@ -102,7 +102,7 @@ from ..utils.helper import (
     is_cmd_disabled,
     is_inline_throttled,
     is_user_ignored,
-    format_duration_ms,
+    format_countdown,
     ordinal_suffix,
     query_anilist_graphql,
     rand_key,
@@ -3000,7 +3000,7 @@ def _media_status_lines(item: dict, media_type: str, media_id: Any, fmt: str, st
         lines.append(f"<b>Duration:</b> <code>{item['duration']} min/ep</code>")
     next_air = item.get("nextAiringEpisode")
     if next_air and next_air.get("timeUntilAiring") is not None:
-        countdown = format_duration_ms(int(next_air["timeUntilAiring"]) * 1000)
+        countdown = format_countdown(next_air["timeUntilAiring"]) or "Airing now"
         ep_no = next_air.get("episode", "?")
         lines.append(
             f"<b>Status:</b> <code>{html.escape(str(status))}</code>\n"

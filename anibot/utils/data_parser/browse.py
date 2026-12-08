@@ -6,7 +6,7 @@ from typing import Any
 
 from ..helper import (
     country_to_flag,
-    format_duration_ms,
+    format_countdown,
     get_current_season,
     ordinal_suffix,
 )
@@ -187,7 +187,7 @@ async def get_airing(
         seconds_left = max(0, int(next_airing.get("timeUntilAiring") or 0))
         episode = next_airing.get("episode") or "?"
         ordinal = ordinal_suffix(episode)
-        countdown = format_duration_ms(seconds_left * 1000) or "Airing now"
+        countdown = format_countdown(seconds_left) or "Airing now"
         caption += f"Airing Episode `{episode}{ordinal}` in `{countdown}`"
 
     site_url = anime.get("siteUrl") or f"https://anilist.co/anime/{media_id}"

@@ -1,5 +1,6 @@
 import asyncio
 import os
+import re
 from typing import Optional
 from dotenv import load_dotenv
 from aiohttp import ClientSession, ClientTimeout
@@ -75,6 +76,19 @@ ANILIST_REDIRECT_URL = (
     or "https://hanabi.invalid.gq/auth"
 )
 SAUCENAO_API_KEY = os.environ.get("SAUCENAO_API_KEY", "").strip()
+
+
+def _default_webapp_url() -> str:
+    """The Mini App is served by the same web server as the OAuth callback, at /app."""
+    configured = os.environ.get("WEBAPP_URL", "").strip()
+    if configured:
+        return configured
+    redirect = os.environ.get("ANILIST_REDIRECT_URL", "").strip()
+    match = re.match(r"^(https://[^/]+)", redirect)
+    return f"{match.group(1)}/app" if match else ""
+
+
+WEBAPP_URL = _default_webapp_url()
 API_ID = _require_int_env("API_ID")
 LOG_CHANNEL_ID = _require_int_env("LOG_CHANNEL_ID")
 OWNER = _parse_owner_ids(_require_env("OWNER_ID"))
@@ -145,6 +159,7 @@ HELP_DICT["Misc"] = """**Group & Utility Commands**
 
 HELP_DICT["Additional"] = """**Extra Tools**
 
+/app - Open the AniList app: search with genre/tag filters, schedule, and your list.
 /reverse - Find anime episode from a screenshot, GIF, or video (reply to media).
 /sauce - Find artwork/manga source via SauceNAO (reply to an image).
 /schedule - View airing anime by weekday.

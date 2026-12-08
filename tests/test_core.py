@@ -10,6 +10,7 @@ in a sandbox without network access, MongoDB, or Telegram credentials.
 
 from types import SimpleNamespace
 import ast
+from datetime import datetime, timezone
 import enum
 import functools
 import importlib
@@ -1288,25 +1289,64 @@ class TestDataParserAsync(unittest.TestCase):
 
     @async_test
     async def test_get_scheduled_empty_and_error(self):
-        with mock.patch.object(self.dp, "_fetch_json", mock.AsyncMock(return_value=None)):
+        self.dp._SCHEDULE_CACHE.clear()
+        down = {"errors": [{"message": "AniList API is temporarily unreachable."}]}
+        with mock.patch.object(self.dp, "_query_anilist", mock.AsyncMock(return_value=down)):
             text, day_idx = await self.dp.get_scheduled(2)
         self.assertEqual(day_idx, 2)
         self.assertIn("Wednesday", text)
-        self.assertIn("No scheduled animes found.", text)
+        self.assertIn("Couldn't load the schedule: AniList API is temporarily unreachable.", text)
 
-        with mock.patch.object(self.dp, "_fetch_json", mock.AsyncMock(return_value={"data": []})):
+        empty = {"data": {"Page": {"pageInfo": {"hasNextPage": False}, "airingSchedules": []}}}
+        with mock.patch.object(self.dp, "_query_anilist", mock.AsyncMock(return_value=empty)):
             text, _ = await self.dp.get_scheduled(0)
-        self.assertIn("No scheduled animes found.", text)
+        self.assertIn("No episodes scheduled.", text)
 
     @async_test
-    async def test_get_scheduled_lists_titles(self):
-        payload = {"data": [{"titles": [{"title": "Frieren"}]}, {"title": "Dandadan"}, "junk", {}]}
-        with mock.patch.object(self.dp, "_fetch_json", mock.AsyncMock(return_value=payload)):
-            text, day_idx = await self.dp.get_scheduled(13)
-        self.assertEqual(day_idx, 6)
-        self.assertIn("• `Frieren`", text)
-        self.assertIn("• `Dandadan`", text)
-        self.assertIn("• `Unknown`", text)
+    async def test_get_scheduled_lists_episodes_from_anilist(self):
+        self.dp._SCHEDULE_CACHE.clear()
+        frozen = datetime(2026, 12, 8, 10, 0, tzinfo=timezone.utc)  # a Tuesday
+
+        class _FrozenDatetime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return frozen
+
+        def page(n, items, more):
+            return {"data": {"Page": {"pageInfo": {"hasNextPage": more}, "airingSchedules": items}}}
+
+        first = [
+            {"airingAt": 1796912700, "episode": 10, "media": {"id": 1, "title": {"romaji": "R", "english": "A & B"}}},
+            {"airingAt": 1796914800, "episode": 3, "media": {"id": 2, "isAdult": True, "title": {"romaji": "H"}}},
+        ]
+        second = [{"airingAt": 1796918400, "media": {"id": 3, "title": {"romaji": "[Oshi no Ko]"}}}, "junk"]
+        query = mock.AsyncMock(side_effect=[page(1, first, True), page(2, second, False)])
+        with mock.patch.object(self.dp, "_query_anilist", query), \
+                mock.patch.object(self.dp, "datetime", _FrozenDatetime), \
+                mock.patch.object(self.dp, "_bot_username", return_value="bot"):
+            text, day_idx = await self.dp.get_scheduled(3)
+            cached, _ = await self.dp.get_scheduled(3)
+        self.assertEqual(day_idx, 3)
+        self.assertEqual(query.await_count, 2)  # second call served from cache
+        self.assertEqual(cached, text)
+        start = query.await_args_list[0].args[1]["start"]
+        self.assertEqual(start + 1, int(datetime(2026, 12, 10, tzinfo=timezone.utc).timestamp()))
+        self.assertTrue(text.startswith("<b>Airing on Thursday, 10 Dec</b> (UTC)"))
+        self.assertIn('<a href="https://t.me/bot?start=anime_1">A &amp; B</a> · Ep 10', text)
+        self.assertIn('<a href="https://t.me/bot?start=anime_3">[Oshi no Ko]</a>\n', text)
+        self.assertNotIn("anime_2", text)
+
+    def test_get_scheduled_trims_whole_lines(self):
+        self.dp._SCHEDULE_CACHE.clear()
+        items = [
+            {"airingAt": 1796912700, "episode": 1, "media": {"id": n, "title": {"romaji": "T" * 150}}}
+            for n in range(1, 60)
+        ]
+        response = {"data": {"Page": {"pageInfo": {"hasNextPage": False}, "airingSchedules": items}}}
+        with mock.patch.object(self.dp, "_query_anilist", mock.AsyncMock(return_value=response)):
+            text, _ = _drive(self.dp.get_scheduled(1))
+        self.assertLessEqual(len(text), 4096)
+        self.assertRegex(text, r"</a> · Ep 1\n…and \d+ more\n$")
 
     @async_test
     async def test_search_filler_skips_entries_without_links(self):

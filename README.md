@@ -49,7 +49,7 @@ Type `@klein_anibot anime|manga|character|staff|flex|user <query>` in any chat t
 - `/sauce`: reply to an image to find artwork or manga sources via SauceNAO.
 
 ### Watching guides
-- `/schedule`: what airs on each weekday.
+- `/schedule`: episodes airing each weekday, with times (UTC) and links to each anime card.
 - `/watch <anime>`: watch order for a franchise.
 - `/fillers <anime>`: canon and filler episode lists.
 - `/quote`: a random anime quote.
@@ -122,8 +122,9 @@ python -W error -m unittest discover -s tests -v
 
 - **[lostb053](https://github.com/lostb053)** — Author and maintainer ([anibot](https://github.com/lostb053/anibot))
 - **Antigravity (Google Deepmind)** — Python 3.15 / Kurigram modernization, refactoring, and built-in OAuth server
+- **Claude (Anthropic)** — Stability and reliability review, readability refactor, OAuth hardening, where-to-watch, `/birthdays`, `/score`, and the AniList-based `/schedule`
 - **Userge-X / @deleteduser420 & Phyco-Ninja** — Original plugin inspirations
-- **APIs & Libraries** — [Kurigram](https://github.com/KurimuzonAkuma/kurigram), [AniList](https://anilist.co), [trace.moe](https://trace.moe), [SauceNAO](https://saucenao.com), [Chiaki](https://chiaki.vercel.app), [Jikan](https://jikan.moe), [AnimeChan](https://animechan.io), [AnimeFillerList](https://www.animefillerlist.com)
+- **APIs & Libraries** — [Kurigram](https://github.com/KurimuzonAkuma/kurigram), [AniList](https://anilist.co), [trace.moe](https://trace.moe), [SauceNAO](https://saucenao.com), [Chiaki](https://chiaki.vercel.app), [AnimeChan](https://animechan.io), [AnimeFillerList](https://www.animefillerlist.com)
 
 ## License
 

@@ -280,8 +280,8 @@ async function runSearch(reset) {
   let res;
   try { res = await api("search", body); }
   catch (err) { if (seq !== state.searchSeq) return false; d.loading = false; throw err; }  // an outdated failure changes nothing
+  if (seq !== state.searchSeq) return false;  // a newer request owns d.loading
   d.loading = false;
-  if (seq !== state.searchSeq) return false;
   d.page = page;
   d.items = d.items.concat(res.items);
   d.hasNext = res.hasNextPage;

@@ -73,7 +73,7 @@ python -W error -m unittest discover -s tests -v
 
 ## Credits
 
-- **[lostb053](https://github.com/lostb053)** — Author and maintainer ([Ani-Info](https://github.com/lostb053/Ani-Info))
+- **[lostb053](https://github.com/lostb053)** — Author and maintainer ([anibot](https://github.com/lostb053/anibot))
 - **Antigravity (Google Deepmind)** — Python 3.15 / Kurigram modernization, refactoring, and built-in OAuth server
 - **Userge-X / @deleteduser420 & Phyco-Ninja** — Original plugin inspirations
 - **APIs & Libraries** — [Kurigram](https://github.com/KurimuzonAkuma/kurigram), [AniList](https://anilist.co), [trace.moe](https://trace.moe), [SauceNAO](https://saucenao.com), [Chiaki](https://chiaki.vercel.app), [Jikan](https://jikan.moe), [AnimeChan](https://animechan.io), [AnimeFillerList](https://www.animefillerlist.com)

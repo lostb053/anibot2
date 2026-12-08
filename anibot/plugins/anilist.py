@@ -57,20 +57,19 @@ from ..utils.data_parser import (
     MANGA_DB,
     STAFF_DB,
     STUDIO_DB,
-    get_browse,
     get_additional_info,
-    get_birthday_characters,
     get_airing,
     get_all_genres,
     get_all_tags,
     get_anilist,
     get_anime,
     get_archive,
+    get_birthday_characters,
+    get_browse,
     get_character,
     get_featured_in_lists,
     get_manga,
     get_media_progress,
-    progress_limit,
     get_staff,
     get_studio_animes,
     get_studios,
@@ -78,6 +77,7 @@ from ..utils.data_parser import (
     get_user,
     get_user_activity,
     get_user_favourites,
+    progress_limit,
     set_media_score,
     toggle_favourites,
     update_anilist,
@@ -89,12 +89,13 @@ from ..utils.helper import (
     PIC_LS,
     cache_get,
     cache_set,
-    country_to_flag,
     check_user,
     clog,
     control_user,
+    country_to_flag,
     create_oauth_state,
     extract_user_id,
+    format_countdown,
     get_btns,
     get_current_season,
     get_progress_buttons,
@@ -102,7 +103,6 @@ from ..utils.helper import (
     is_cmd_disabled,
     is_inline_throttled,
     is_user_ignored,
-    format_duration_ms,
     ordinal_suffix,
     query_anilist_graphql,
     rand_key,
@@ -3000,7 +3000,7 @@ def _media_status_lines(item: dict, media_type: str, media_id: Any, fmt: str, st
         lines.append(f"<b>Duration:</b> <code>{item['duration']} min/ep</code>")
     next_air = item.get("nextAiringEpisode")
     if next_air and next_air.get("timeUntilAiring") is not None:
-        countdown = format_duration_ms(int(next_air["timeUntilAiring"]) * 1000)
+        countdown = format_countdown(next_air["timeUntilAiring"]) or "Airing now"
         ep_no = next_air.get("episode", "?")
         lines.append(
             f"<b>Status:</b> <code>{html.escape(str(status))}</code>\n"

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from ..helper import country_to_flag, format_duration_ms, ordinal_suffix
+from ..helper import country_to_flag, format_countdown, ordinal_suffix
 from ._core import (
     _FALLBACK_IMAGE_URL,
     _NOT_FOUND,
@@ -181,7 +181,7 @@ def _format_airing_status(
     next_airing = media_data.get("nextAiringEpisode")
     if isinstance(next_airing, dict):
         seconds_left = max(0, int(next_airing.get("timeUntilAiring") or 0))
-        countdown = format_duration_ms(seconds_left * 1000) or "Airing now"
+        countdown = format_countdown(seconds_left) or "Airing now"
         ep_num = next_airing.get("episode") or "?"
         air_summary = f"{countdown} | {ep_num}{ordinal_suffix(str(ep_num))} eps"
         return f"{bullet}**{ui_labels['status']}:** `{status}`\n{bullet}**{ui_labels['next_airing']}:** `{air_summary}`"

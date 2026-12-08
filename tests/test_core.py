@@ -574,6 +574,15 @@ class TestHelperUtilities(unittest.TestCase):
             "1 Days, 1 Hours, 1 Minutes, 1 Seconds, 1 ms",
         )
 
+    def test_format_countdown_drops_seconds(self):
+        from anibot.utils.helper import format_countdown
+
+        self.assertEqual(format_countdown(0), "")
+        self.assertEqual(format_countdown(-3), "")
+        self.assertEqual(format_countdown(45), "Less than a minute")
+        self.assertEqual(format_countdown(60), "1 Minutes")
+        self.assertEqual(format_countdown(372800), "4 Days, 7 Hours, 33 Minutes")
+
     def test_season_and_day_helpers(self):
         from anibot.utils.helper import (
             country_to_flag,

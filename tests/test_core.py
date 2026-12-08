@@ -8,10 +8,8 @@ in a sandbox without network access, MongoDB, or Telegram credentials.
     python -W error -m unittest discover -s tests -v
 """
 
-from types import SimpleNamespace
 import ast
 import contextlib
-from datetime import datetime, timezone
 import enum
 import functools
 import importlib
@@ -19,13 +17,16 @@ import importlib.util
 import inspect
 import json
 import os
-from pathlib import Path
 import re
 import sys
 import types
 import unittest
-from unittest import mock
 import warnings
+from datetime import datetime, timezone
+from pathlib import Path
+from types import SimpleNamespace
+from typing import ClassVar
+from unittest import mock
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 PACKAGE_ROOT = PROJECT_ROOT / "anibot"
@@ -369,9 +370,9 @@ class TestCoreRuntimeConfig(unittest.TestCase):
         import anibot
 
         try:
-            with mock.patch.dict(os.environ, {"API_ID": "not-a-number"}):
-                with self.assertRaisesRegex(RuntimeError, "API_ID"):
-                    importlib.reload(anibot)
+            with mock.patch.dict(os.environ, {"API_ID": "not-a-number"}), \
+                    self.assertRaisesRegex(RuntimeError, "API_ID"):
+                importlib.reload(anibot)
         finally:
             importlib.reload(anibot)
 
@@ -574,7 +575,11 @@ class TestHelperUtilities(unittest.TestCase):
         )
 
     def test_season_and_day_helpers(self):
-        from anibot.utils.helper import country_to_flag, get_current_season, get_weekday_name
+        from anibot.utils.helper import (
+            country_to_flag,
+            get_current_season,
+            get_weekday_name,
+        )
 
         season, year = get_current_season()
         self.assertIn(season, ("WINTER", "SPRING", "SUMMER", "FALL"))
@@ -1068,6 +1073,17 @@ class TestNewAniListFeatures(unittest.TestCase):
 
 
 class TestTraceMoeFrames(unittest.TestCase):
+    def test_callback_parsing_and_frame_caption(self):
+        from anibot.plugins import tracemoepy as tm
+
+        self.assertEqual(tm._parse_trace_callback("tracech_2_1_key_42"), ("2", "1", "key", "42"))
+        self.assertEqual(tm._parse_trace_callback("tracech_2_key_42"), ("2", "0", "key", "42"))
+        self.assertIsNone(tm._parse_trace_callback("tracech_2_key"))
+        self.assertIsNone(tm._parse_trace_callback(None))
+        self.assertEqual(tm._frame_caption("cap", 0, 1), "cap")
+        self.assertTrue(tm._frame_caption("cap", 0, 3).endswith("\n\ncap"))
+        self.assertTrue(tm._frame_caption("cap", 50, 60).startswith("**Frame 51**"))
+
     def test_caption_links_anilist_id_to_bot_card(self):
         from anibot.plugins import tracemoepy as tm
 
@@ -1129,7 +1145,7 @@ class TestInlineThrottle(unittest.TestCase):
 
 
 class TestSauceNaoFormatting(unittest.TestCase):
-    PAYLOAD = {
+    PAYLOAD: ClassVar[dict] = {
         "header": {"short_remaining": 4, "long_remaining": 95},
         "results": [
             {
@@ -1607,9 +1623,9 @@ class TestGoogleTransNew(unittest.TestCase):
     def test_translate_parse_error_raises_library_error(self):
         tr = self.gt.google_translator()
         session = _FakeSession(_FakeResponse([b'[["wrb.fr","MkEWBc","not json",null]]']))
-        with mock.patch.object(self.gt.requests, "Session", return_value=session):
-            with self.assertRaises(self.gt.google_new_transError):
-                tr.translate("Hi", lang_tgt="es")
+        with mock.patch.object(self.gt.requests, "Session", return_value=session), \
+                self.assertRaises(self.gt.google_new_transError):
+            tr.translate("Hi", lang_tgt="es")
 
     def test_detect_parses_language(self):
         tr = self.gt.google_translator()

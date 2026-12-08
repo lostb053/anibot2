@@ -38,7 +38,7 @@ from .. import (
     BOT_NAME,
     HELP_DICT,
     OWNER,
-    TRIGGERS as trg,
+    TRIGGERS,
     anibot,
     get_session,
 )
@@ -65,14 +65,14 @@ from .anilist import auth_link_cmd, code_cmd, failed_pic, logout_cmd
 USERS = get_collection("USERS")
 GROUPS = get_collection("GROUPS")
 SFW_GROUPS = get_collection("SFW_GROUPS")
-GUI = get_collection("GROUP_UI")
+GROUP_UI_COLL = get_collection("GROUP_UI")
 DISABLED_CMDS = get_collection("DISABLED_CMDS")
-AG = get_collection("AIRING_GROUPS")
-CR_GRPS = get_collection("CRUNCHY_GROUPS")
-HD_GRPS = get_collection("HEADLINES_GROUPS")
-TOPIC_GRPS = get_collection("TOPIC_GROUPS")
-MAL_HD_GRPS = get_collection("MAL_HEADLINES_GROUPS")
-SP_GRPS = get_collection("SUBSPLEASE_GROUPS")
+AIRING_GROUPS = get_collection("AIRING_GROUPS")
+CRUNCHY_GROUPS = get_collection("CRUNCHY_GROUPS")
+HEADLINES_GROUPS = get_collection("HEADLINES_GROUPS")
+TOPIC_GROUPS = get_collection("TOPIC_GROUPS")
+MAL_HEADLINES_GROUPS = get_collection("MAL_HEADLINES_GROUPS")
+SUBSPLEASE_GROUPS = get_collection("SUBSPLEASE_GROUPS")
 CONNECTED_CHANNELS = get_collection("CONNECTED_CHANNELS")
 
 CHAT_OWNER = ChatMemberStatus.OWNER
@@ -171,7 +171,7 @@ async def _is_chat_owner(client: Client, chat_id: int, user_id: int) -> bool:
 
 _DISABLE_FILTER = ~filters.private & filters.command(
     ["disable", f"disable{BOT_NAME}", "enable", f"enable{BOT_NAME}"],
-    prefixes=trg,
+    prefixes=TRIGGERS,
 )
 
 
@@ -236,7 +236,7 @@ async def toggle_command_cmd(client: Client, message: Message):
 
 _DISABLED_FILTER = ~filters.private & filters.command(
     ["disabled", f"disabled{BOT_NAME}"],
-    prefixes=trg,
+    prefixes=TRIGGERS,
 )
 
 
@@ -262,7 +262,7 @@ async def list_disabled(client: Client, message: Message):
 
 
 _DBCLEANUP_FILTER = filters.user(OWNER) & filters.command(
-    ["dbcleanup", f"dbcleanup{BOT_NAME}"], prefixes=trg
+    ["dbcleanup", f"dbcleanup{BOT_NAME}"], prefixes=TRIGGERS
 )
 
 
@@ -299,15 +299,15 @@ async def db_cleanup(client: Client, message: Message):
                 removed_entries.append(str(group_doc))
                 await GROUPS.delete_one({"_id": group_id})
                 await SFW_GROUPS.delete_one({"_id": int(group_id)})
-                await GUI.delete_one({"_id": int(group_id)})
+                await GROUP_UI_COLL.delete_one({"_id": int(group_id)})
                 await DISABLED_CMDS.delete_one({"_id": group_id})
                 _invalidate_disabled_cache(group_id)
-                await AG.delete_one({"_id": group_id})
-                await HD_GRPS.delete_one({"_id": group_id})
-                await MAL_HD_GRPS.delete_one({"_id": group_id})
-                await SP_GRPS.delete_one({"_id": group_id})
-                await CR_GRPS.delete_one({"_id": group_id})
-                await TOPIC_GRPS.delete_one({"_id": group_id})
+                await AIRING_GROUPS.delete_one({"_id": group_id})
+                await HEADLINES_GROUPS.delete_one({"_id": group_id})
+                await MAL_HEADLINES_GROUPS.delete_one({"_id": group_id})
+                await SUBSPLEASE_GROUPS.delete_one({"_id": group_id})
+                await CRUNCHY_GROUPS.delete_one({"_id": group_id})
+                await TOPIC_GROUPS.delete_one({"_id": group_id})
                 break
             except FloodWait as flood_err:
                 wait_seconds = getattr(flood_err, "value", 5) + 5
@@ -377,7 +377,7 @@ async def db_cleanup(client: Client, message: Message):
         await status_msg.edit_text(summary)
 
 
-_START_FILTER = filters.command(["start", f"start{BOT_NAME}"], prefixes=trg)
+_START_FILTER = filters.command(["start", f"start{BOT_NAME}"], prefixes=TRIGGERS)
 
 
 async def _handle_start_deeplink(
@@ -547,7 +547,7 @@ async def start_(client: Client, message: Message):
         await message.reply_text("Bot seems online!!!")
 
 
-_HELP_FILTER = filters.command(["help", f"help{BOT_NAME}"], prefixes=trg)
+_HELP_FILTER = filters.command(["help", f"help{BOT_NAME}"], prefixes=TRIGGERS)
 
 
 async def _send_help(client: Client, message: Message) -> None:
@@ -593,7 +593,7 @@ async def help_(client: Client, message: Message):
 
 _CONNECT_FILTER = filters.command(
     ["connect", f"connect{BOT_NAME}", "disconnect", f"disconnect{BOT_NAME}"],
-    prefixes=trg,
+    prefixes=TRIGGERS,
 )
 
 
@@ -726,7 +726,7 @@ def help_btns(user_id: int | str) -> InlineKeyboardMarkup:
 
 
 _STATS_FILTER = filters.user(OWNER) & filters.command(
-    ["stats", f"stats{BOT_NAME}"], prefixes=trg
+    ["stats", f"stats{BOT_NAME}"], prefixes=TRIGGERS
 )
 
 
@@ -754,11 +754,11 @@ async def stats_(client: Client, message: Message):
         AUTH_USERS.estimated_document_count(),
         GROUPS.estimated_document_count(),
         SFW_GROUPS.estimated_document_count(),
-        HD_GRPS.estimated_document_count(),
-        MAL_HD_GRPS.estimated_document_count(),
-        SP_GRPS.estimated_document_count(),
-        AG.estimated_document_count(),
-        CR_GRPS.estimated_document_count(),
+        HEADLINES_GROUPS.estimated_document_count(),
+        MAL_HEADLINES_GROUPS.estimated_document_count(),
+        SUBSPLEASE_GROUPS.estimated_document_count(),
+        AIRING_GROUPS.estimated_document_count(),
+        CRUNCHY_GROUPS.estimated_document_count(),
     )
 
     repo_data: dict = {}
@@ -796,7 +796,7 @@ async def stats_(client: Client, message: Message):
 
 
 _SETTOPIC_FILTER = ~filters.private & filters.command(
-    ["settopic", f"settopic{BOT_NAME}"], prefixes=trg
+    ["settopic", f"settopic{BOT_NAME}"], prefixes=TRIGGERS
 )
 
 
@@ -811,7 +811,7 @@ async def set_topic_cmd(client: Client, message: Message):
 
     args = (message.text or message.caption or "").split(None, 1)
     if len(args) > 1 and args[1].strip().lower() == "clear":
-        await TOPIC_GRPS.delete_one({"_id": chat_id})
+        await TOPIC_GROUPS.delete_one({"_id": chat_id})
         return await message.reply_text(
             "Cleared feed topic binding; notifications will go to General."
         )
@@ -827,7 +827,7 @@ async def set_topic_cmd(client: Client, message: Message):
             "or `/settopic clear` to reset."
         )
 
-    await TOPIC_GRPS.update_one(
+    await TOPIC_GROUPS.update_one(
         {"_id": chat_id},
         {"$set": {"thread_id": thread_id}},
         upsert=True,
@@ -837,7 +837,7 @@ async def set_topic_cmd(client: Client, message: Message):
     )
 
 
-_PING_FILTER = filters.command(["ping", f"ping{BOT_NAME}"], prefixes=trg)
+_PING_FILTER = filters.command(["ping", f"ping{BOT_NAME}"], prefixes=TRIGGERS)
 
 
 @anibot.on_message(_PING_FILTER)
@@ -854,7 +854,7 @@ async def pong_(client: Client, message: Message):
 
 
 _FEED_FILTER = filters.private & filters.command(
-    ["feedback", f"feedback{BOT_NAME}"], prefixes=trg
+    ["feedback", f"feedback{BOT_NAME}"], prefixes=TRIGGERS
 )
 
 
@@ -884,7 +884,7 @@ async def feed_(client: Client, message: Message):
 
 ###### credits to @NotThatMF on tg since he gave me the code for it ######
 
-_EVAL_FILTER = filters.command(["eval", f"eval{BOT_NAME}"], prefixes=trg) & filters.user(
+_EVAL_FILTER = filters.command(["eval", f"eval{BOT_NAME}"], prefixes=TRIGGERS) & filters.user(
     OWNER
 )
 
@@ -966,7 +966,7 @@ async def aexec(code: str, client: Client, message: Message):
 _TERM_TIMEOUT_SECONDS = 60
 
 _TERM_FILTER = filters.user(OWNER) & filters.command(
-    ["term", f"term{BOT_NAME}", "termwait", f"termwait{BOT_NAME}"], prefixes=trg
+    ["term", f"term{BOT_NAME}", "termwait", f"termwait{BOT_NAME}"], prefixes=TRIGGERS
 )
 
 
@@ -1040,8 +1040,8 @@ async def terminal(client: Client, message: Message):
     await message.reply_text(formatted_html, parse_mode=ParseMode.HTML)
 
 
-_BAN_FLT = filters.command(["ban", f"ban{BOT_NAME}"], prefixes=trg) & filters.user(OWNER)
-_UNBAN_FLT = filters.command(["unban", f"unban{BOT_NAME}"], prefixes=trg) & filters.user(OWNER)
+_BAN_FLT = filters.command(["ban", f"ban{BOT_NAME}"], prefixes=TRIGGERS) & filters.user(OWNER)
+_UNBAN_FLT = filters.command(["unban", f"unban{BOT_NAME}"], prefixes=TRIGGERS) & filters.user(OWNER)
 
 
 def _resolve_target_user_id(message: Message) -> int | None:

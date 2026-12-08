@@ -20,16 +20,16 @@ from .google_trans_new import google_new_transError, google_translator
 from .helper import (
     BoundedDict,
     cache_get,
-    cflag,
-    day_,
+    country_to_flag,
     format_duration_ms,
+    get_current_season,
+    get_weekday_name,
     ordinal_suffix,
-    return_json_senpai,
-    season_,
+    query_anilist_graphql,
     truncate_text,
 )
 
-tr = google_translator()
+translator = google_translator()
 ANIME_DB: BoundedDict = BoundedDict(maxsize=500)
 MANGA_DB: BoundedDict = BoundedDict(maxsize=500)
 CHAR_DB: BoundedDict = BoundedDict(maxsize=500)
@@ -37,7 +37,7 @@ STUDIO_DB: BoundedDict = BoundedDict(maxsize=500)
 AIRING_DB: BoundedDict = BoundedDict(maxsize=500)
 STAFF_DB: BoundedDict = BoundedDict(maxsize=500)
 ARCHIVE_DB: BoundedDict = BoundedDict(maxsize=500)
-GUI = get_collection("GROUP_UI")
+GROUP_UI_COLL = get_collection("GROUP_UI")
 SFW_GROUPS = get_collection("SFW_GROUPS")
 
 _DEFAULT_BULLET = "➤ "
@@ -110,7 +110,7 @@ async def get_group_ui_settings(chat_id: int | str | None) -> tuple[str, str]:
     group_id = _safe_int(chat_id)
     if group_id is None:
         return _DEFAULT_BULLET, _DEFAULT_CASE
-    doc = await GUI.find_one({"_id": group_id})
+    doc = await GROUP_UI_COLL.find_one({"_id": group_id})
     if doc is not None:
         raw_bullet = doc.get("bl", "➤")
         bullet = "" if raw_bullet in (None, "None", "") else f"{raw_bullet} "
@@ -289,7 +289,7 @@ query ($id: Int, $page: Int) {
 }
 """
 
-VIEWER_QRY = """
+VIEWER_QUERY = """
 query {
     Viewer {
         id
@@ -313,7 +313,7 @@ query {
 }
 """
 
-USER_QRY = """
+USER_QUERY = """
 query ($search: String) {
     User (name: $search) {
         id
@@ -964,7 +964,7 @@ async def _translate_if_configured(text: str | None) -> str | None:
     if not target_lang:
         return text
     try:
-        translated = await asyncio.to_thread(tr.translate, text, lang_tgt=target_lang)
+        translated = await asyncio.to_thread(translator.translate, text, lang_tgt=target_lang)
     except (google_new_transError, ValueError, TypeError, KeyError, IndexError, OSError):
         return text
     if isinstance(translated, list):
@@ -981,7 +981,7 @@ async def _query_anilist(
 ) -> dict[str, Any]:
     """Execute an AniList GraphQL request and guarantee a dictionary response."""
     try:
-        response = await return_json_senpai(
+        response = await query_anilist_graphql(
             query,
             variables or {},
             auth=auth,
@@ -1195,15 +1195,15 @@ async def _fetch_tag_catalog() -> tuple[list[str], list[str], set[str]]:
 
 
 async def get_studios(
-    qry: str,
+    query: str,
     page: int | str,
     user: int,
-    duser: int | None = None,
+    display_user: int | None = None,
     auth: bool = False,
 ):
     """Search AniList studios with pagination and optional favourite toggle button."""
     page_num = max(1, min(5, int(page)))
-    search_term = await _resolve_cached_query(STUDIO_DB, qry, "studio")
+    search_term = await _resolve_cached_query(STUDIO_DB, query, "studio")
     if not search_term:
         return ["Not Found"]
 
@@ -1230,12 +1230,12 @@ async def get_studios(
         f"[Website]({site_url})"
     )
 
-    target_user = duser if duser else user
+    target_user = display_user if display_user else user
     button_rows: list[list[InlineKeyboardButton]] = [
         [
             InlineKeyboardButton(
                 "List Animes",
-                callback_data=f"stuani_1_{studio_id}_{page_num}_{qry}_{auth}_{target_user}",
+                callback_data=f"stuani_1_{studio_id}_{page_num}_{query}_{auth}_{target_user}",
             )
         ]
     ]
@@ -1244,7 +1244,7 @@ async def get_studios(
             [
                 InlineKeyboardButton(
                     "Remove from Favs" if is_fav else "Add To Favs",
-                    callback_data=f"fav_STUDIO_{studio_id}_{qry}_{page_num}_{target_user}",
+                    callback_data=f"fav_STUDIO_{studio_id}_{query}_{page_num}_{target_user}",
                 )
             ]
         )
@@ -1253,8 +1253,8 @@ async def get_studios(
     nav_row = _build_page_nav_row(
         page_num,
         has_next,
-        prev_callback=f"pgstudio_{page_num - 1}_{qry}_{auth}_{target_user}",
-        next_callback=f"pgstudio_{page_num + 1}_{qry}_{auth}_{target_user}",
+        prev_callback=f"pgstudio_{page_num - 1}_{query}_{auth}_{target_user}",
+        next_callback=f"pgstudio_{page_num + 1}_{query}_{auth}_{target_user}",
     )
     if nav_row:
         button_rows.append(nav_row)
@@ -1263,16 +1263,16 @@ async def get_studios(
 
 
 async def get_studio_animes(
-    id_: int | str,
+    studio_id_arg: int | str,
     page: int | str,
-    qry: str,
-    rp: int | str,
+    query: str,
+    studio_page: int | str,
     user: int,
-    duser: int | None = None,
+    display_user: int | None = None,
     auth: bool = False,
 ):
     """Fetch paginated anime list produced by a specific AniList studio."""
-    studio_id = int(id_)
+    studio_id = int(studio_id_arg)
     page_num = max(1, min(5, int(page)))
     response = await _query_anilist(
         STUDIO_ANI_QUERY,
@@ -1295,14 +1295,14 @@ async def get_studio_animes(
         year_suffix = f" __({season_year})__" if season_year is not None else ""
         lines.append(f"⚬ `{anime_title}`{year_suffix}")
 
-    target_user = duser if duser else user
+    target_user = display_user if display_user else user
     has_next = bool((media_conn.get("pageInfo") or {}).get("hasNextPage"))
     button_rows: list[list[InlineKeyboardButton]] = []
     nav_row = _build_page_nav_row(
         page_num,
         has_next,
-        prev_callback=f"stuani_{page_num - 1}_{studio_id}_{rp}_{qry}_{auth}_{target_user}",
-        next_callback=f"stuani_{page_num + 1}_{studio_id}_{rp}_{qry}_{auth}_{target_user}",
+        prev_callback=f"stuani_{page_num - 1}_{studio_id}_{studio_page}_{query}_{auth}_{target_user}",
+        next_callback=f"stuani_{page_num + 1}_{studio_id}_{studio_page}_{query}_{auth}_{target_user}",
     )
     if nav_row:
         button_rows.append(nav_row)
@@ -1310,7 +1310,7 @@ async def get_studio_animes(
         [
             InlineKeyboardButton(
                 "Back",
-                callback_data=f"pgstudio_{rp}_{qry}_{auth}_{target_user}",
+                callback_data=f"pgstudio_{studio_page}_{query}_{auth}_{target_user}",
             )
         ]
     )
@@ -1340,7 +1340,7 @@ async def get_all_genres() -> str:
 async def get_user_activity(
     id_: int | str,
     user: int,
-    duser: int | None = None,
+    display_user: int | None = None,
 ) -> list[Any]:
     """Fetch recent media list activity for an AniList user."""
     anilist_user_id = int(id_)
@@ -1382,7 +1382,7 @@ async def get_user_activity(
         if activity_lines
         else "No recent activity found."
     )
-    target_user = user if duser is None else duser
+    target_user = user if display_user is None else display_user
     back_markup = InlineKeyboardMarkup(
         [[InlineKeyboardButton("Back", callback_data=f"getusrbc_{target_user}")]]
     )
@@ -1509,8 +1509,8 @@ async def get_user_favourites(
     user: int,
     req: str,
     page: int | str,
-    sighs: str,
-    duser: int | None = None,
+    show_back: str,
+    display_user: int | None = None,
 ) -> list[Any]:
     """Fetch paginated favourite anime, characters, or manga for an AniList user."""
     anilist_user_id = int(id_)
@@ -1550,14 +1550,14 @@ async def get_user_favourites(
     body = "\n".join(entry_lines) + "\n" if entry_lines else "No favourites added yet.\n"
     message_text = heading + body
 
-    target_user = user if duser is None else duser
+    target_user = user if display_user is None else display_user
     has_next = bool((fav_data.get("pageInfo") or {}).get("hasNextPage"))
     button_rows: list[list[InlineKeyboardButton]] = []
     nav_row = _build_page_nav_row(
         page_num,
         has_next,
-        prev_callback=f"myfavqry_{req}_{anilist_user_id}_{page_num - 1}_{sighs}_{target_user}",
-        next_callback=f"myfavqry_{req}_{anilist_user_id}_{page_num + 1}_{sighs}_{target_user}",
+        prev_callback=f"myfavqry_{req}_{anilist_user_id}_{page_num - 1}_{show_back}_{target_user}",
+        next_callback=f"myfavqry_{req}_{anilist_user_id}_{page_num + 1}_{show_back}_{target_user}",
     )
     if nav_row:
         button_rows.append(nav_row)
@@ -1565,7 +1565,7 @@ async def get_user_favourites(
         [
             InlineKeyboardButton(
                 "Back",
-                callback_data=f"myfavs_{anilist_user_id}_{sighs}_{target_user}",
+                callback_data=f"myfavs_{anilist_user_id}_{show_back}_{target_user}",
             )
         ]
     )
@@ -1770,7 +1770,7 @@ async def _format_anime_card(
     mal_id = media_data.get("idMal") or "N/A"
     media_format = media_data.get("format") or "N/A"
     duration = media_data.get("duration")
-    country_flag = cflag(media_data.get("countryOfOrigin"))
+    country_flag = country_to_flag(media_data.get("countryOfOrigin"))
     source = media_data.get("source") or "N/A"
     is_adult = bool(media_data.get("isAdult"))
     site_url = media_data.get("siteUrl") or f"https://anilist.co/anime/{media_id}"
@@ -1973,14 +1973,14 @@ async def get_character(
     return image_url, [caption_text, has_next], [char_id, is_fav]
 
 
-async def browse_(
-    qry: str,
+async def get_browse(
+    tab: str,
     sfw: bool = False,
     cid: int | None = None,
 ) -> str:
     """Browse seasonal trending, popular, or upcoming anime."""
-    mode = (qry or "trending").lower()
-    current_season, current_year = season_(future=(mode == "upcoming"))
+    mode = (tab or "trending").lower()
+    current_season, current_year = get_current_season(future=(mode == "upcoming"))
     sort_order = "TRENDING_DESC" if mode == "trending" else "POPULARITY_DESC"
     effective_sfw = bool(sfw) or await _is_sfw_chat(cid)
 
@@ -2039,7 +2039,7 @@ async def get_manga(
     site_url = manga.get("siteUrl") or f"https://anilist.co/manga/{media_id}"
     media_format = manga.get("format") or "N/A"
     source = manga.get("source") or "N/A"
-    country_flag = cflag(manga.get("countryOfOrigin"))
+    country_flag = country_to_flag(manga.get("countryOfOrigin"))
     is_fav = bool(manga.get("isFavourite"))
     is_adult = bool(manga.get("isAdult"))
 
@@ -2089,19 +2089,19 @@ async def get_manga(
 
 
 async def get_airing(
-    qry: str,
-    ind: int | str,
+    query: str,
+    page: int | str,
     auth: bool = False,
     user: int | None = None,
 ):
     """Fetch paginated airing countdown details for an anime query."""
-    search_term = await _resolve_cached_query(AIRING_DB, qry, "airing")
+    search_term = await _resolve_cached_query(AIRING_DB, query, "airing")
     if not search_term:
         return list(_NOT_FOUND)
 
     response = await _query_anilist(
         AIR_QUERY,
-        {"search": search_term, "page": max(1, int(ind))},
+        {"search": search_term, "page": max(1, int(page))},
         auth=auth,
         user=user,
     )
@@ -2118,7 +2118,7 @@ async def get_airing(
     media_id = anime.get("id")
     title = _pick_title(anime.get("title"), prefer_english=True)
     status = anime.get("status") or "N/A"
-    country_flag = cflag(anime.get("countryOfOrigin"))
+    country_flag = country_to_flag(anime.get("countryOfOrigin"))
     cover_img = f"https://img.anili.st/media/{media_id}"
     is_fav = bool(anime.get("isFavourite"))
     is_adult = bool(anime.get("isAdult"))
@@ -2181,7 +2181,7 @@ async def get_user(
 ) -> list[Any]:
     """Fetch AniList user statistics card for /user or authenticated /flex."""
     is_public_lookup = "user" in str(req).split("@", 1)[0].lower()
-    query = USER_QRY if is_public_lookup else VIEWER_QRY
+    query = USER_QUERY if is_public_lookup else VIEWER_QUERY
     response = await _query_anilist(
         query,
         vars_ or {},
@@ -2382,15 +2382,15 @@ async def _fetch_text(url: str) -> str:
 #### Jikanpy part ####
 
 
-async def get_scheduled(x: int = 9) -> tuple[str, int]:
+async def get_scheduled(day_index: int = 9) -> tuple[str, int]:
     """Fetch scheduled airing anime for a weekday (0=Monday .. 6=Sunday, 9=today) via Jikan v4."""
-    weekday_idx = datetime.now().weekday() if x == 9 else int(x) % 7
+    weekday_idx = datetime.now().weekday() if day_index == 9 else int(day_index) % 7
     now = time.monotonic()
     cached = _SCHEDULE_CACHE.get(weekday_idx)
     if cached is not None and cached[1] > now and cached[2] is _fetch_json:
         return cached[0], weekday_idx
 
-    day_name = str(day_(weekday_idx)).lower()
+    day_name = str(get_weekday_name(weekday_idx)).lower()
     payload = await _fetch_json(f"https://api.jikan.moe/v4/schedules/{day_name}")
     if not isinstance(payload, dict):
         payload = await _fetch_json(
@@ -2429,7 +2429,7 @@ async def get_scheduled(x: int = 9) -> tuple[str, int]:
 #### chiaki part ####
 
 
-async def get_wols(query: str) -> list[list[Any]]:
+async def search_watch_order(query: str) -> list[list[Any]]:
     """Search Chiaki watch-order groups matching query string."""
     data = await _fetch_json("https://chiaki.vercel.app/search2", params={"query": query})
     if not isinstance(data, dict):
@@ -2437,7 +2437,7 @@ async def get_wols(query: str) -> list[list[Any]]:
     return [[group_id, title] for title, group_id in data.items()]
 
 
-async def get_wo(group_id: int | str, page: int | str) -> tuple[str, int]:
+async def get_watch_order(group_id: int | str, page: int | str) -> tuple[str, int]:
     """Fetch paginated watch order entries for a Chiaki group_id."""
     page_idx = max(0, _safe_int(page, 0) or 0)
     data = await _fetch_json("https://chiaki.vercel.app/get2", params={"group_id": group_id})

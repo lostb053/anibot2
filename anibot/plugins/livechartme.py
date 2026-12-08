@@ -35,12 +35,12 @@ SUBSPLEASE_TITLE_COLL = get_collection("SUBSPLEASE_TITLE")
 HEADLINES_TITLE_COLL = get_collection("HEADLINES_TITLE")
 MAL_HEADLINES_TITLE_COLL = get_collection("MAL_HEADLINES_TITLE")
 
-AR_GRPS = get_collection("AIRING_GROUPS")
-CR_GRPS = get_collection("CRUNCHY_GROUPS")
-SP_GRPS = get_collection("SUBSPLEASE_GROUPS")
-HD_GRPS = get_collection("HEADLINES_GROUPS")
-MAL_HD_GRPS = get_collection("MAL_HEADLINES_GROUPS")
-TOPIC_GRPS = get_collection("TOPIC_GROUPS")
+AIRING_GROUPS = get_collection("AIRING_GROUPS")
+CRUNCHY_GROUPS = get_collection("CRUNCHY_GROUPS")
+SUBSPLEASE_GROUPS = get_collection("SUBSPLEASE_GROUPS")
+HEADLINES_GROUPS = get_collection("HEADLINES_GROUPS")
+MAL_HEADLINES_GROUPS = get_collection("MAL_HEADLINES_GROUPS")
+TOPIC_GROUPS = get_collection("TOPIC_GROUPS")
 
 _DEAD_CHAT_ERRORS = {
     "ChatWriteForbidden",
@@ -106,7 +106,7 @@ async def _fetch_feed(url: str) -> BeautifulSoup | None:
 
 async def _get_topic_id(chat_id: int) -> int | None:
     """Return the bound forum topic thread_id for chat_id, or None."""
-    doc = await TOPIC_GRPS.find_one({"_id": chat_id})
+    doc = await TOPIC_GROUPS.find_one({"_id": chat_id})
     return doc.get("thread_id") if doc else None
 
 
@@ -159,7 +159,7 @@ def _is_stale_topic_error(exc: Exception) -> bool:
 async def _prune_dead_group(grps_coll, chat_id: int) -> None:
     """Remove unreachable groups so dead chats stop failing every 5 minutes."""
     await grps_coll.delete_one({"_id": chat_id})
-    await TOPIC_GRPS.delete_one({"_id": chat_id})
+    await TOPIC_GROUPS.delete_one({"_id": chat_id})
 
 
 async def _broadcast_text_feed(
@@ -199,7 +199,7 @@ async def _broadcast_text_feed(
                         )
                 except Exception as exc:
                     if thread_id is not None and _is_stale_topic_error(exc) and attempt == 0:
-                        await TOPIC_GRPS.delete_one({"_id": chat_id})
+                        await TOPIC_GROUPS.delete_one({"_id": chat_id})
                         thread_id = None
                         continue
                     if _is_dead_chat_error(exc):
@@ -308,7 +308,7 @@ async def _broadcast_photo_headlines(
                             and _is_stale_topic_error(exc)
                             and attempt == 0
                         ):
-                            await TOPIC_GRPS.delete_one({"_id": chat_id})
+                            await TOPIC_GROUPS.delete_one({"_id": chat_id})
                             thread_id = None
                             continue
                         if _is_dead_chat_error(exc):
@@ -369,7 +369,7 @@ async def _process_livechart_episodes(episodes_feed: BeautifulSoup | None) -> No
         await clog("ANIBOT", f"```{format_exc()}```", "RSS")
         return
 
-    await _broadcast_text_feed(AR_GRPS, outgoing_msgs, "More Info", "AIRING")
+    await _broadcast_text_feed(AIRING_GROUPS, outgoing_msgs, "More Info", "AIRING")
     if outgoing_msgs:
         await _update_seed(AIRING_TITLE_COLL, episodes_feed)
 
@@ -390,7 +390,7 @@ def _extract_item_image_url(item) -> str:
 
 
 async def _process_crunchyroll(crunchyroll_feed: BeautifulSoup | None) -> None:
-    """Process Crunchyroll News RSS items and broadcast to subscribed CR_GRPS."""
+    """Process Crunchyroll News RSS items and broadcast to subscribed CRUNCHY_GROUPS."""
     if not await _ensure_seed(CRUNCHY_TITLE_COLL, crunchyroll_feed):
         return
     last_seen = await CRUNCHY_TITLE_COLL.find_one()
@@ -446,7 +446,7 @@ async def _process_crunchyroll(crunchyroll_feed: BeautifulSoup | None) -> None:
 
     if photo_headlines:
         await _broadcast_photo_headlines(
-            grps_coll=CR_GRPS,
+            grps_coll=CRUNCHY_GROUPS,
             headlines=photo_headlines,
             hashtag="#Crunchyroll",
             log_tag="CRUNCHYROLL",
@@ -454,7 +454,7 @@ async def _process_crunchyroll(crunchyroll_feed: BeautifulSoup | None) -> None:
             preload_bytes=False,
         )
     if text_messages:
-        await _broadcast_text_feed(CR_GRPS, text_messages, "More Info", "CRUNCHYROLL")
+        await _broadcast_text_feed(CRUNCHY_GROUPS, text_messages, "More Info", "CRUNCHYROLL")
     if photo_headlines or text_messages:
         await _update_seed(CRUNCHY_TITLE_COLL, crunchyroll_feed)
 
@@ -509,7 +509,7 @@ async def _process_subsplease(subsplease_feed: BeautifulSoup | None) -> None:
         await clog("ANIBOT", f"```{format_exc()}```", "RSS")
         return
 
-    await _broadcast_text_feed(SP_GRPS, outgoing_msgs, "Download", "SUBSPLEASE")
+    await _broadcast_text_feed(SUBSPLEASE_GROUPS, outgoing_msgs, "Download", "SUBSPLEASE")
 
 
 async def _collect_livechart_headlines(
@@ -615,7 +615,7 @@ async def livechart_parser() -> None:
     if lc_headlines:
         logger.info("Broadcasting %d LiveChart.me headline(s)...", len(lc_headlines))
         await _broadcast_photo_headlines(
-            grps_coll=HD_GRPS,
+            grps_coll=HEADLINES_GROUPS,
             headlines=lc_headlines,
             hashtag="#LiveChart",
             log_tag="HEADLINES",
@@ -628,7 +628,7 @@ async def livechart_parser() -> None:
     if mal_headlines:
         logger.info("Broadcasting %d MyAnimeList.net headline(s)...", len(mal_headlines))
         await _broadcast_photo_headlines(
-            grps_coll=MAL_HD_GRPS,
+            grps_coll=MAL_HEADLINES_GROUPS,
             headlines=mal_headlines,
             hashtag="#MyAnimeList",
             log_tag="HEADLINES",

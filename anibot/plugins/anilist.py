@@ -51,11 +51,11 @@ from ..utils.data_parser import (
     ANIME_DB,
     ARCHIVE_DB,
     CHAR_DB,
-    GUI,
+    GROUP_UI_COLL,
     MANGA_DB,
     STAFF_DB,
     STUDIO_DB,
-    browse_,
+    get_browse,
     get_additional_info,
     get_airing,
     get_all_genres,
@@ -84,32 +84,32 @@ from ..utils.helper import (
     PIC_LS,
     cache_get,
     cache_set,
-    cflag,
+    country_to_flag,
     check_user,
     clog,
     control_user,
     extract_user_id,
     get_btns,
+    get_current_season,
     get_progress_buttons,
     get_user_from_channel,
     is_cmd_disabled,
     is_user_ignored,
     format_duration_ms,
     ordinal_suffix,
+    query_anilist_graphql,
     rand_key,
     resolve_users,
-    return_json_senpai,
-    season_,
 )
 
 GROUPS = get_collection("GROUPS")
-SFW_GRPS = get_collection("SFW_GROUPS")
+SFW_GROUPS = get_collection("SFW_GROUPS")
 DISABLED_CMDS = get_collection("DISABLED_CMDS")
-AG = get_collection("AIRING_GROUPS")
-CG = get_collection("CRUNCHY_GROUPS")
-SG = get_collection("SUBSPLEASE_GROUPS")
-HD = get_collection("HEADLINES_GROUPS")
-MHD = get_collection("MAL_HEADLINES_GROUPS")
+AIRING_GROUPS = get_collection("AIRING_GROUPS")
+CRUNCHY_GROUPS = get_collection("CRUNCHY_GROUPS")
+SUBSPLEASE_GROUPS = get_collection("SUBSPLEASE_GROUPS")
+HEADLINES_GROUPS = get_collection("HEADLINES_GROUPS")
+MAL_HEADLINES_GROUPS = get_collection("MAL_HEADLINES_GROUPS")
 
 CHAT_OWNER = ChatMemberStatus.OWNER
 MEMBER = ChatMemberStatus.MEMBER
@@ -171,10 +171,10 @@ _MEDIA_CACHE_MAP: dict[str, Any] = {
 }
 
 _SETTINGS_TOGGLE_COLLECTIONS = {
-    "sfw": (SFW_GRPS, "_id"),
-    "notif": (AG, "_id"),
-    "cr": (CG, "_id"),
-    "sp": (SG, "_id"),
+    "sfw": (SFW_GROUPS, "_id"),
+    "notif": (AIRING_GROUPS, "_id"),
+    "cr": (CRUNCHY_GROUPS, "_id"),
+    "sp": (SUBSPLEASE_GROUPS, "_id"),
 }
 
 
@@ -424,7 +424,7 @@ def _is_result_adult(result: tuple | list) -> bool:
 
 async def _is_sfw_group(chat_id: int) -> bool:
     """Return True if 18+ content filtering is enabled for `chat_id`."""
-    return bool(await SFW_GRPS.find_one({"_id": int(chat_id)}))
+    return bool(await SFW_GROUPS.find_one({"_id": int(chat_id)}))
 
 
 async def _require_callback_admin(
@@ -455,22 +455,22 @@ async def _build_settings_keyboard(chat_id: int) -> InlineKeyboardMarkup:
     """Build the 6-row group `/settings` inline keyboard reflecting live DB state."""
     sfw_label = (
         "NSFW: Not Allowed"
-        if await SFW_GRPS.find_one({"_id": int(chat_id)})
+        if await SFW_GROUPS.find_one({"_id": int(chat_id)})
         else "NSFW: Allowed"
     )
     notif_label = (
         "Airing notifications: ON"
-        if await AG.find_one({"_id": chat_id})
+        if await AIRING_GROUPS.find_one({"_id": chat_id})
         else "Airing notifications: OFF"
     )
     crunchy_label = (
         "Crunchyroll Updates: ON"
-        if await CG.find_one({"_id": chat_id})
+        if await CRUNCHY_GROUPS.find_one({"_id": chat_id})
         else "Crunchyroll Updates: OFF"
     )
     subsplease_label = (
         "Subsplease Updates: ON"
-        if await SG.find_one({"_id": chat_id})
+        if await SUBSPLEASE_GROUPS.find_one({"_id": chat_id})
         else "Subsplease Updates: OFF"
     )
     return InlineKeyboardMarkup(
@@ -599,11 +599,11 @@ async def _fetch_media_result(
             query_key, page=page, auth=True, user=auth_user_id, cid=group_context_id
         )
     if media_type == "AIRING":
-        return await get_airing(query_key, auth=True, user=auth_user_id, ind=page)
+        return await get_airing(query_key, auth=True, user=auth_user_id, page=page)
     if media_type == "CHARACTER":
         return await get_character(query_key, page, auth=True, user=auth_user_id)
     return await get_studios(
-        query_key, page, user=auth_user_id, auth=True, duser=display_user_id
+        query_key, page, user=auth_user_id, auth=True, display_user=display_user_id
     )
 
 
@@ -665,13 +665,13 @@ async def _call_get_top_animes(
 
 
 async def _call_browse(tab: str, chat_id: int) -> str:
-    """Invoke `browse_`, forwarding `sfw` or `cid` if supported by `data_parser`."""
-    params = inspect.signature(browse_).parameters
+    """Invoke `get_browse`, forwarding `sfw` or `cid` if supported by `data_parser`."""
+    params = inspect.signature(get_browse).parameters
     if "sfw" in params:
-        return await browse_(tab, sfw=await _is_sfw_group(chat_id))
+        return await get_browse(tab, sfw=await _is_sfw_group(chat_id))
     if "cid" in params:
-        return await browse_(tab, cid=chat_id)
-    return await browse_(tab)
+        return await get_browse(tab, cid=chat_id)
+    return await get_browse(tab)
 
 
 def _extract_anilist_uid_from_card_url(card_url: str) -> int | None:
@@ -885,7 +885,7 @@ async def studio_cmd(client: Client, message: Message):
     query_key = await _store_query("STUDIO", search_query)
 
     result = await get_studios(
-        query_key, 1, user=auth_user_id, duser=display_user_id, auth=is_authorized
+        query_key, 1, user=auth_user_id, display_user=display_user_id, auth=is_authorized
     )
     if len(result) == 1:
         await _reply_ephemeral(message, "No results found!!!")
@@ -1076,7 +1076,7 @@ async def activity_cmd(client: Client, message: Message):
         return
 
     photo_url, activity_text, _ = await get_user_activity(
-        anilist_uid, user=int(auth_user_id), duser=int(display_user_id)
+        anilist_uid, user=int(auth_user_id), display_user=int(display_user_id)
     )
     buttons = InlineKeyboardMarkup(
         [[InlineKeyboardButton("Profile", url=f"https://anilist.co/user/{anilist_uid}")]]
@@ -1316,7 +1316,7 @@ async def studio_pg_btn(client: Client, cq: CallbackQuery):
         query_key,
         page=int(page_str),
         user=auth_user_id,
-        duser=display_user_id,
+        display_user=display_user_id,
         auth=is_authorized,
     )
     if len(result) == 1:
@@ -1450,7 +1450,7 @@ async def flex_btn(client: Client, cq: CallbackQuery):
     auth_user_id = await _resolve_auth_user(display_user_id)
 
     photo_url, caption, buttons = await get_user_activity(
-        anilist_uid, user=auth_user_id, duser=display_user_id
+        anilist_uid, user=auth_user_id, display_user=display_user_id
     )
     await _edit_media_safe(
         cq, photo_url, caption or "No recent activity found.", reply_markup=buttons
@@ -1512,7 +1512,7 @@ async def favourites_btn(client: Client, cq: CallbackQuery):
         category,
         page_str,
         has_back,
-        duser=display_user_id,
+        display_user=display_user_id,
     )
     await _edit_media_safe(cq, photo_url, caption, reply_markup=buttons)
 
@@ -1913,22 +1913,22 @@ async def headlines_btn(client: Client, cq: CallbackQuery):
         return
 
     if action == "lchd":
-        if await HD.find_one({"_id": chat_id}):
-            await HD.find_one_and_delete({"_id": chat_id})
+        if await HEADLINES_GROUPS.find_one({"_id": chat_id}):
+            await HEADLINES_GROUPS.find_one_and_delete({"_id": chat_id})
         else:
-            await HD.insert_one({"_id": chat_id})
+            await HEADLINES_GROUPS.insert_one({"_id": chat_id})
     elif action == "malhd":
-        if await MHD.find_one({"_id": chat_id}):
-            await MHD.find_one_and_delete({"_id": chat_id})
+        if await MAL_HEADLINES_GROUPS.find_one({"_id": chat_id}):
+            await MAL_HEADLINES_GROUPS.find_one_and_delete({"_id": chat_id})
         else:
-            await MHD.insert_one({"_id": chat_id})
+            await MAL_HEADLINES_GROUPS.insert_one({"_id": chat_id})
 
     livechart_label = (
-        "LiveChart: ON" if await HD.find_one({"_id": chat_id}) else "LiveChart: OFF"
+        "LiveChart: ON" if await HEADLINES_GROUPS.find_one({"_id": chat_id}) else "LiveChart: OFF"
     )
     mal_label = (
         "MyAnimeList: ON"
-        if await MHD.find_one({"_id": chat_id})
+        if await MAL_HEADLINES_GROUPS.find_one({"_id": chat_id})
         else "MyAnimeList: OFF"
     )
     keyboard = InlineKeyboardMarkup(
@@ -1963,20 +1963,20 @@ async def change_ui_btn(client: Client, cq: CallbackQuery):
         return
     await cq.answer()
 
-    existing_ui = await GUI.find_one({"_id": chat_id})
+    existing_ui = await GROUP_UI_COLL.find_one({"_id": chat_id})
     if selected_option in ("Caps", "UPPER"):
         if existing_ui:
-            await GUI.update_one({"_id": chat_id}, {"$set": {"cs": selected_option}})
+            await GROUP_UI_COLL.update_one({"_id": chat_id}, {"$set": {"cs": selected_option}})
         else:
-            await GUI.insert_one({"_id": chat_id, "bl": "➤", "cs": selected_option})
+            await GROUP_UI_COLL.insert_one({"_id": chat_id, "bl": "➤", "cs": selected_option})
     elif selected_option != "call":
         bullet_value = None if selected_option == "None" else selected_option
         if existing_ui:
-            await GUI.update_one({"_id": chat_id}, {"$set": {"bl": bullet_value}})
+            await GROUP_UI_COLL.update_one({"_id": chat_id}, {"$set": {"bl": bullet_value}})
         else:
-            await GUI.insert_one({"_id": chat_id, "bl": bullet_value, "cs": "UPPER"})
+            await GROUP_UI_COLL.insert_one({"_id": chat_id, "bl": bullet_value, "cs": "UPPER"})
 
-    updated_ui = await GUI.find_one({"_id": chat_id})
+    updated_ui = await GROUP_UI_COLL.find_one({"_id": chat_id})
     current_bullet = updated_ui["bl"] if updated_ui else "➤"
     current_case = updated_ui["cs"] if updated_ui else "UPPER"
 
@@ -2070,7 +2070,7 @@ async def archive_cmd(client: Client, message: Message):
         return
     user_id = extract_user_id(message)
     tokens = (message.text or message.caption or "").split()[1:]
-    season_arg, year_arg = season_()
+    season_arg, year_arg = get_current_season()
     for token in tokens:
         upper_token = token.upper()
         if upper_token in _SEASONS:
@@ -2711,7 +2711,7 @@ async def _inline_search_media(
     else:
         variables["search"] = search_arg
 
-    response = await return_json_senpai(_INLINE_MEDIA_QUERY, variables, auth=False)
+    response = await query_anilist_graphql(_INLINE_MEDIA_QUERY, variables, auth=False)
     media_items = ((response.get("data") or {}).get("Page") or {}).get("media") or []
     media_items = [item for item in media_items if item and not item.get("isAdult")]
     if not media_items:
@@ -2732,7 +2732,7 @@ async def _inline_search_media(
         english = titles.get("english")
         native = titles.get("native")
         display_title = english or romaji
-        flag = cflag(item.get("countryOfOrigin"))
+        flag = country_to_flag(item.get("countryOfOrigin"))
         fmt = item.get("format") or "N/A"
         status = item.get("status") or "N/A"
         score = f"{item['averageScore']}%" if item.get("averageScore") is not None else "N/A"
@@ -2810,7 +2810,7 @@ async def _inline_search_character(search_arg: str) -> list[InlineQueryResultArt
     variables: dict[str, Any] = (
         {"id": int(search_arg)} if search_arg.isdigit() else {"search": search_arg}
     )
-    response = await return_json_senpai(_INLINE_CHARACTER_QUERY, variables, auth=False)
+    response = await query_anilist_graphql(_INLINE_CHARACTER_QUERY, variables, auth=False)
     characters = ((response.get("data") or {}).get("Page") or {}).get("characters") or []
     if not characters:
         return _inline_notice_article(
@@ -2883,7 +2883,7 @@ async def _inline_search_staff(search_arg: str) -> list[InlineQueryResultArticle
     variables: dict[str, Any] = (
         {"id": int(search_arg)} if search_arg.isdigit() else {"search": search_arg}
     )
-    response = await return_json_senpai(_INLINE_STAFF_QUERY, variables, auth=False)
+    response = await query_anilist_graphql(_INLINE_STAFF_QUERY, variables, auth=False)
     staff_items = ((response.get("data") or {}).get("Page") or {}).get("staff") or []
     if not staff_items:
         return _inline_notice_article(

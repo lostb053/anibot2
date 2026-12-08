@@ -8,7 +8,7 @@ from pyrogram.enums import ParseMode
 from pyrogram.errors import MessageNotModified
 from pyrogram.types import Message
 
-from .. import BOT_NAME, OWNER, TRIGGERS as trg, anibot
+from .. import BOT_NAME, OWNER, TRIGGERS, anibot
 from ..client import HanabiClient
 
 
@@ -22,7 +22,7 @@ def _html_mono(value: str) -> str:
     filters.user(OWNER)
     & filters.command(
         ["gitpull", f"gitpull{BOT_NAME}", "restart", f"restart{BOT_NAME}"],
-        prefixes=trg,
+        prefixes=TRIGGERS,
     )
 )
 async def gitpull_or_restart(client: HanabiClient, message: Message):

@@ -642,12 +642,13 @@ async def get_user_from_channel(cid) -> Optional[int]:
     return doc.get("usr") if doc else None
 
 
-async def return_json_senpai(
+async def query_anilist_graphql(
     query: str,
     vars_: dict,
     auth: bool = False,
     user: Optional[int] = None,
 ) -> dict:
+    """Execute an AniList GraphQL request with optional auth token and retry logic."""
     url = "https://graphql.anilist.co"
     headers = {
         "Content-Type": "application/json",
@@ -692,7 +693,8 @@ _COUNTRY_FLAGS = {
 }
 
 
-def cflag(country) -> str:
+def country_to_flag(country) -> str:
+    """Return Unicode regional flag emoji for a 2-letter country code, or ''."""
     return _COUNTRY_FLAGS.get(country, "")
 
 
@@ -819,14 +821,14 @@ def _scheduled_buttons(day_idx: int, user: int) -> list:
     if day_idx > 0:
         row.append(
             InlineKeyboardButton(
-                str(day_(day_idx - 1)),
+                str(get_weekday_name(day_idx - 1)),
                 callback_data=_checked_cb(f"sched_{day_idx - 1}_{user}"),
             )
         )
     if day_idx < 6:
         row.append(
             InlineKeyboardButton(
-                str(day_(day_idx + 1)),
+                str(get_weekday_name(day_idx + 1)),
                 callback_data=_checked_cb(f"sched_{day_idx + 1}_{user}"),
             )
         )
@@ -853,15 +855,15 @@ def _relation_buttons(result: list, auth: bool, user: int) -> list:
 
 
 def _pagination_buttons(
-    media: str, qry: str, lspage: int, has_next: bool, auth: bool, user: int
+    media: str, query_suffix: str, list_page: int, has_next: bool, auth: bool, user: int
 ) -> list:
     row = []
-    if lspage > 1:
+    if list_page > 1:
         row.append(
             InlineKeyboardButton(
                 text="Prev",
                 callback_data=_checked_cb(
-                    f"page_{media}{qry}_{lspage - 1}_{auth}_{user}"
+                    f"page_{media}{query_suffix}_{list_page - 1}_{auth}_{user}"
                 ),
             )
         )
@@ -870,7 +872,7 @@ def _pagination_buttons(
             InlineKeyboardButton(
                 text="Next",
                 callback_data=_checked_cb(
-                    f"page_{media}{qry}_{lspage + 1}_{auth}_{user}"
+                    f"page_{media}{query_suffix}_{list_page + 1}_{auth}_{user}"
                 ),
             )
         )
@@ -888,26 +890,26 @@ def get_btns(
 ) -> InlineKeyboardMarkup:
     """Build inline action and pagination keyboard for AniList/schedule cards."""
     buttons = []
-    qry = f"_{list_query}" if list_query is not None else ""
-    pg = f"_{list_page}" if list_page is not None else ""
+    query_suffix = f"_{list_query}" if list_query is not None else ""
+    page_suffix = f"_{list_page}" if list_page is not None else ""
     if media == "ANIME" and sfw == "False":
         buttons.append([
             InlineKeyboardButton(
                 "Characters",
                 callback_data=_checked_cb(
-                    f"char_{result[2][0]}_ANI{qry}{pg}_{auth}_1_{user}"
+                    f"char_{result[2][0]}_ANI{query_suffix}{page_suffix}_{auth}_1_{user}"
                 ),
             ),
             InlineKeyboardButton(
                 "Description",
                 callback_data=_checked_cb(
-                    f"desc_{result[2][0]}_ANI{qry}{pg}_{auth}_{user}"
+                    f"desc_{result[2][0]}_ANI{query_suffix}{page_suffix}_{auth}_{user}"
                 ),
             ),
             InlineKeyboardButton(
                 "List Series",
                 callback_data=_checked_cb(
-                    f"ls_{result[2][0]}_ANI{qry}{pg}_{auth}_{user}"
+                    f"ls_{result[2][0]}_ANI{query_suffix}{page_suffix}_{auth}_{user}"
                 ),
             ),
         ])
@@ -916,7 +918,7 @@ def get_btns(
             InlineKeyboardButton(
                 "Description",
                 callback_data=_checked_cb(
-                    f"desc_{result[2][0]}_CHAR{qry}{pg}_{auth}_{user}"
+                    f"desc_{result[2][0]}_CHAR{query_suffix}{page_suffix}_{auth}_{user}"
                 ),
             )
         ])
@@ -924,7 +926,7 @@ def get_btns(
             InlineKeyboardButton(
                 "List Series",
                 callback_data=_checked_cb(
-                    f"lsc_{result[2][0]}{qry}{pg}_{auth}_{user}"
+                    f"lsc_{result[2][0]}{query_suffix}{page_suffix}_{auth}_{user}"
                 ),
             )
         ])
@@ -943,7 +945,7 @@ def get_btns(
     if list_query is not None and list_page is not None and len(result) > 1:
         buttons.extend(
             _pagination_buttons(
-                media, qry, int(list_page), bool(result[1][1]), auth, user
+                media, query_suffix, int(list_page), bool(result[1][1]), auth, user
             )
         )
     return InlineKeyboardMarkup(buttons)
@@ -957,41 +959,41 @@ def get_auth_btns(
     list_page: Optional[int] = None,
 ) -> list:
     """Build authenticated Favourite, List Status, and Progress buttons."""
-    btn = []
-    qry = f"_{list_query}" if list_query is not None else ""
-    pg = f"_{list_page}" if list_page is not None else ""
+    buttons = []
+    query_suffix = f"_{list_query}" if list_query is not None else ""
+    page_suffix = f"_{list_page}" if list_page is not None else ""
     if media == "CHARACTER":
-        btn.append(
+        buttons.append(
             InlineKeyboardButton(
                 text="Add to Favs" if data[1] is not True else "Remove from Favs",
-                callback_data=_checked_cb(f"fav_{media}_{data[0]}{qry}{pg}_{user}"),
+                callback_data=_checked_cb(f"fav_{media}_{data[0]}{query_suffix}{page_suffix}_{user}"),
             )
         )
     else:
-        btn.append(
+        buttons.append(
             InlineKeyboardButton(
                 text="Add to Favs" if data[3] is not True else "Remove from Favs",
-                callback_data=_checked_cb(f"fav_{media}_{data[0]}{qry}{pg}_{user}"),
+                callback_data=_checked_cb(f"fav_{media}_{data[0]}{query_suffix}{page_suffix}_{user}"),
             )
         )
-        btn.append(
+        buttons.append(
             InlineKeyboardButton(
                 text="Add to List" if data[1] is False else "Update in List",
                 callback_data=_checked_cb(
-                    f"lsadd_{media}_{data[0]}{qry}{pg}_{user}"
+                    f"lsadd_{media}_{data[0]}{query_suffix}{page_suffix}_{user}"
                     if data[1] is False
-                    else f"lsupdt_{media}_{data[0]}_{data[2]}{qry}{pg}_{user}"
+                    else f"lsupdt_{media}_{data[0]}_{data[2]}{query_suffix}{page_suffix}_{user}"
                 ),
             )
         )
         if media in ("ANIME", "MANGA"):
-            btn.append(
+            buttons.append(
                 InlineKeyboardButton(
                     text="Progress",
                     callback_data=_checked_cb(f"progmenu_{media}_{data[0]}_{user}"),
                 )
             )
-    return btn
+    return buttons
 
 
 def get_progress_buttons(
@@ -1055,11 +1057,13 @@ _DAYS = (
 _SEASONS = ("WINTER", "SPRING", "SUMMER", "FALL")
 
 
-def day_(x: int) -> str:
-    return _DAYS[x]
+def get_weekday_name(day_index: int) -> str:
+    """Return weekday name for 0-based index (0=Monday .. 6=Sunday)."""
+    return _DAYS[day_index]
 
 
-def season_(future: bool = False) -> tuple[str, int]:
+def get_current_season(future: bool = False) -> tuple[str, int]:
+    """Return the current (or next when `future=True`) AniList season and year."""
     now = datetime.now(timezone.utc)
     month = now.month + (3 if future else 0)
     year = now.year + (1 if month > 12 else 0)

@@ -8,7 +8,7 @@ from pyrogram import Client, filters
 from pyrogram.errors import MessageNotModified
 from pyrogram.types import CallbackQuery, Message
 
-from .. import BOT_NAME, TRIGGERS as trg, anibot
+from .. import BOT_NAME, TRIGGERS, anibot
 from ..utils.data_parser import get_scheduled
 from ..utils.helper import (
     check_user,
@@ -19,7 +19,7 @@ from ..utils.helper import (
     truncate_text,
 )
 
-_SCHED_FILTER = filters.command(["schedule", f"schedule{BOT_NAME}"], prefixes=trg)
+_SCHED_FILTER = filters.command(["schedule", f"schedule{BOT_NAME}"], prefixes=TRIGGERS)
 
 
 @anibot.on_message(_SCHED_FILTER)

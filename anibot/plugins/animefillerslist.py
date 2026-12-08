@@ -13,7 +13,7 @@ from pyrogram.types import (
     Message,
 )
 
-from .. import BOT_NAME, TRIGGERS as trg, anibot
+from .. import BOT_NAME, TRIGGERS, anibot
 from ..utils.data_parser import parse_filler, search_filler
 from ..utils.helper import (
     BoundedDict,
@@ -30,7 +30,7 @@ from ..utils.helper import (
 FILLERS: BoundedDict = BoundedDict(maxsize=300)
 _MAX_FILLER_BUTTONS = 45
 
-_FILLERS_FILTER = filters.command(["fillers", f"fillers{BOT_NAME}"], prefixes=trg)
+_FILLERS_FILTER = filters.command(["fillers", f"fillers{BOT_NAME}"], prefixes=TRIGGERS)
 
 
 def _format_filler_text(title: str, result: dict | None) -> str:

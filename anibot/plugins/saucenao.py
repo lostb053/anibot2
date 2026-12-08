@@ -22,7 +22,7 @@ from pyrogram.types import (
     Message,
 )
 
-from .. import BOT_NAME, SAUCENAO_API_KEY, TRIGGERS as trg, anibot, get_session
+from .. import BOT_NAME, SAUCENAO_API_KEY, TRIGGERS, anibot, get_session
 from ..utils.helper import (
     BoundedDict,
     cache_get,
@@ -39,7 +39,7 @@ SAUCENAO_URL = "https://saucenao.com/search.php"
 SAUCE_CACHE: BoundedDict = BoundedDict(maxsize=300)
 MIN_SIMILARITY = 55.0
 
-_SAUCE_FLT = filters.command(["sauce", f"sauce{BOT_NAME}"], prefixes=trg)
+_SAUCE_FLT = filters.command(["sauce", f"sauce{BOT_NAME}"], prefixes=TRIGGERS)
 
 
 def _read_file_bytes(file_path: str) -> bytes:

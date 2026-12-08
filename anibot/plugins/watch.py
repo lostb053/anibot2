@@ -13,8 +13,8 @@ from pyrogram.types import (
     Message,
 )
 
-from .. import BOT_NAME, TRIGGERS as trg, anibot
-from ..utils.data_parser import get_wo, get_wols
+from .. import BOT_NAME, TRIGGERS, anibot
+from ..utils.data_parser import get_watch_order, search_watch_order
 from ..utils.helper import (
     BoundedDict,
     cache_get,
@@ -30,7 +30,7 @@ from ..utils.helper import (
 WATCH_CACHE: BoundedDict = BoundedDict(maxsize=300)
 _MAX_WATCH_BUTTONS = 45
 
-_WATCH_FILTER = filters.command(["watch", f"watch{BOT_NAME}"], prefixes=trg)
+_WATCH_FILTER = filters.command(["watch", f"watch{BOT_NAME}"], prefixes=TRIGGERS)
 
 
 def _build_series_buttons(entries: list, user_id: int | str) -> InlineKeyboardMarkup:
@@ -62,7 +62,7 @@ async def get_watch_order(client: Client, message: Message):
     query = args[1].strip()
     user_id = extract_user_id(message)
     try:
-        entries = await get_wols(query)
+        entries = await search_watch_order(query)
     except (aiohttp.ClientError, asyncio.TimeoutError):
         return await message.reply_text(
             "Could not reach watch-order service right now. Try again later."
@@ -97,7 +97,7 @@ async def watch_order_cb(client: Client, cq: CallbackQuery):
         return await cq.answer("Invalid watch-order parameters.", show_alert=True)
 
     try:
-        watch_text, total = await get_wo(group_id, page)
+        watch_text, total = await get_watch_order(group_id, page)
     except (aiohttp.ClientError, asyncio.TimeoutError):
         return await cq.answer(
             "Could not reach watch-order service right now.", show_alert=True
@@ -150,7 +150,7 @@ async def watch_search_cb(client: Client, cq: CallbackQuery):
         WATCH_CACHE[token] = query
 
     try:
-        entries = await get_wols(query)
+        entries = await search_watch_order(query)
     except (aiohttp.ClientError, asyncio.TimeoutError):
         return await cq.answer(
             "Could not reach watch-order service right now.", show_alert=True

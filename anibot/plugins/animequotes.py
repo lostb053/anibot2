@@ -13,7 +13,7 @@ from pyrogram.types import (
     Message,
 )
 
-from .. import BOT_NAME, TRIGGERS as trg, anibot, get_session
+from .. import BOT_NAME, TRIGGERS, anibot, get_session
 from ..utils.helper import (
     check_user,
     control_user,
@@ -24,7 +24,7 @@ from ..utils.helper import (
 
 ANIMECHAN_URL = "https://api.animechan.io/v1/quotes/random"
 
-_QUOTE_FILTER = filters.command(["quote", f"quote{BOT_NAME}"], prefixes=trg)
+_QUOTE_FILTER = filters.command(["quote", f"quote{BOT_NAME}"], prefixes=TRIGGERS)
 
 
 async def _fetch_quote() -> dict | None:

@@ -29,7 +29,7 @@ from pyrogram.types import (
 import tracemoepy
 from tracemoepy.errors import ServerError
 
-from .. import BOT_NAME, DOWN_PATH, TRIGGERS as trg, anibot, get_session
+from .. import BOT_NAME, DOWN_PATH, TRIGGERS, anibot, get_session
 from ..utils.data_parser import check_if_adult
 from ..utils.db import get_collection
 from ..utils.helper import (
@@ -48,11 +48,11 @@ from ..utils.helper import (
 from .anilist import failed_pic, no_pic
 
 logger = logging.getLogger(__name__)
-SFW_GRPS = get_collection("SFW_GROUPS")
+SFW_GROUPS = get_collection("SFW_GROUPS")
 
 TRACE_MOE: BoundedDict = BoundedDict(maxsize=300)
 
-_REVERSE_FILTER = filters.command(["reverse", f"reverse{BOT_NAME}"], prefixes=trg)
+_REVERSE_FILTER = filters.command(["reverse", f"reverse{BOT_NAME}"], prefixes=TRIGGERS)
 
 
 def _extract_entry_details(entry: dict) -> tuple[str, int | None, str | None, bool | None]:
@@ -105,7 +105,7 @@ async def _is_blocked_nsfw(
     chat_id: int, anilist_id: int | None, inline_adult: bool | None
 ) -> bool:
     """Return True if the chat enforces SFW mode and the matched anime is 18+."""
-    if not await SFW_GRPS.find_one({"_id": int(chat_id)}):
+    if not await SFW_GROUPS.find_one({"_id": int(chat_id)}):
         return False
     if inline_adult is not None:
         return inline_adult

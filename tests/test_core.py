@@ -532,15 +532,15 @@ class TestHelperUtilities(unittest.TestCase):
         )
 
     def test_season_and_day_helpers(self):
-        from anibot.utils.helper import cflag, day_, season_
+        from anibot.utils.helper import country_to_flag, get_current_season, get_weekday_name
 
-        season, year = season_()
+        season, year = get_current_season()
         self.assertIn(season, ("WINTER", "SPRING", "SUMMER", "FALL"))
         self.assertIsInstance(year, int)
-        self.assertEqual(day_(0), "Monday")
-        self.assertEqual(day_(6), "Sunday")
-        self.assertEqual(cflag("XX"), "")
-        self.assertTrue(cflag("JP"))
+        self.assertEqual(get_weekday_name(0), "Monday")
+        self.assertEqual(get_weekday_name(6), "Sunday")
+        self.assertEqual(country_to_flag("XX"), "")
+        self.assertTrue(country_to_flag("JP"))
 
     def test_get_thread_id_requires_topic_message(self):
         from anibot.utils.helper import get_thread_id
@@ -868,14 +868,14 @@ class TestDataParserAsync(unittest.TestCase):
 
         os.environ["PREFERRED_LANGUAGE"] = "es"
         with mock.patch.object(self.dp.asyncio, "to_thread", _inline_to_thread), \
-                mock.patch.object(self.dp.tr, "translate", side_effect=google_new_transError("boom")):
+                mock.patch.object(self.dp.translator, "translate", side_effect=google_new_transError("boom")):
             self.assertEqual(await self.dp._translate_if_configured("Original"), "Original")
 
     @async_test
     async def test_translate_joins_list_results(self):
         os.environ["PREFERRED_LANGUAGE"] = "es"
         with mock.patch.object(self.dp.asyncio, "to_thread", _inline_to_thread), \
-                mock.patch.object(self.dp.tr, "translate", return_value=["Hola", "mundo"]):
+                mock.patch.object(self.dp.translator, "translate", return_value=["Hola", "mundo"]):
             translated = await self.dp._translate_if_configured("Hello world")
         self.assertNotIn("[", translated)
         self.assertIn("Hola", translated)
@@ -888,7 +888,7 @@ class TestDataParserAsync(unittest.TestCase):
             await self.dp.get_archive("WINTER", 2024, page=1, sfw=True)
             self.assertIs(mock_query.await_args.args[1].get("isAdult"), False)
 
-            await self.dp.browse_("trending", sfw=True)
+            await self.dp.get_browse("trending", sfw=True)
             self.assertIs(mock_query.await_args.args[1].get("isAdult"), False)
 
             await self.dp.get_top_animes("Action", 1, 99, sfw=True)

@@ -1,10 +1,11 @@
-"""Weekday airing schedule plugin powered by Jikan v4."""
+"""Weekday airing schedule plugin (AniList airing schedules; the module name predates the switch)."""
 
 import asyncio
 from contextlib import suppress
 
 import aiohttp
 from pyrogram import Client, filters
+from pyrogram.enums import ParseMode
 from pyrogram.errors import MessageNotModified
 from pyrogram.types import CallbackQuery, Message
 
@@ -45,7 +46,7 @@ async def get_scheduled_cmd(client: Client, message: Message):
     buttons = get_btns("SCHEDULED", result=[weekday_idx], user=user_id)
     with suppress(MessageNotModified):
         await status_msg.edit_text(
-            truncate_text(schedule_text), reply_markup=buttons
+            truncate_text(schedule_text), reply_markup=buttons, parse_mode=ParseMode.HTML
         )
 
 
@@ -76,6 +77,6 @@ async def schedule_cb(client: Client, cq: CallbackQuery):
     buttons = get_btns("SCHEDULED", result=[day_idx], user=user_id)
     with suppress(MessageNotModified):
         await cq.edit_message_text(
-            truncate_text(schedule_text), reply_markup=buttons
+            truncate_text(schedule_text), reply_markup=buttons, parse_mode=ParseMode.HTML
         )
     await cq.answer()

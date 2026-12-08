@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import html
+import logging
 import os
 import re
 import time
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import aiohttp
@@ -23,7 +24,6 @@ from .helper import (
     country_to_flag,
     format_duration_ms,
     get_current_season,
-    get_weekday_name,
     ordinal_suffix,
     query_anilist_graphql,
     truncate_text,
@@ -58,7 +58,7 @@ _FILLER_SHOWS_CACHE: dict[str, Any] = {
     "expires_at": 0.0,
     "fetcher": None,
 }
-_SCHEDULE_CACHE: dict[int, tuple[str, float, Any]] = {}
+_SCHEDULE_CACHE: dict[int, tuple[str, float, Any]] = {}  # keyed by UTC date ordinal
 
 # Field labels used in media cards; groups can switch them to UPPER case via /settings.
 _UI_LABELS = {
@@ -2444,44 +2444,109 @@ async def _fetch_text(url: str) -> str:
 #### Jikanpy part ####
 
 
+AIRING_SCHEDULE_QUERY = """
+query ($start: Int, $end: Int, $page: Int) {
+    Page (page: $page, perPage: 50) {
+        pageInfo {
+            hasNextPage
+        }
+        airingSchedules (airingAt_greater: $start, airingAt_lesser: $end, sort: TIME) {
+            airingAt
+            episode
+            media {
+                id
+                isAdult
+                title {
+                    romaji
+                    english
+                    native
+                }
+            }
+        }
+    }
+}
+"""
+_SCHEDULE_MAX_PAGES = 4  # a busy day is ~30 entries, so 200 is plenty
+_LOG = logging.getLogger(__name__)
+
+
 async def get_scheduled(day_index: int = 9) -> tuple[str, int]:
-    """Fetch scheduled airing anime for a weekday (0=Monday .. 6=Sunday, 9=today) via Jikan v4."""
-    weekday_idx = datetime.now().weekday() if day_index == 9 else int(day_index) % 7
+    """List episodes airing on a weekday (0=Monday .. 6=Sunday, 9=today) from AniList, as HTML.
+
+    The day is the next UTC calendar day with that weekday (today included), and times are UTC.
+    Jikan's public API, which this used to call, shut down on 2026-10-01.
+    """
+    today = datetime.now(timezone.utc).date()
+    weekday_idx = today.weekday() if day_index == 9 else int(day_index) % 7
+    day = today + timedelta(days=(weekday_idx - today.weekday()) % 7)
     now = time.monotonic()
-    cached = _SCHEDULE_CACHE.get(weekday_idx)
-    if cached is not None and cached[1] > now and cached[2] is _fetch_json:
+    cached = _SCHEDULE_CACHE.get(day.toordinal())
+    if cached is not None and cached[1] > now and cached[2] is _query_anilist:
         return cached[0], weekday_idx
 
-    day_name = str(get_weekday_name(weekday_idx)).lower()
-    payload = await _fetch_json(f"https://api.jikan.moe/v4/schedules/{day_name}")
-    if not isinstance(payload, dict):
-        payload = await _fetch_json(
-            "https://api.jikan.moe/v4/schedules",
-            params={"filter": day_name},
-        ) or {}
+    day_start = int(datetime(day.year, day.month, day.day, tzinfo=timezone.utc).timestamp())
+    schedules: list[Any] = []
+    error: str | None = None
+    more_pages = False
+    for page in range(1, _SCHEDULE_MAX_PAGES + 1):
+        response = await _query_anilist(
+            AIRING_SCHEDULE_QUERY,
+            {"start": day_start - 1, "end": day_start + 86400, "page": page},
+        )
+        error = _extract_error_message(response)
+        if error:
+            _LOG.warning("AniList schedule fetch failed on page %d: %s", page, error)
+            break  # keep what earlier pages returned, but don't cache a partial day
+        page_data = (response.get("data") or {}).get("Page") or {}
+        schedules.extend(page_data.get("airingSchedules") or [])
+        more_pages = bool((page_data.get("pageInfo") or {}).get("hasNextPage"))
+        if not more_pages:
+            break
 
-    scheduled_items = payload.get("data") if isinstance(payload, dict) else []
-    heading = f"Scheduled animes for {day_name.capitalize()}\n\n"
-    if not isinstance(scheduled_items, list) or not scheduled_items:
-        return f"{heading}No scheduled animes found.\n", weekday_idx
-
+    heading = f"<b>Airing on {day:%A, %d %b}</b> (UTC)\n\n"
+    bot_username = _bot_username()
     lines: list[str] = []
-    for entry in scheduled_items:
-        if not isinstance(entry, dict):
+    for entry in schedules:
+        media = entry.get("media") if isinstance(entry, dict) else None
+        if not isinstance(media, dict) or media.get("isAdult") or not media.get("id"):
             continue
-        titles = entry.get("titles")
-        if isinstance(titles, list) and titles and isinstance(titles[0], dict):
-            anime_title = titles[0].get("title") or entry.get("title") or "Unknown"
-        else:
-            anime_title = entry.get("title") or "Unknown"
-        lines.append(f"• `{anime_title}`")
+        title = _pick_title(media.get("title"), prefer_english=True)
+        url = (
+            f"https://t.me/{bot_username}?start=anime_{media['id']}"
+            if bot_username
+            else f"https://anilist.co/anime/{media['id']}"
+        )
+        aired = datetime.fromtimestamp(int(entry.get("airingAt") or 0), timezone.utc)
+        episode = f" · Ep {entry['episode']}" if entry.get("episode") else ""
+        lines.append(
+            f'<code>{aired:%H:%M}</code> <a href="{html.escape(url, quote=True)}">'
+            f"{html.escape(title)}</a>{episode}"
+        )
 
-    result_text = heading + "\n".join(lines) + "\n"
-    if lines:
-        _SCHEDULE_CACHE[weekday_idx] = (
+    if not lines:
+        if error:
+            return f"{heading}Couldn't load the schedule: {html.escape(error[:200])}\n", weekday_idx
+        return f"{heading}No episodes scheduled.\n", weekday_idx
+
+    # Cut whole lines (never mid-tag) so the HTML stays valid under Telegram's 4096 limit.
+    kept, budget = [], 3900 - len(heading)
+    for line in lines:
+        if budget - len(line) - 1 < 0:
+            break
+        kept.append(line)
+        budget -= len(line) + 1
+    if len(kept) < len(lines):
+        kept.append(f"…and {len(lines) - len(kept)} more")
+    if error:
+        kept.append("<i>AniList stopped responding, so this list may be incomplete.</i>")
+    elif more_pages:
+        kept.append("<i>Showing the first entries only; more are listed on AniList.</i>")
+    result_text = heading + "\n".join(kept) + "\n"
+    if not error:
+        _SCHEDULE_CACHE[day.toordinal()] = (
             result_text,
             now + _SCHEDULE_CACHE_TTL_SECONDS,
-            _fetch_json,
+            _query_anilist,
         )
     return result_text, weekday_idx
 

@@ -1908,6 +1908,110 @@ class TestBotPlugin(unittest.TestCase):
             self.assertIn(cmd, self.bot.CMD)
 
     @async_test
+    async def test_connect_checks_owner_before_each_enrollment(self):
+        from pyrogram.enums import ChatMemberStatus, ChatType
+        from pyrogram.errors import ChatAdminRequired
+
+        user_id = 4242
+        self.message.from_user.id = user_id
+        self.message.reply_text = mock.AsyncMock()
+        handler = inspect.unwrap(self.bot.connect_)
+        for chat_type in (ChatType.PRIVATE, ChatType.SUPERGROUP):
+            for status in (ChatMemberStatus.ADMINISTRATOR, None, ChatMemberStatus.OWNER):
+                with self.subTest(chat_type=chat_type, status=status):
+                    private = chat_type == ChatType.PRIVATE
+                    self.message.chat = SimpleNamespace(
+                        id=user_id if private else CHANNEL_ID, type=chat_type
+                    )
+                    self.message.text = f"/connect {CHANNEL_ID}" if private else "/connect"
+                    self.client.get_chat_member = mock.AsyncMock(
+                        return_value=SimpleNamespace(status=status),
+                        side_effect=ChatAdminRequired if status is None else None,
+                    )
+                    collection = mock.AsyncMock()
+                    with (
+                        mock.patch.object(self.bot, "OWNER", {user_id}),
+                        mock.patch.object(self.bot, "is_cmd_disabled", mock.AsyncMock(return_value=False)),
+                        mock.patch.object(self.bot, "CONNECTED_CHANNELS", collection),
+                    ):
+                        await handler(self.client, self.message)
+                    self.client.get_chat_member.assert_awaited_once_with(CHANNEL_ID, user_id)
+                    if status == ChatMemberStatus.OWNER:
+                        collection.update_one.assert_awaited_once()
+                        query, update = collection.update_one.await_args.args
+                        self.assertEqual(query["_id"], str(CHANNEL_ID))
+                        self.assertEqual(update["$set"], {
+                            "usr": user_id, "ownership_verified": True,
+                        })
+                    else:
+                        self.assertEqual(collection.mock_calls, [])
+
+    @async_test
+    async def test_private_connect_lets_a_verified_owner_take_over_the_link(self):
+        from pyrogram.enums import ChatMemberStatus, ChatType
+        from pyrogram.errors import FloodWait
+
+        user_id = 4242
+        self.message.from_user.id = user_id
+        self.message.reply_text = mock.AsyncMock()
+        self.message.chat = SimpleNamespace(id=user_id, type=ChatType.PRIVATE)
+        self.message.text = f"/connect {CHANNEL_ID}"
+        handler = inspect.unwrap(self.bot.connect_)
+        collection = mock.AsyncMock()
+        self.client.get_chat_member = mock.AsyncMock(
+            return_value=SimpleNamespace(status=ChatMemberStatus.OWNER)
+        )
+        with (
+            mock.patch.object(self.bot, "is_cmd_disabled", mock.AsyncMock(return_value=False)),
+            mock.patch.object(self.bot, "CONNECTED_CHANNELS", collection),
+        ):
+            await handler(self.client, self.message)
+            # The whole link is replaced, whoever held it before.
+            collection.update_one.assert_awaited_once_with(
+                {"_id": str(CHANNEL_ID)},
+                {"$set": {"usr": user_id, "ownership_verified": True}},
+                upsert=True,
+            )
+            self.client.get_chat_member.side_effect = FloodWait(value=3)
+            with self.assertRaises(FloodWait):
+                await handler(self.client, self.message)
+
+    @async_test
+    async def test_legacy_and_verified_channel_links_both_authorize(self):
+        from anibot.utils import helper
+
+        user_id = 4242
+        channel = SimpleNamespace(id=CHANNEL_ID)
+        message = SimpleNamespace(from_user=None, sender_chat=channel, chat=channel)
+        callback = SimpleNamespace(
+            from_user=SimpleNamespace(id=user_id),
+            data=f"progress_{CHANNEL_ID}",
+            answer=mock.AsyncMock(),
+        )
+        with (
+            mock.patch.object(helper, "CONNECTED_CHANNELS", mock.AsyncMock()) as collection,
+            mock.patch.object(helper, "OWNER", set()),
+            mock.patch.object(helper, "is_user_ignored", mock.AsyncMock(return_value=False)),
+            mock.patch.object(helper, "_record_spam_and_check_ban", mock.AsyncMock()),
+            mock.patch.object(helper, "_run_callback", mock.AsyncMock()) as run_callback,
+        ):
+            guarded = helper.check_user(mock.AsyncMock())
+            for verified in (False, True):
+                doc = {"_id": str(CHANNEL_ID), "usr": user_id}
+                if verified:
+                    doc["ownership_verified"] = True
+                collection.find_one.return_value = doc
+                run_callback.reset_mock()
+                self.assertEqual(await helper.resolve_users(message), (CHANNEL_ID, user_id))
+                await guarded(self.client, callback)
+                run_callback.assert_awaited_once()
+            # A link held by someone else never authorizes this user.
+            collection.find_one.return_value = {"_id": str(CHANNEL_ID), "usr": 7, "ownership_verified": True}
+            run_callback.reset_mock()
+            await guarded(self.client, callback)
+            run_callback.assert_not_awaited()
+
+    @async_test
     async def test_db_cleanup_keeps_auth_records_out_of_reports(self):
         pending_code, link_token = secrets.token_hex(8), secrets.token_hex(8)
         auth_docs = [

@@ -181,12 +181,12 @@ async def _is_chat_admin(client: Client, chat_id: int, message: Message) -> bool
 
 
 async def _is_chat_owner(client: Client, chat_id: int, user_id: int) -> bool:
-    """Return True if user_id is the chat creator/owner (or a bot owner)."""
-    if user_id in OWNER:
-        return True
+    """Verify that Telegram identifies this user as the owner of this chat."""
     try:
         member = await client.get_chat_member(chat_id, user_id)
-    except (UserNotParticipant, PeerIdInvalid, RPCError):
+    except FloodWait:
+        raise
+    except (RPCError, ValueError):
         return False
     return member.status == CHAT_OWNER
 
@@ -697,34 +697,42 @@ async def connect_(client: Client, message: Message):
             )
             return
         channel_id = tokens[1].strip()
-        if not (channel_id.startswith("-100") and channel_id[1:].isdigit()):
+        if not re.fullmatch(r"-100[0-9]{1,13}", channel_id):
             await message.reply_text("Please enter the full channel ID!!!")
             return
 
-        existing_doc = await CONNECTED_CHANNELS.find_one({"_id": channel_id})
         if not is_disconnect:
-            if existing_doc:
+            if not await _is_chat_owner(client, int(channel_id), user_id):
                 await message.reply_text(
-                    "Channel already connected\n"
-                    "If someone else has access to it who doesn't own "
-                    "the channel, contact @hanabi_support"
+                    "Only the Telegram chat owner can connect it. "
+                    "Make sure the bot is an admin there and try again."
                 )
                 return
-            await CONNECTED_CHANNELS.insert_one({"_id": channel_id, "usr": user_id})
+            # Telegram confirmed the requester owns the chat now, so their link
+            # replaces any earlier one (including a former owner's).
+            await CONNECTED_CHANNELS.update_one(
+                {"_id": channel_id},
+                {"$set": {"usr": user_id, "ownership_verified": True}},
+                upsert=True,
+            )
             await message.reply_text("Successfully connected the channel")
         else:
-            if existing_doc and existing_doc.get("usr") == user_id:
-                await CONNECTED_CHANNELS.delete_one({"_id": channel_id})
+            deleted = await CONNECTED_CHANNELS.delete_one(
+                {"_id": channel_id, "usr": user_id}
+            )
+            if deleted.deleted_count:
                 await message.reply_text("Successfully disconnected the channel")
             else:
                 await message.reply_text("Channel not connected")
     else:
-        if await _is_chat_owner(client, chat_id, user_id):
+        if (is_disconnect and user_id in OWNER) or await _is_chat_owner(
+            client, chat_id, user_id
+        ):
             chat_id_str = str(chat_id)
             if not is_disconnect:
                 await CONNECTED_CHANNELS.update_one(
                     {"_id": chat_id_str},
-                    {"$set": {"usr": user_id}},
+                    {"$set": {"usr": user_id, "ownership_verified": True}},
                     upsert=True,
                 )
                 await message.reply_text("Successfully connected the channel")

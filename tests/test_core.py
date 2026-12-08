@@ -878,6 +878,12 @@ class TestOAuthCodeExchange(unittest.TestCase):
                     mock.patch.object(self.anilist, "create_oauth_state", mock.AsyncMock(return_value="st")):
                 await self.anilist.auth_link_cmd.__wrapped__(None, self.message)
                 self.assertEqual("/code" in self.message.reply_text.await_args.kwargs["text"], mentions_code)
+        with mock.patch.object(self.anilist, "ANILIST_REDIRECT_URL", "https://anilist.co/api/v2/oauth/pin"), \
+                mock.patch.object(self.anilist, "TRIGGERS", ["!"]), \
+                mock.patch.object(self.anilist, "_is_user_authorized", mock.AsyncMock(return_value=False)), \
+                mock.patch.object(self.anilist, "create_oauth_state", mock.AsyncMock(return_value="st")):
+            await self.anilist.auth_link_cmd.__wrapped__(None, self.message)
+            self.assertIn("!code your-code", self.message.reply_text.await_args.kwargs["text"])
 
     @async_test
     async def test_manual_code_rejects_callback_code_of_another_user(self):

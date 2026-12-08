@@ -951,7 +951,7 @@ async def auth_link_cmd(client: Client, message: Message):
         if ANILIST_REDIRECT_URL == ANILIST_PIN_REDIRECT_URL:
             text += (
                 "\n\nAniList will then show you a code. Copy it and send it here as "
-                "<code>/code your-code</code>."
+                f"<code>{html.escape(TRIGGERS[0])}code your-code</code>."
             )
         await message.reply_text(
             text=text,

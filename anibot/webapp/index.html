@@ -319,7 +319,7 @@ function renderDiscover(view) {
     if (d.hasNext) {
       const more = h("button", { class: "btn ghost", style: "width:100%;margin-top:16px", disabled: !!d.loading, onclick: async () => {
         more.disabled = true;
-        try { if (await runSearch(false)) d.repaint(); } catch (err) { toast(err.message); more.disabled = false; }
+        try { if (await runSearch(false)) d.repaint(); } catch (err) { toast(err.message); d.repaint(); }  // repaints whichever Discover view is current
       } }, "Load more");
       results.append(more);
     }

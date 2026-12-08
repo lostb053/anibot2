@@ -70,6 +70,7 @@ from ..utils.data_parser import (
     get_featured_in_lists,
     get_manga,
     get_media_progress,
+    progress_limit,
     get_staff,
     get_studio_animes,
     get_studios,
@@ -2522,12 +2523,40 @@ def _format_progress_text(progress_info: dict) -> str:
     total_str = (
         str(progress_info["total"]) if progress_info["total"] is not None else "?"
     )
+    aired = progress_info.get("aired")
+    aired_str = f" ({aired} aired)" if progress_info["total"] is None and aired is not None else ""
     status_str = progress_info.get("status") or "CURRENT"
     return (
         f"**{progress_info['title']}**\n"
-        f"**{unit}:** `{progress_info['progress']} / {total_str}`\n"
+        f"**{unit}:** `{progress_info['progress']} / {total_str}`{aired_str}\n"
         f"**Status:** `{status_str}`"
     )
+
+
+_PROGRESS_LINE_RE = re.compile(
+    r"^(?:Episodes|Chapters):\s*\d+\s*/\s*(\d+|\?)(?:\s*\((\d+) aired\))?", re.MULTILINE
+)
+
+
+def _pending_progress_view(existing_text: str, pending: int) -> tuple[str, int | None] | None:
+    """Rebuild a progress panel from its own text with a new pending value.
+
+    Returns (markdown text, limit for the +/- buttons), or None if the text isn't a panel.
+    """
+    lines = existing_text.split("\n")
+    match = _PROGRESS_LINE_RE.search(existing_text)
+    if len(lines) < 3 or not match:
+        return None
+    status_match = re.search(r"^Status:\s*(\S+)", existing_text, re.MULTILINE)
+    info = {
+        "title": lines[0],
+        "type": "ANIME" if existing_text[match.start():].startswith("Episodes") else "MANGA",
+        "total": int(match.group(1)) if match.group(1).isdigit() else None,
+        "aired": int(match.group(2)) if match.group(2) else None,
+        "progress": pending,
+        "status": status_match.group(1) if status_match else None,
+    }
+    return _format_progress_text(info), progress_limit(info)
 
 
 _PROGRESS_FLT = _command_filter("progress")
@@ -2576,7 +2605,7 @@ async def progress_cmd(client: Client, message: Message):
         media_type,
         media_id,
         progress_info["progress"],
-        progress_info["total"],
+        progress_limit(progress_info),
         display_user_id,
     )
     await message.reply_text(
@@ -2602,7 +2631,7 @@ async def progress_menu_cb(client: Client, cq: CallbackQuery):
         media_type,
         media_id,
         progress_info["progress"],
-        progress_info["total"],
+        progress_limit(progress_info),
         display_user_id,
     )
     if not cq.message:
@@ -2662,25 +2691,20 @@ async def progress_btn_cb(client: Client, cq: CallbackQuery):
     media_id = int(media_id_str)
     pending_prog = int(new_prog_str)
     existing_text = (cq.message.text if cq.message else "") or ""
-    if not existing_text:
+    view = _pending_progress_view(existing_text, pending_prog) if existing_text else None
+    if view is None:
         auth_user_id = await _resolve_auth_user(display_user_id)
         progress_info = await get_media_progress(media_id, media_type, auth_user_id)
         if not progress_info:
             await cq.answer("Could not load progress info.", show_alert=True)
             return
-        total = progress_info["total"]
-        updated_text = _format_progress_text({**progress_info, "progress": pending_prog})
-    else:
-        total_match = re.search(r"Progress:\s*\d+\s*/\s*(\d+|\?)", existing_text)
-        total = int(total_match.group(1)) if total_match and total_match.group(1).isdigit() else None
-        updated_text = re.sub(
-            r"(Progress:\s*)\d+(\s*/\s*(?:\d+|\?))",
-            rf"\g<1>{pending_prog}\g<2>",
-            existing_text,
-            count=1,
-        )
+        limit = progress_limit(progress_info)
+        if limit is not None:
+            pending_prog = min(pending_prog, limit)
+        view = (_format_progress_text({**progress_info, "progress": pending_prog}), limit)
+    updated_text, limit = view
     buttons = get_progress_buttons(
-        media_type, media_id, pending_prog, total, display_user_id
+        media_type, media_id, pending_prog, limit, display_user_id
     )
     await _edit_text_safe(cq, updated_text, reply_markup=buttons)
     await cq.answer(f"Pending: {pending_prog}")

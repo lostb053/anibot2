@@ -260,6 +260,9 @@ query ($id: Int, $type: MediaType) {
         }
         episodes
         chapters
+        nextAiringEpisode {
+            episode
+        }
         mediaListEntry {
             id
             status

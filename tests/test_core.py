@@ -1052,6 +1052,40 @@ class TestNewAniListFeatures(unittest.TestCase):
         self.assertEqual(self.anilist._format_score_result(result), "Scored **T** `8.5/10`.")
         self.assertIn("Cleared", self.anilist._format_score_result(dict(result, score=0)))
 
+    def test_progress_capped_at_aired_episodes_when_total_unknown(self):
+        media = {"data": {"Media": {"id": 9, "type": "ANIME", "title": {"romaji": "T"}, "episodes": None,
+                                    "nextAiringEpisode": {"episode": 8}, "mediaListEntry": {"progress": 3}}}}
+        with self._query(media):
+            info = _drive(self.dp.get_media_progress(9, "ANIME", 1))
+        self.assertEqual((info["total"], info["aired"]), (None, 7))
+        self.assertEqual(self.dp.progress_limit(info), 7)
+        self.assertEqual(self.dp.progress_limit(dict(info, progress=9)), 9)  # never below current
+        self.assertEqual(self.dp.progress_limit(dict(info, aired=None)), None)
+        self.assertEqual(self.dp.progress_limit(dict(info, total=12)), 12)
+        self.assertIn("`3 / ?` (7 aired)", self.anilist._format_progress_text(info))
+
+        saved = {"data": {"SaveMediaListEntry": {"progress": 7, "status": "CURRENT"}}}
+        with _patch_dp("get_media_progress", mock.AsyncMock(return_value=dict(info))), \
+                self._query(saved) as query:
+            _drive(self.dp.update_media_progress(9, "ANIME", 50, 1))
+        self.assertEqual(query.await_args.args[1], {"id": 9, "progress": 7, "status": "CURRENT"})
+
+        manga = {"data": {"Media": {"id": 2, "type": "MANGA", "title": {"romaji": "M"}, "chapters": None,
+                                    "nextAiringEpisode": None, "mediaListEntry": None}}}
+        with self._query(manga):
+            self.assertIsNone(_drive(self.dp.get_media_progress(2, "MANGA", 1))["aired"])
+
+    def test_progress_panel_rebuilds_from_its_own_text(self):
+        view = self.anilist._pending_progress_view
+        text, limit = view("Frieren\nEpisodes: 3 / ? (7 aired)\nStatus: CURRENT", 5)
+        self.assertEqual(limit, 7)
+        self.assertEqual(text, "**Frieren**\n**Episodes:** `5 / ?` (7 aired)\n**Status:** `CURRENT`")
+        text, limit = view("One Piece\nChapters: 10 / 1100\nStatus: CURRENT", 11)
+        self.assertEqual(limit, 1100)
+        self.assertIn("`11 / 1100`", text)
+        self.assertEqual(view("Some Manga\nChapters: 4 / ?\nStatus: PAUSED", 5)[1], None)
+        self.assertIsNone(view("Closed.", 1))
+
     def test_parse_score(self):
         parse = self.anilist._parse_score
         self.assertEqual([parse(v) for v in ("0", "7", "8.5", "10")], [0, 7, 8.5, 10])

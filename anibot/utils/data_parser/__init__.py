@@ -155,10 +155,12 @@ from .user_queries import (
     VIEWER_QUERY,
 )
 from .users import (
+    _aired_episodes,
     get_media_progress,
     get_user,
     get_user_activity,
     get_user_favourites,
+    progress_limit,
     set_media_score,
     toggle_favourites,
     update_anilist,
@@ -238,6 +240,7 @@ __all__ = [
     "_TAG_CACHE",
     "_TAG_CACHE_TTL_SECONDS",
     "_UI_LABELS",
+    "_aired_episodes",
     "_balance_markdown_markers",
     "_bot_or_anilist_url",
     "_bot_username",
@@ -298,6 +301,7 @@ __all__ = [
     "get_watch_links",
     "get_watch_order",
     "parse_filler",
+    "progress_limit",
     "search_filler",
     "search_watch_order",
     "set_media_score",

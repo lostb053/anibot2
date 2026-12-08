@@ -874,6 +874,7 @@ class TestOAuthCodeExchange(unittest.TestCase):
             self.message.reset_mock()
             with self.subTest(redirect=redirect), \
                     mock.patch.object(self.anilist, "ANILIST_REDIRECT_URL", redirect), \
+                    mock.patch.object(self.anilist, "TRIGGERS", ["/"]), \
                     mock.patch.object(self.anilist, "_is_user_authorized", mock.AsyncMock(return_value=False)), \
                     mock.patch.object(self.anilist, "create_oauth_state", mock.AsyncMock(return_value="st")):
                 await self.anilist.auth_link_cmd.__wrapped__(None, self.message)
@@ -884,6 +885,27 @@ class TestOAuthCodeExchange(unittest.TestCase):
                 mock.patch.object(self.anilist, "create_oauth_state", mock.AsyncMock(return_value="st")):
             await self.anilist.auth_link_cmd.__wrapped__(None, self.message)
             self.assertIn("!code your-code", self.message.reply_text.await_args.kwargs["text"])
+
+    @async_test
+    async def test_code_errors_stay_redacted_with_overlapping_prefixes(self):
+        from pyrogram.enums import ChatType
+
+        from anibot.utils import helper
+
+        async def man_code_cmd(client, message):
+            raise RuntimeError("boom")
+
+        self.message.text = "/code example-pin"
+        self.message.caption = None
+        self.message.chat.type = ChatType.PRIVATE
+        with mock.patch.object(helper, "TRIGGERS", ["/", "/c"]), \
+                mock.patch.object(helper, "is_user_ignored", mock.AsyncMock(return_value=False)), \
+                mock.patch.object(helper, "_record_spam_and_check_ban", mock.AsyncMock(return_value=None)), \
+                mock.patch.object(helper, "_execute_with_retry", mock.AsyncMock()) as run:
+            self.assertEqual(helper._extract_raw_cmd(self.message.text), "ode")
+            await helper.control_user(man_code_cmd)(None, self.message)
+        self.assertNotIn("example-pin", run.await_args.args[1])
+        self.assertIsNone(run.await_args.kwargs["msg"])
 
     @async_test
     async def test_manual_code_rejects_callback_code_of_another_user(self):

@@ -334,6 +334,9 @@ async def _execute_with_retry(
             return
 
 
+_SECRET_HANDLERS = frozenset({"man_code_cmd"})
+
+
 def control_user(func):
     """Enforce group registration, ban/disable gates, spam limits, and FloodWait retries."""
     @wraps(func)
@@ -395,7 +398,9 @@ def control_user(func):
             message.reply_to_message if func.__name__ == "reverse_search_cmd" else None
         )
         # /code carries an AniList authorization code: keep it out of error reports.
-        secret_cmd = raw_cmd == "code"
+        # Classify by the dispatched handler too, since overlapping prefixes can
+        # make the parsed command name differ from the one the filter matched.
+        secret_cmd = func.__name__ in _SECRET_HANDLERS or raw_cmd == "code"
         await _execute_with_retry(
             lambda: func(client, message),
             "Message:\n/code [redacted]" if secret_cmd else f"Message:\n{msg_text}",

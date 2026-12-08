@@ -41,13 +41,15 @@ To answer your requests, the bot sends queries to these services. Each one has i
 
 If a command fails, the bot sends an error report to a private log channel that only the maintainer can see. The report can include your Telegram user ID, the message that caused the error, and the replied-to media. It is used only to fix bugs.
 
+Error reports are kept indefinitely and **cannot be deleted on request**. They are spread across a very large number of log messages, so finding every report that mentions a particular user isn't practical.
+
 ## Keeping and deleting your data
 
 - **/logout** (in a private chat with the bot) deletes your AniList access token right away. You can also revoke the bot's access at any time in your AniList settings, under Apps.
 - **/disconnect** in a connected channel removes the link to your account.
 - Temporary login data expires after 10 minutes, and button state after 24 hours.
 - Groups the bot can no longer reach are removed when the maintainer runs a database cleanup.
-- To have all of your other data deleted, open an issue at [github.com/lostb053/anibot2/issues](https://github.com/lostb053/anibot2/issues). Do not include private details in the issue. The maintainer will reply there.
+- To have all of your other data deleted (except error reports, see above), open an issue at [github.com/lostb053/anibot2/issues](https://github.com/lostb053/anibot2/issues). Do not include private details in the issue. The maintainer will reply there.
 
 ## Children
 

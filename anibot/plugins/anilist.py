@@ -94,6 +94,7 @@ from ..utils.helper import (
     get_progress_buttons,
     get_user_from_channel,
     is_cmd_disabled,
+    is_inline_throttled,
     is_user_ignored,
     format_duration_ms,
     ordinal_suffix,
@@ -3034,7 +3035,7 @@ async def _inline_user_card(
 async def inline_cmd(client: Client, inline_query: InlineQuery):
     """Handle Telegram inline search across anime, manga, character, staff, flex, and user."""
     caller_id = inline_query.from_user.id if inline_query.from_user else 0
-    if caller_id and await is_user_ignored(caller_id):
+    if caller_id and (is_inline_throttled(caller_id) or await is_user_ignored(caller_id)):
         try:
             await inline_query.answer(results=[], cache_time=5, is_personal=True)
         except (QueryIdInvalid, RPCError):

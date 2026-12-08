@@ -121,6 +121,29 @@ async def _is_blocked_nsfw(
 _FRAME_ORDINALS = ("1st Frame", "2nd Frame", "3rd Frame", "4th Frame", "5th Frame", "6th Frame")
 
 
+def frame_timestamps(duration: float) -> list[float]:
+    """Pick frame timestamps (seconds) to search, scaled to clip length.
+
+    - unknown length: first frame only
+    - under 1s: one frame at 50%
+    - 1s to 5s: 0%, 33%, 66%, 100%
+    - over 5s: 0%, 20%, 40%, 60%, 80%, 100%
+
+    "100%" is taken 0.1s before the end, since ffmpeg returns nothing at the exact end.
+    """
+    if duration <= 0:
+        return [0.0]
+    if duration < 1.0:
+        fractions = [0.5]
+    elif duration <= 5.0:
+        fractions = [0.0, 1 / 3, 2 / 3, 1.0]
+    else:
+        fractions = [0.0, 0.2, 0.4, 0.6, 0.8, 1.0]
+    last_frame = max(0.0, duration - 0.1)
+    stamps = (min(fraction * duration, last_frame) for fraction in fractions)
+    return list(dict.fromkeys(round(stamp, 2) for stamp in stamps))
+
+
 async def _probe_duration(video_path: str) -> float:
     """Return video duration in seconds via ffprobe, or 0.0 on failure."""
     try:
@@ -145,7 +168,7 @@ async def _probe_duration(video_path: str) -> float:
 async def _extract_frames(
     client: Client, message: Message, status_msg: Message, replied: Message
 ) -> list[str]:
-    """Extract 0/20/40/60/80/100% frames for videos/GIFs, or 1 image for static media."""
+    """Extract frames for videos/GIFs (see `frame_timestamps`), or 1 image for static media."""
     is_video_media = bool(
         replied.video
         or replied.animation
@@ -166,13 +189,7 @@ async def _extract_frames(
 
     frames: list[str] = []
     try:
-        dur = await _probe_duration(downloaded)
-        if dur > 1.0:
-            raw_stamps = [0.0, 0.2 * dur, 0.4 * dur, 0.6 * dur, 0.8 * dur, max(0.0, dur - 0.1)]
-            timestamps = list(dict.fromkeys(round(t, 2) for t in raw_stamps))
-        else:
-            timestamps = [0.0]
-
+        timestamps = frame_timestamps(await _probe_duration(downloaded))
         for ts in timestamps:
             out_jpg = os.path.join(DOWN_PATH, f"{rand_key()}.jpg")
             await take_screen_shot(downloaded, ts, out_jpg)

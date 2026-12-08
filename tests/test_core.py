@@ -591,6 +591,40 @@ class TestHelperUtilities(unittest.TestCase):
 # ---------------------------------------------------------------------------
 
 
+class TestTraceMoeFrames(unittest.TestCase):
+    def test_frame_timestamps_scale_with_duration(self):
+        from anibot.plugins.tracemoepy import frame_timestamps
+
+        self.assertEqual(frame_timestamps(0.0), [0.0])
+        self.assertEqual(frame_timestamps(0.8), [0.4])
+        self.assertEqual(frame_timestamps(3.0), [0.0, 1.0, 2.0, 2.9])
+        self.assertEqual(frame_timestamps(1.0), [0.0, 0.33, 0.67, 0.9])
+        self.assertEqual(frame_timestamps(10.0), [0.0, 2.0, 4.0, 6.0, 8.0, 9.9])
+        self.assertEqual(len(frame_timestamps(5.0)), 4)
+        self.assertEqual(len(frame_timestamps(5.01)), 6)
+
+
+class TestInlineThrottle(unittest.TestCase):
+    def test_soft_limit_without_ban(self):
+        from anibot.utils import helper
+
+        user_id = 987654321
+        helper.INLINE_RATE_LIMITS.pop(user_id, None)
+        with mock.patch.object(helper, "monotonic", return_value=1000.0):
+            results = [helper.is_inline_throttled(user_id) for _ in range(helper._INLINE_MAX_QUERIES + 5)]
+        self.assertEqual(results.count(False), helper._INLINE_MAX_QUERIES)
+        self.assertTrue(all(results[helper._INLINE_MAX_QUERIES:]))
+        self.assertNotIn(user_id, helper.USER_RATE_LIMITS)
+        with mock.patch.object(helper, "monotonic", return_value=1000.0 + helper._INLINE_WINDOW_SECONDS + 1):
+            self.assertFalse(helper.is_inline_throttled(user_id))
+
+    def test_owner_never_throttled(self):
+        from anibot.utils import helper
+
+        owner = helper.OWNER[0]
+        self.assertFalse(any(helper.is_inline_throttled(owner) for _ in range(100)))
+
+
 class TestSauceNaoFormatting(unittest.TestCase):
     PAYLOAD = {
         "header": {"short_remaining": 4, "long_remaining": 95},

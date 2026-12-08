@@ -102,6 +102,7 @@ class BoundedDict(OrderedDict):
 
 
 USER_RATE_LIMITS: BoundedDict = BoundedDict(maxsize=2000)
+INLINE_RATE_LIMITS: BoundedDict = BoundedDict(maxsize=2000)
 _IGNORED_TTL_CACHE: BoundedDict = BoundedDict(maxsize=2000)
 _DISABLED_CMDS_TTL_CACHE: BoundedDict = BoundedDict(maxsize=2000)
 
@@ -226,6 +227,31 @@ async def _record_spam_and_check_ban(user_id: int) -> Optional[str]:
         await clog("ANIBOT", f"UserID: {user_id}", "SPAM")
         return "warn"
     return None
+
+
+# Telegram sends an inline query on (almost) every keystroke, so typing a long title
+# legitimately produces bursts. This limit only answers with nothing for a moment;
+# it never bans, logs, or touches the command spam counter.
+_INLINE_WINDOW_SECONDS = 10.0
+_INLINE_MAX_QUERIES = 30
+
+
+def is_inline_throttled(user_id: int) -> bool:
+    """Return True if user_id sent more than _INLINE_MAX_QUERIES inline queries in the window."""
+    if not user_id or user_id in OWNER:
+        return False
+    now = monotonic()
+    history = INLINE_RATE_LIMITS.get(user_id)
+    if not isinstance(history, deque):
+        history = deque()
+    while history and now - history[0] > _INLINE_WINDOW_SECONDS:
+        history.popleft()
+    if len(history) >= _INLINE_MAX_QUERIES:
+        INLINE_RATE_LIMITS[user_id] = history
+        return True
+    history.append(now)
+    INLINE_RATE_LIMITS[user_id] = history
+    return False
 
 
 async def _safe_delete(message: Optional[Message]) -> None:

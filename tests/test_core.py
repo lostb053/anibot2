@@ -1808,7 +1808,7 @@ class TestBotPlugin(unittest.TestCase):
                         self.assertEqual(collection.mock_calls, [])
 
     @async_test
-    async def test_legacy_channel_link_cannot_authorize_callbacks_or_select_an_account(self):
+    async def test_legacy_and_verified_channel_links_both_authorize(self):
         from anibot.utils import helper
 
         user_id = 4242
@@ -1826,16 +1826,21 @@ class TestBotPlugin(unittest.TestCase):
             mock.patch.object(helper, "_record_spam_and_check_ban", mock.AsyncMock()),
             mock.patch.object(helper, "_run_callback", mock.AsyncMock()) as run_callback,
         ):
-            collection.find_one.return_value = {"_id": str(CHANNEL_ID), "usr": user_id}
             guarded = helper.check_user(mock.AsyncMock())
-            self.assertEqual(await helper.resolve_users(message), (CHANNEL_ID, CHANNEL_ID))
+            for verified in (False, True):
+                doc = {"_id": str(CHANNEL_ID), "usr": user_id}
+                if verified:
+                    doc["ownership_verified"] = True
+                collection.find_one.return_value = doc
+                run_callback.reset_mock()
+                self.assertEqual(await helper.resolve_users(message), (CHANNEL_ID, user_id))
+                await guarded(self.client, callback)
+                run_callback.assert_awaited_once()
+            # A link held by someone else never authorizes this user.
+            collection.find_one.return_value = {"_id": str(CHANNEL_ID), "usr": 7, "ownership_verified": True}
+            run_callback.reset_mock()
             await guarded(self.client, callback)
             run_callback.assert_not_awaited()
-
-            collection.find_one.return_value["ownership_verified"] = True
-            self.assertEqual(await helper.resolve_users(message), (CHANNEL_ID, user_id))
-            await guarded(self.client, callback)
-            run_callback.assert_awaited_once()
 
     @async_test
     async def test_db_cleanup_keeps_auth_records_out_of_reports(self):

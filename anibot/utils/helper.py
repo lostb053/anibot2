@@ -696,8 +696,9 @@ async def get_user_from_channel(cid) -> Optional[int]:
     if cid is None:
         return None
     doc = await CONNECTED_CHANNELS.find_one({"_id": str(cid)})
-    # Links created before Telegram ownership was required cannot authorize access.
-    return doc.get("usr") if doc and doc.get("ownership_verified") is True else None
+    # Links made before ownership checks keep working; a verified owner can
+    # replace them with /connect.
+    return doc.get("usr") if doc else None
 
 
 async def query_anilist_graphql(

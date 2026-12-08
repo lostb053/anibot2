@@ -294,7 +294,7 @@ _DBCLEANUP_FILTER = filters.user(OWNER) & filters.command(
 async def db_cleanup(client: Client, message: Message):
     """Prune unreachable groups and invalid/pending authorized users from MongoDB."""
     removed_count = 0
-    removed_entries: list[str] = []
+    removed_groups: list[str] = []
     start_ts = time.perf_counter()
     status_msg = await message.reply_text("Starting database cleanup in 5 seconds")
     ping_ms = (time.perf_counter() - start_ts) * 1000
@@ -318,7 +318,7 @@ async def db_cleanup(client: Client, message: Message):
                 ValueError,
             ):
                 removed_count += 1
-                removed_entries.append(str(group_doc))
+                removed_groups.append(str(group_doc))
                 await GROUPS.delete_one({"_id": group_id})
                 await SFW_GROUPS.delete_one({"_id": int(group_id)})
                 await GROUP_UI_COLL.delete_one({"_id": int(group_id)})
@@ -338,12 +338,12 @@ async def db_cleanup(client: Client, message: Message):
 
     await asyncio.sleep(5)
     await status_msg.edit_text("Checking 2nd collection!!!")
+    # Authorization records contain credentials; report only their removal count.
     auth_docs = [doc async for doc in AUTH_USERS.find()]
     for auth_doc in auth_docs:
         user_id = auth_doc.get("id")
         if user_id == "pending":
             removed_count += 1
-            removed_entries.append(str(auth_doc))
             await AUTH_USERS.delete_one({"_id": auth_doc["_id"]})
             continue
         if user_id is None:
@@ -355,7 +355,6 @@ async def db_cleanup(client: Client, message: Message):
                 break
             except (PeerIdInvalid, KeyError, ValueError):
                 removed_count += 1
-                removed_entries.append(str(auth_doc))
                 await AUTH_USERS.delete_one({"_id": auth_doc["_id"]})
                 break
             except FloodWait as flood_err:
@@ -386,7 +385,9 @@ async def db_cleanup(client: Client, message: Message):
             f"    __Authorised Users:__ `{total_auth_users}`\n\n"
             f"**Ping:** `{ping_ms:.2f} ms`"
         )
-        entries_text = "\n\n".join(removed_entries)
+
+    if removed_groups:
+        entries_text = "\n\n".join(removed_groups)
         if len(entries_text) > 4095:
             with io.BytesIO(entries_text.encode("utf-8")) as entries_buf:
                 entries_buf.name = "entries.txt"

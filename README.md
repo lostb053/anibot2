@@ -1,5 +1,10 @@
 # Anibot2
 
+![Python](https://img.shields.io/badge/Python-3.15%2B-blue?logo=python&logoColor=white)
+![Kurigram](https://img.shields.io/badge/Telegram-Kurigram-26A5E4?logo=telegram&logoColor=white)
+![License](https://img.shields.io/github/license/lostb053/anibot2)
+[![Live Bot](https://img.shields.io/badge/Bot-%40klein__anibot-26A5E4?logo=telegram&logoColor=white)](https://t.me/klein_anibot)
+
 Modern Telegram bot for anime, manga, characters, staff, seasonal archives, reverse scene/artwork search, and AniList account management.
 
 Built on **Python 3.15+**, **Kurigram** (MTProto), **MongoDB** (`motor`), and **aiohttp** (with a built-in AniList OAuth callback server).

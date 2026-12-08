@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import html
+import logging
 import os
 import re
 import time
@@ -2458,6 +2459,7 @@ query ($start: Int, $end: Int, $page: Int) {
                 title {
                     romaji
                     english
+                    native
                 }
             }
         }
@@ -2465,6 +2467,7 @@ query ($start: Int, $end: Int, $page: Int) {
 }
 """
 _SCHEDULE_MAX_PAGES = 4  # a busy day is ~30 entries, so 200 is plenty
+_LOG = logging.getLogger(__name__)
 
 
 async def get_scheduled(day_index: int = 9) -> tuple[str, int]:
@@ -2484,6 +2487,7 @@ async def get_scheduled(day_index: int = 9) -> tuple[str, int]:
     day_start = int(datetime(day.year, day.month, day.day, tzinfo=timezone.utc).timestamp())
     schedules: list[Any] = []
     error: str | None = None
+    more_pages = False
     for page in range(1, _SCHEDULE_MAX_PAGES + 1):
         response = await _query_anilist(
             AIRING_SCHEDULE_QUERY,
@@ -2491,10 +2495,12 @@ async def get_scheduled(day_index: int = 9) -> tuple[str, int]:
         )
         error = _extract_error_message(response)
         if error:
+            _LOG.warning("AniList schedule fetch failed on page %d: %s", page, error)
             break  # keep what earlier pages returned, but don't cache a partial day
         page_data = (response.get("data") or {}).get("Page") or {}
         schedules.extend(page_data.get("airingSchedules") or [])
-        if not (page_data.get("pageInfo") or {}).get("hasNextPage"):
+        more_pages = bool((page_data.get("pageInfo") or {}).get("hasNextPage"))
+        if not more_pages:
             break
 
     heading = f"<b>Airing on {day:%A, %d %b}</b> (UTC)\n\n"
@@ -2519,7 +2525,7 @@ async def get_scheduled(day_index: int = 9) -> tuple[str, int]:
 
     if not lines:
         if error:
-            return f"{heading}Couldn't load the schedule: {html.escape(error)}\n", weekday_idx
+            return f"{heading}Couldn't load the schedule: {html.escape(error[:200])}\n", weekday_idx
         return f"{heading}No episodes scheduled.\n", weekday_idx
 
     # Cut whole lines (never mid-tag) so the HTML stays valid under Telegram's 4096 limit.
@@ -2533,6 +2539,8 @@ async def get_scheduled(day_index: int = 9) -> tuple[str, int]:
         kept.append(f"…and {len(lines) - len(kept)} more")
     if error:
         kept.append("<i>AniList stopped responding, so this list may be incomplete.</i>")
+    elif more_pages:
+        kept.append("<i>Showing the first entries only; more are listed on AniList.</i>")
     result_text = heading + "\n".join(kept) + "\n"
     if not error:
         _SCHEDULE_CACHE[day.toordinal()] = (

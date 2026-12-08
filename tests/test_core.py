@@ -1808,6 +1808,36 @@ class TestBotPlugin(unittest.TestCase):
                         self.assertEqual(collection.mock_calls, [])
 
     @async_test
+    async def test_private_connect_lets_a_verified_owner_take_over_the_link(self):
+        from pyrogram.enums import ChatMemberStatus, ChatType
+        from pyrogram.errors import FloodWait
+
+        user_id = 4242
+        self.message.from_user.id = user_id
+        self.message.reply_text = mock.AsyncMock()
+        self.message.chat = SimpleNamespace(id=user_id, type=ChatType.PRIVATE)
+        self.message.text = f"/connect {CHANNEL_ID}"
+        handler = inspect.unwrap(self.bot.connect_)
+        collection = mock.AsyncMock()
+        self.client.get_chat_member = mock.AsyncMock(
+            return_value=SimpleNamespace(status=ChatMemberStatus.OWNER)
+        )
+        with (
+            mock.patch.object(self.bot, "is_cmd_disabled", mock.AsyncMock(return_value=False)),
+            mock.patch.object(self.bot, "CONNECTED_CHANNELS", collection),
+        ):
+            await handler(self.client, self.message)
+            # The whole link is replaced, whoever held it before.
+            collection.update_one.assert_awaited_once_with(
+                {"_id": str(CHANNEL_ID)},
+                {"$set": {"usr": user_id, "ownership_verified": True}},
+                upsert=True,
+            )
+            self.client.get_chat_member.side_effect = FloodWait(value=3)
+            with self.assertRaises(FloodWait):
+                await handler(self.client, self.message)
+
+    @async_test
     async def test_legacy_and_verified_channel_links_both_authorize(self):
         from anibot.utils import helper
 

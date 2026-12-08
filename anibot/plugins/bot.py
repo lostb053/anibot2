@@ -12,7 +12,6 @@ from datetime import datetime, timezone
 
 import aiohttp
 from natsort import natsorted
-from pymongo.errors import DuplicateKeyError
 from pyrogram import Client, filters
 from pyrogram.enums import ChatMemberStatus, ChatType, ParseMode
 from pyrogram.errors import (
@@ -185,6 +184,8 @@ async def _is_chat_owner(client: Client, chat_id: int, user_id: int) -> bool:
     """Verify that Telegram identifies this user as the owner of this chat."""
     try:
         member = await client.get_chat_member(chat_id, user_id)
+    except FloodWait:
+        raise
     except (RPCError, ValueError):
         return False
     return member.status == CHAT_OWNER
@@ -707,19 +708,13 @@ async def connect_(client: Client, message: Message):
                     "Make sure the bot is an admin there and try again."
                 )
                 return
-            try:
-                # Replace older, unverified links, but keep an existing verified link.
-                await CONNECTED_CHANNELS.update_one(
-                    {"_id": channel_id, "ownership_verified": {"$ne": True}},
-                    {"$set": {"usr": user_id, "ownership_verified": True}},
-                    upsert=True,
-                )
-            except DuplicateKeyError:
-                await message.reply_text(
-                    "Channel already connected. If ownership changed, "
-                    "use /connect in the chat as its new owner."
-                )
-                return
+            # Telegram confirmed the requester owns the chat now, so their link
+            # replaces any earlier one (including a former owner's).
+            await CONNECTED_CHANNELS.update_one(
+                {"_id": channel_id},
+                {"$set": {"usr": user_id, "ownership_verified": True}},
+                upsert=True,
+            )
             await message.reply_text("Successfully connected the channel")
         else:
             deleted = await CONNECTED_CHANNELS.delete_one(

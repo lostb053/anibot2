@@ -780,7 +780,7 @@ class TestOAuthCodeExchange(unittest.TestCase):
         with mock.patch.object(self.anilist, "OAUTH_PENDING_LINKS") as pending, \
                 mock.patch.object(self.anilist, "AUTH_USERS") as auth_users:
             pending.find_one_and_delete = mock.AsyncMock(return_value=doc)
-            auth_users.find_one = mock.AsyncMock(return_value={"id": 4242, "token": "x"})
+            auth_users.find_one = mock.AsyncMock(return_value={"id": 4242, "token": FAKE_BEARER})
             auth_users.update_one = mock.AsyncMock()
             await self.anilist.auth_confirm_btn.__wrapped__(None, cq)
         auth_users.update_one.assert_not_awaited()

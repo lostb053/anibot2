@@ -1173,6 +1173,45 @@ class TestNewAniListFeatures(unittest.TestCase):
 
 
 class TestTraceMoeFrames(unittest.TestCase):
+    def test_callback_media_retry_respects_group_filter(self):
+        from anibot.plugins import tracemoepy as tm
+
+        chat_id = -100123
+        entry = {
+            "anilist": {"id": 21, "title": {"romaji": "Adult match"}, "isAdult": True},
+            "similarity": 0.9,
+            "episode": 5,
+            "video": "https://example.com/preview.mp4",
+        }
+        handler = inspect.unwrap(tm.tracemoe_btn)
+        for filtered in (True, False):
+            with self.subTest(filtered=filtered):
+                cq = SimpleNamespace(
+                    data="tracech_0_0_key_42",
+                    message=SimpleNamespace(chat=SimpleNamespace(id=chat_id)),
+                    edit_message_media=mock.AsyncMock(side_effect=[tm.WebpageCurlFailed(), None]),
+                    answer=mock.AsyncMock(),
+                )
+                group = {"_id": chat_id} if filtered else None
+                with mock.patch.object(tm, "TRACE_MOE", {"key": [[entry]]}), \
+                        mock.patch.object(tm.SFW_GROUPS, "find_one", mock.AsyncMock(return_value=group)):
+                    _drive(handler(None, cq))
+
+                first, retry = cq.edit_message_media.await_args_list
+                self.assertIsInstance(retry.args[0], tm.InputMediaPhoto)
+                self.assertEqual(retry.args[0].media, tm.failed_pic)
+                if filtered:
+                    self.assertIn(first.args[0].media, tm.no_pic)
+                    self.assertEqual(
+                        retry.args[0].caption,
+                        "The results seems to be 18+ and not allowed in this group",
+                    )
+                else:
+                    self.assertEqual(first.args[0].media, entry["video"])
+                    self.assertIn("Adult match", retry.args[0].caption)
+                self.assertEqual(first.args[0].caption, retry.args[0].caption)
+                cq.answer.assert_awaited_once_with()
+
     def test_callback_parsing_and_frame_caption(self):
         from anibot.plugins import tracemoepy as tm
 

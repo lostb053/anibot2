@@ -1027,6 +1027,18 @@ class TestNewAniListFeatures(unittest.TestCase):
 
 
 class TestTraceMoeFrames(unittest.TestCase):
+    def test_caption_links_anilist_id_to_bot_card(self):
+        from anibot.plugins import tracemoepy as tm
+
+        entry = {"anilist": {"id": 21, "title": {"romaji": "One Piece"}}, "similarity": 0.9, "episode": 5}
+        with mock.patch.object(tm, "BOT_NAME", "@bot"):
+            caption = tm._extract_entry_details(entry)[0]
+        self.assertIn("**Anilist ID:** [21](https://t.me/bot?start=anime_21)", caption)
+        with mock.patch.object(tm, "BOT_NAME", ""):
+            caption = tm._extract_entry_details(entry)[0]
+        self.assertIn("[21](https://anilist.co/anime/21)", caption)
+        self.assertIn("**Anilist ID:** `N/A`", tm._extract_entry_details({"filename": "x"})[0])
+
     def test_search_frames_retries_server_error_once(self):
         from anibot.plugins import tracemoepy as tm
 

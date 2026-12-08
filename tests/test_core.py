@@ -1768,6 +1768,57 @@ class TestBotPlugin(unittest.TestCase):
             self.assertIn(cmd, self.bot.CMD)
 
     @async_test
+    async def test_db_cleanup_keeps_auth_records_out_of_reports(self):
+        auth_docs = [
+            {"_id": "pending", "id": "pending", "code": "fake-oauth-code",
+             "link_token": "fake-link-token", "owner": 4242},
+            {"_id": "linked", "id": 4242, "token": FAKE_BEARER},
+        ]
+        for group_title in (None, "Removed group", "G" * 4096):
+            with self.subTest(report="none" if group_title is None else len(group_title)):
+                groups = [] if group_title is None else [{"_id": -1001, "grp": group_title}]
+                status = mock.AsyncMock()
+                self.message.reply_text = mock.AsyncMock(return_value=status)
+                self.client.get_chat.side_effect = self.bot.PeerIdInvalid
+                self.client.get_users.side_effect = self.bot.PeerIdInvalid
+
+                def collection(docs=()):
+                    coll = mock.MagicMock()
+                    coll.find.return_value.__aiter__.return_value = docs
+                    coll.delete_one = mock.AsyncMock()
+                    coll.estimated_document_count = mock.AsyncMock(return_value=0)
+                    return coll
+
+                with contextlib.ExitStack() as stack:
+                    for name in (
+                        "GROUPS", "SFW_GROUPS", "GROUP_UI_COLL", "DISABLED_CMDS",
+                        "AIRING_GROUPS", "HEADLINES_GROUPS", "MAL_HEADLINES_GROUPS",
+                        "CRUNCHY_GROUPS", "TOPIC_GROUPS", "AUTH_USERS",
+                    ):
+                        docs = groups if name == "GROUPS" else auth_docs if name == "AUTH_USERS" else ()
+                        stack.enter_context(mock.patch.object(self.bot, name, collection(docs)))
+                    stack.enter_context(mock.patch.object(self.bot.asyncio, "sleep", mock.AsyncMock()))
+
+                    async def read_attachment(document):
+                        self.assertEqual(document.read().decode("utf-8"), str(groups[0]))
+
+                    status.reply_document.side_effect = read_attachment
+                    await self.bot.db_cleanup.__wrapped__(self.client, self.message)
+                    self.assertEqual(self.bot.AUTH_USERS.delete_one.await_args_list, [
+                        mock.call({"_id": "pending"}), mock.call({"_id": "linked"}),
+                    ])
+
+                summary = status.edit_text.await_args.args[0]
+                self.assertIn(f"{2 + len(groups)} entries removed", summary)
+                for secret in (FAKE_BEARER, "fake-oauth-code", "fake-link-token"):
+                    self.assertNotIn(secret, summary)
+                if group_title == "Removed group":
+                    status.reply_text.assert_awaited_once_with(str(groups[0]))
+                else:
+                    status.reply_text.assert_not_awaited()
+                self.assertEqual(status.reply_document.await_count, int(group_title == "G" * 4096))
+
+    @async_test
     async def test_des_char_deeplink_accepts_three_tuple(self):
         info = ("https://img.anili.st/media/101", "• `Frieren` (MAIN)", {"lastPage": 1, "total": 1})
         with mock.patch.object(self.bot, "get_additional_info", mock.AsyncMock(return_value=info)) as fetch:

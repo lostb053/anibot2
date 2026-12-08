@@ -209,6 +209,7 @@ def _install_pyrogram_types() -> None:
 
     types_mod.InlineKeyboardButton = InlineKeyboardButton
     types_mod.InlineKeyboardMarkup = InlineKeyboardMarkup
+    types_mod.LinkPreviewOptions = SimpleNamespace
     types_mod.InputMediaPhoto = type("InputMediaPhoto", (_InputMedia,), {})
     types_mod.InputMediaVideo = type("InputMediaVideo", (_InputMedia,), {})
     _type_cache: dict = {}
@@ -1883,6 +1884,102 @@ def _top_level_names(tree: ast.Module) -> set[str]:
             for alias in node.names:
                 names.add(alias.asname or alias.name.split(".")[0])
     return names
+
+
+class TestScheduleCallbacks(unittest.TestCase):
+    def setUp(self):
+        from anibot.plugins import jikan
+        from anibot.utils import helper
+
+        self.jikan = jikan
+        self.helper = helper
+        self.panel = SimpleNamespace(
+            chat=SimpleNamespace(id=CHANNEL_ID), id=100, edit_text=mock.AsyncMock()
+        )
+        self.fetch = self.enterContext(mock.patch.object(
+            jikan, "get_scheduled", new_callable=mock.AsyncMock, return_value=("Schedule", 2)
+        ))
+        for name, result in (
+            ("is_user_ignored", False),
+            ("is_cmd_disabled", False),
+            ("_record_spam_and_check_ban", None),
+        ):
+            self.enterContext(mock.patch.object(helper, name, return_value=result))
+        self.enterContext(mock.patch.object(jikan, "is_cmd_disabled", return_value=False))
+
+    def _callback(self, message, data, sender):
+        return SimpleNamespace(
+            message=message,
+            data=data,
+            from_user=SimpleNamespace(id=sender),
+            inline_message_id=None,
+            edit_message_text=mock.AsyncMock(),
+            answer=mock.AsyncMock(),
+        )
+
+    @async_test
+    async def test_command_and_navigation_preserve_the_original_owner(self):
+        sender = 200
+        command = SimpleNamespace(
+            chat=SimpleNamespace(id=sender, type=self.helper.ChatType.PRIVATE),
+            from_user=SimpleNamespace(id=sender),
+            text="/schedule",
+            reply_text=mock.AsyncMock(return_value=self.panel),
+        )
+        await self.jikan.get_scheduled_cmd(None, command)
+        markup = self.panel.edit_text.await_args.kwargs["reply_markup"]
+        first, second = _all_callback_data(markup)
+        self.assertLessEqual(len(second.encode()), MAX_CALLBACK_BYTES)
+
+        outsider = self._callback(self.panel, second, 300)
+        await self.jikan.schedule_cb(None, outsider)
+        outsider.edit_message_text.assert_not_awaited()
+        self.fetch.assert_awaited_once_with()
+
+        owner = self._callback(self.panel, second, sender)
+        await self.jikan.schedule_cb(None, owner)
+        self.fetch.assert_awaited_with(3)
+        markup = owner.edit_message_text.await_args.kwargs["reply_markup"]
+        self.assertNotIn(first, _all_callback_data(markup))
+        followup = self._callback(self.panel, _all_callback_data(markup)[0], sender)
+        await self.jikan.schedule_cb(None, followup)
+        self.fetch.assert_awaited_with(2)
+        followup.edit_message_text.assert_awaited_once()
+
+    @async_test
+    async def test_invalid_or_wrong_target_callbacks_stop_before_fetch_and_edit(self):
+        sender = 200
+        data = _all_callback_data(self.jikan._schedule_buttons(self.panel, 2, sender))[0]
+        for message, payload in (
+            (self.panel, "sched_1_200"),
+            (self.panel, data.replace("sched_1_", "sched_2_", 1)),
+            (self.panel, data.rsplit("_", 1)[0] + "_201"),
+            (SimpleNamespace(chat=self.panel.chat, id=101), data),
+            (SimpleNamespace(chat=SimpleNamespace(id=-100555), id=self.panel.id), data),
+            (None, data),
+        ):
+            with self.subTest(message=message, payload=payload):
+                cq = self._callback(message, payload, int(payload.rsplit("_", 1)[-1]))
+                await self.jikan.schedule_cb(None, cq)
+                cq.answer.assert_awaited_once()
+                cq.edit_message_text.assert_not_awaited()
+        self.fetch.assert_not_awaited()
+
+    @async_test
+    async def test_connected_channel_and_bot_owner_can_still_navigate(self):
+        data = _all_callback_data(self.jikan._schedule_buttons(self.panel, 2, CHANNEL_ID))[0]
+        self.assertLessEqual(len(data.encode()), MAX_CALLBACK_BYTES)
+        with mock.patch.object(self.helper.CONNECTED_CHANNELS, "find_one", new=mock.AsyncMock(
+            return_value={"usr": 200}
+        )) as lookup:
+            connected = self._callback(self.panel, data, 200)
+            await self.jikan.schedule_cb(None, connected)
+            connected.edit_message_text.assert_awaited_once()
+            lookup.assert_awaited_once_with({"_id": str(CHANNEL_ID)})
+
+        bot_owner = self._callback(self.panel, data, self.helper.OWNER[0])
+        await self.jikan.schedule_cb(None, bot_owner)
+        bot_owner.edit_message_text.assert_awaited_once()
 
 
 class TestSourceHygiene(unittest.TestCase):

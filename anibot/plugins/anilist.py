@@ -60,6 +60,7 @@ from ..utils.data_parser import (
     STUDIO_DB,
     get_browse,
     get_additional_info,
+    get_birthday_characters,
     get_airing,
     get_all_genres,
     get_all_tags,
@@ -77,6 +78,7 @@ from ..utils.data_parser import (
     get_user,
     get_user_activity,
     get_user_favourites,
+    set_media_score,
     toggle_favourites,
     update_anilist,
     update_media_progress,
@@ -1295,6 +1297,119 @@ async def browse_cmd(client: Client, message: Message):
     await message.reply_text(
         reply_text, reply_markup=_build_browse_buttons("trending", user_id)
     )
+
+
+_BIRTHDAYS_FLT = _command_filter("birthdays")
+
+
+@anibot.on_message(_BIRTHDAYS_FLT)
+@anibot.on_edited_message(_BIRTHDAYS_FLT)
+@control_user
+async def birthdays_cmd(client: Client, message: Message):
+    """List the most-favourited characters whose birthday is today."""
+    chat_id = message.chat.id
+    if await _is_command_disabled(chat_id, "birthdays"):
+        return
+    sfw = message.chat.type != ChatType.PRIVATE and await _is_sfw_group(chat_id)
+    await message.reply_text(
+        await get_birthday_characters(sfw=sfw),
+        link_preview_options=LinkPreviewOptions(is_disabled=True),
+    )
+
+
+_SCORE_FLT = _command_filter("score")
+_SCORE_USAGE = (
+    "Usage: `/score <anime|manga> <AniList ID> <0-10>`\n"
+    "Example: `/score anime 154587 8.5` (0 clears the score)"
+)
+
+
+def _parse_score(raw: str) -> float | None:
+    """Parse a 0-10 score with at most one decimal; None if invalid."""
+    try:
+        value = float(raw)
+    except ValueError:
+        return None
+    if not 0 <= value <= 10 or round(value, 1) != value:
+        return None
+    return value
+
+
+def _format_score_result(info: dict) -> str:
+    if info.get("not_in_list"):
+        return f"**{info['title']}** is not in your list yet. Add it with the list button first."
+    score = info.get("score") or 0
+    if not score:
+        return f"Cleared your score for **{info['title']}**."
+    return f"Scored **{info['title']}** `{score:g}/10`."
+
+
+def _score_keypad(media_type: str, media_id: int, user_id: int) -> InlineKeyboardMarkup:
+    """1-10 buttons in two rows, plus Clear and Close."""
+    def score_btn(label: str, value: int) -> InlineKeyboardButton:
+        return InlineKeyboardButton(
+            label, callback_data=f"scoreset_{media_type}_{media_id}_{value}_{user_id}"
+        )
+
+    return InlineKeyboardMarkup(
+        [
+            [score_btn(str(n), n) for n in range(1, 6)],
+            [score_btn(str(n), n) for n in range(6, 11)],
+            [
+                score_btn("Clear", 0),
+                InlineKeyboardButton("Close", callback_data=f"progclose_{user_id}"),
+            ],
+        ]
+    )
+
+
+@anibot.on_message(_SCORE_FLT)
+@anibot.on_edited_message(_SCORE_FLT)
+@control_user
+async def score_cmd(client: Client, message: Message):
+    """Set your AniList score: `/score <anime|manga> <ID> <0-10>`."""
+    chat_id = message.chat.id
+    if await _is_command_disabled(chat_id, "score"):
+        return
+    _, auth_user_id = await resolve_users(message)
+    if not await _is_user_authorized(auth_user_id):
+        await message.reply_text("Authorize your AniList account first with /auth.")
+        return
+    tokens = (message.text or message.caption or "").split()
+    score = _parse_score(tokens[3]) if len(tokens) == 4 else None
+    if (
+        score is None
+        or tokens[1].lower() not in ("anime", "manga")
+        or not tokens[2].isdigit()
+    ):
+        await message.reply_text(_SCORE_USAGE)
+        return
+    info = await set_media_score(int(tokens[2]), tokens[1].upper(), score, auth_user_id)
+    if not info:
+        await message.reply_text("Failed to update the score. Check the ID and try again.")
+        return
+    await message.reply_text(_format_score_result(info))
+
+
+@anibot.on_callback_query(filters.regex(pattern=r"^score(menu|set)_(.*)"))
+@check_user
+async def score_btn_cb(client: Client, cq: CallbackQuery):
+    """Open the score keypad from a card (scoremenu_) or apply a picked score (scoreset_)."""
+    parts = (cq.data or "").split("_")
+    media_type, media_id, user_id = parts[1], int(parts[2]), int(parts[-1])
+    if parts[0] == "scoremenu":
+        keypad = _score_keypad(media_type, media_id, user_id)
+        if cq.message:
+            await cq.message.reply_text("Pick your score (out of 10):", reply_markup=keypad)
+        await cq.answer()
+        return
+    auth_user_id = await _resolve_auth_user(user_id)
+    info = await set_media_score(media_id, media_type, int(parts[3]), auth_user_id)
+    if not info:
+        await cq.answer("Failed to update the score.", show_alert=True)
+        return
+    await _edit_text_safe(cq, _format_score_result(info))
+    await cq.answer()
 
 
 _TAGS_GENRES_FLT = _command_filter("gettags", "getgenres")

@@ -165,6 +165,7 @@ HELP_DICT["Anilist"] = """**AniList Search Commands**
 /top `<genre or tag>` - Top anime by genre/tag (`/getgenres`, `/gettags`).
 /user `<username>` - View an AniList user profile.
 /browse - View trending, upcoming, or currently airing anime.
+/birthdays - Characters whose birthday is today.
 """
 
 HELP_DICT["Oauth"] = """**AniList Account Commands**
@@ -172,9 +173,10 @@ HELP_DICT["Oauth"] = """**AniList Account Commands**
 /auth - Link your AniList account.
 /logout - Unlink your AniList account.
 /progress `<anime|manga> <id> <num>` - Update episodes watched or chapters read.
+/score `<anime|manga> <id> <0-10>` - Set your score (0 clears it).
 /flex - Show your AniList stats card.
 /me or /activity - Show your recent AniList activity.
 /favourites - View your AniList favourites.
 
-Linking your account also adds Favourite, List Status, and Progress buttons to search results.
+Linking your account also adds Favourite, List Status, Progress, and Score buttons to search results.
 """

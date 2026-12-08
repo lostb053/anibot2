@@ -72,7 +72,6 @@ CRUNCHY_GROUPS = get_collection("CRUNCHY_GROUPS")
 HEADLINES_GROUPS = get_collection("HEADLINES_GROUPS")
 TOPIC_GROUPS = get_collection("TOPIC_GROUPS")
 MAL_HEADLINES_GROUPS = get_collection("MAL_HEADLINES_GROUPS")
-SUBSPLEASE_GROUPS = get_collection("SUBSPLEASE_GROUPS")
 CONNECTED_CHANNELS = get_collection("CONNECTED_CHANNELS")
 
 # Random, URL-safe token issued by the OAuth callback server (secrets.token_urlsafe).
@@ -322,7 +321,6 @@ async def db_cleanup(client: Client, message: Message):
                 await AIRING_GROUPS.delete_one({"_id": group_id})
                 await HEADLINES_GROUPS.delete_one({"_id": group_id})
                 await MAL_HEADLINES_GROUPS.delete_one({"_id": group_id})
-                await SUBSPLEASE_GROUPS.delete_one({"_id": group_id})
                 await CRUNCHY_GROUPS.delete_one({"_id": group_id})
                 await TOPIC_GROUPS.delete_one({"_id": group_id})
                 break
@@ -767,7 +765,6 @@ async def stats_(client: Client, message: Message):
         sfw_groups_count,
         lc_headlines_count,
         mal_headlines_count,
-        subsplease_count,
         airing_count,
         crunchyroll_count,
     ) = await asyncio.gather(
@@ -777,7 +774,6 @@ async def stats_(client: Client, message: Message):
         SFW_GROUPS.estimated_document_count(),
         HEADLINES_GROUPS.estimated_document_count(),
         MAL_HEADLINES_GROUPS.estimated_document_count(),
-        SUBSPLEASE_GROUPS.estimated_document_count(),
         AIRING_GROUPS.estimated_document_count(),
         CRUNCHY_GROUPS.estimated_document_count(),
     )
@@ -806,7 +802,6 @@ async def stats_(client: Client, message: Message):
             f"**Groups:** {groups_count}\n"
             f"**Airing Groups:** {airing_count}\n"
             f"**Crunchyroll Groups:** {crunchyroll_count}\n"
-            f"**Subsplease Groups:** {subsplease_count}\n"
             f"**LC Headline Groups:** {lc_headlines_count}\n"
             f"**MAL Headline Groups:** {mal_headlines_count}\n"
             f"**SFW Groups:** {sfw_groups_count}\n"

@@ -111,7 +111,6 @@ SFW_GROUPS = get_collection("SFW_GROUPS")
 DISABLED_CMDS = get_collection("DISABLED_CMDS")
 AIRING_GROUPS = get_collection("AIRING_GROUPS")
 CRUNCHY_GROUPS = get_collection("CRUNCHY_GROUPS")
-SUBSPLEASE_GROUPS = get_collection("SUBSPLEASE_GROUPS")
 HEADLINES_GROUPS = get_collection("HEADLINES_GROUPS")
 MAL_HEADLINES_GROUPS = get_collection("MAL_HEADLINES_GROUPS")
 # Tokens waiting for the user to confirm which AniList account to link (10-minute TTL).
@@ -139,8 +138,6 @@ NSFW toggle switches on filtering of 18+ marked content
 Airing notifications notifies about airing of anime in recent
 
 Crunchyroll updates will toggle notifications about release of animes on crunchyroll site
-
-Subsplease updates will toggle notifications about release of animes on subsplease site
 
 Click Headlines button to enable headlines. You can choose from given sources"""
 
@@ -180,7 +177,6 @@ _SETTINGS_TOGGLE_COLLECTIONS = {
     "sfw": (SFW_GROUPS, "_id"),
     "notif": (AIRING_GROUPS, "_id"),
     "cr": (CRUNCHY_GROUPS, "_id"),
-    "sp": (SUBSPLEASE_GROUPS, "_id"),
 }
 
 
@@ -463,7 +459,7 @@ async def _require_callback_admin(
 
 
 async def _build_settings_keyboard(chat_id: int) -> InlineKeyboardMarkup:
-    """Build the 6-row group `/settings` inline keyboard reflecting live DB state."""
+    """Build the 5-row group `/settings` inline keyboard reflecting live DB state."""
     sfw_label = (
         "NSFW: Not Allowed"
         if await SFW_GROUPS.find_one({"_id": int(chat_id)})
@@ -479,17 +475,11 @@ async def _build_settings_keyboard(chat_id: int) -> InlineKeyboardMarkup:
         if await CRUNCHY_GROUPS.find_one({"_id": chat_id})
         else "Crunchyroll Updates: OFF"
     )
-    subsplease_label = (
-        "Subsplease Updates: ON"
-        if await SUBSPLEASE_GROUPS.find_one({"_id": chat_id})
-        else "Subsplease Updates: OFF"
-    )
     return InlineKeyboardMarkup(
         [
             [InlineKeyboardButton(text=sfw_label, callback_data=f"settogl_sfw_{chat_id}")],
             [InlineKeyboardButton(text=notif_label, callback_data=f"settogl_notif_{chat_id}")],
             [InlineKeyboardButton(text=crunchy_label, callback_data=f"settogl_cr_{chat_id}")],
-            [InlineKeyboardButton(text=subsplease_label, callback_data=f"settogl_sp_{chat_id}")],
             [InlineKeyboardButton(text="Headlines", callback_data=f"headlines_call_{chat_id}")],
             [InlineKeyboardButton(text="Change UI", callback_data=f"cui_call_{chat_id}")],
         ]
@@ -1518,7 +1508,7 @@ async def top_tags_btn(client: Client, cq: CallbackQuery):
 
 @anibot.on_callback_query(filters.regex(pattern=r"^settogl_(.*)"))
 async def nsfw_toggle_btn(client: Client, cq: CallbackQuery):
-    """Toggle group NSFW filter, airing alerts, Crunchyroll, or SubsPlease feeds."""
+    """Toggle group NSFW filter, airing alerts, or Crunchyroll feeds."""
     parts = cq.data.split("_")
     action = parts[1]
     chat_id = int(parts[2])

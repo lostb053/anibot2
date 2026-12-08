@@ -18,6 +18,7 @@ import inspect
 import json
 import os
 import re
+import secrets
 import sys
 import types
 import unittest
@@ -1769,9 +1770,10 @@ class TestBotPlugin(unittest.TestCase):
 
     @async_test
     async def test_db_cleanup_keeps_auth_records_out_of_reports(self):
+        pending_code, link_token = secrets.token_hex(8), secrets.token_hex(8)
         auth_docs = [
-            {"_id": "pending", "id": "pending", "code": "fake-oauth-code",
-             "link_token": "fake-link-token", "owner": 4242},
+            {"_id": "pending", "id": "pending", "code": pending_code,
+             "link_token": link_token, "owner": 4242},
             {"_id": "linked", "id": 4242, "token": FAKE_BEARER},
         ]
         for group_title in (None, "Removed group", "G" * 4096):
@@ -1799,8 +1801,8 @@ class TestBotPlugin(unittest.TestCase):
                         stack.enter_context(mock.patch.object(self.bot, name, collection(docs)))
                     stack.enter_context(mock.patch.object(self.bot.asyncio, "sleep", mock.AsyncMock()))
 
-                    async def read_attachment(document):
-                        self.assertEqual(document.read().decode("utf-8"), str(groups[0]))
+                    async def read_attachment(document, expected=str(groups[0]) if groups else ""):
+                        self.assertEqual(document.read().decode("utf-8"), expected)
 
                     status.reply_document.side_effect = read_attachment
                     await self.bot.db_cleanup.__wrapped__(self.client, self.message)
@@ -1810,7 +1812,7 @@ class TestBotPlugin(unittest.TestCase):
 
                 summary = status.edit_text.await_args.args[0]
                 self.assertIn(f"{2 + len(groups)} entries removed", summary)
-                for secret in (FAKE_BEARER, "fake-oauth-code", "fake-link-token"):
+                for secret in (FAKE_BEARER, pending_code, link_token):
                     self.assertNotIn(secret, summary)
                 if group_title == "Removed group":
                     status.reply_text.assert_awaited_once_with(str(groups[0]))

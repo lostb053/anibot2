@@ -126,6 +126,10 @@ python -W error -m unittest discover -s tests -v
 - **Userge-X / @deleteduser420 & Phyco-Ninja** — Original plugin inspirations
 - **APIs & Libraries** — [Kurigram](https://github.com/KurimuzonAkuma/kurigram), [AniList](https://anilist.co), [trace.moe](https://trace.moe), [SauceNAO](https://saucenao.com), [Chiaki](https://chiaki.vercel.app), [AnimeChan](https://animechan.io), [AnimeFillerList](https://www.animefillerlist.com)
 
+## Privacy
+
+See [PRIVACY.md](PRIVACY.md) for what the bot stores and how to delete it.
+
 ## License
 
 Licensed under the [MIT License](LICENSE) — free to use, modify, and distribute, provided the copyright and license notices are preserved.

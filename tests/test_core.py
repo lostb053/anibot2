@@ -1042,6 +1042,56 @@ class TestNewAniListFeatures(unittest.TestCase):
     def _query(self, payload):
         return _patch_dp("_query_anilist", mock.AsyncMock(return_value=payload))
 
+    @async_test
+    async def test_mutation_refresh_uses_current_chat_policy(self):
+        cover, caption = "https://example.com/cover.jpg", "Media details"
+        adult_meta = [101, False, "", False, "True"]
+        safe_meta = [101, False, "", False, "False"]
+        filtered_chat, open_chat = -10011, -10022
+        cases = [
+            ("ANIME", (cover, caption, adult_meta, 99, None), None, filtered_chat, True),
+            ("ANIME", (cover, [caption, True], adult_meta), "abc", filtered_chat, True),
+            ("MANGA", (cover, [caption, True, "https://example.com"], adult_meta), "abc", filtered_chat, True),
+            ("AIRING", ([cover, caption], ["https://example.com", True], adult_meta), "abc", filtered_chat, True),
+            ("ANIME", (cover, caption, adult_meta, None, None), None, open_chat, False),
+            ("ANIME", (cover, caption, safe_meta, None, None), None, filtered_chat, False),
+            ("CHARACTER", (cover, [caption, True], [101, True]), "abc", filtered_chat, False),
+            ("ANIME", (cover, caption, adult_meta, None, None), None, None, True),
+        ]
+        for media_type, result, query, chat_id, restricted in cases:
+            with self.subTest(media_type=media_type, query=query, chat_id=chat_id, restricted=restricted):
+                cq = SimpleNamespace(
+                    message=None if chat_id is None else SimpleNamespace(chat=SimpleNamespace(id=chat_id)),
+                    from_user=SimpleNamespace(id=7),
+                    edit_message_media=mock.AsyncMock(),
+                )
+                lookup = mock.AsyncMock(
+                    side_effect=lambda key: key if key["_id"] == filtered_chat else None
+                )
+                with mock.patch.object(self.anilist.SFW_GROUPS, "find_one", lookup):
+                    await self.anilist._refresh_media_message(
+                        cq, media_type, result, query, 1 if query else None, 7
+                    )
+                if chat_id is None:
+                    cq.edit_message_media.assert_not_awaited()
+                    continue
+                cq.edit_message_media.assert_awaited_once()
+                args, kwargs = cq.edit_message_media.await_args
+                photo, markup = args[0], kwargs["reply_markup"]
+                if restricted:
+                    lookup.assert_awaited_once_with({"_id": chat_id})
+                    self.assertIn(photo.media, self.anilist.no_pic)
+                    self.assertIn("18+", photo.caption)
+                    self.assertNotIn(caption, photo.caption)
+                    if query:
+                        self.assertEqual(
+                            [btn.text for row in markup.inline_keyboard for btn in row], ["Next"]
+                        )
+                    else:
+                        self.assertIsNone(markup)
+                else:
+                    self.assertEqual((photo.media, photo.caption), (cover, caption))
+
     def test_watch_links_lists_enabled_streaming_sites_once(self):
         links = [
             {"site": "Crunchyroll", "url": "https://cr/x", "type": "STREAMING", "language": "English"},

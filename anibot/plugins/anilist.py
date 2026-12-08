@@ -626,6 +626,29 @@ async def _refresh_media_message(
     if media_type == "STUDIO":
         await _edit_text_safe(callback_query, result[0], reply_markup=result[1])
         return
+    if media_type in ("ANIME", "MANGA", "AIRING") and _is_result_adult(result):
+        # Without the message, there is no destination chat policy to check.
+        if not callback_query.message:
+            return
+        if await _is_sfw_group(callback_query.message.chat.id):
+            buttons = None
+            if query_key is not None and page is not None:
+                buttons = get_btns(
+                    media_type,
+                    result=result,
+                    user=display_user_id,
+                    auth=True,
+                    list_query=query_key,
+                    list_page=page,
+                    sfw="True",
+                )
+            await _edit_media_safe(
+                callback_query,
+                secrets.choice(no_pic),
+                "This material is marked 18+ and not allowed in this group",
+                reply_markup=buttons,
+            )
+            return
     if media_type == "ANIME" and query_key is None:
         photo_url, caption = result[0], result[1]
     else:

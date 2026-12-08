@@ -39,6 +39,7 @@ os.environ.setdefault("OWNER_ID", "12345")
 
 CHANNEL_ID = -1002147483647  # worst-case realistic owner token in callback_data
 MAX_CALLBACK_BYTES = 64
+FAKE_BEARER = "fake-anilist-bearer"  # dummy OAuth value used by the auth tests
 
 
 # ---------------------------------------------------------------------------
@@ -642,8 +643,9 @@ class TestOAuthState(unittest.TestCase):
 
     @async_test
     async def test_callback_server_stores_owner_and_random_link_token(self):
-        import anibot.__main__ as entry
         from aiohttp import web
+
+        import anibot.__main__ as entry
 
         request = mock.MagicMock()
         request.query = {"code": "abc", "state": "good"}
@@ -699,7 +701,7 @@ class TestOAuthCodeExchange(unittest.TestCase):
     @async_test
     async def test_successful_exchange_asks_for_confirmation_first(self):
         response = mock.MagicMock()
-        response.json = mock.AsyncMock(return_value={"access_token": "tok"})
+        response.json = mock.AsyncMock(return_value={"access_token": FAKE_BEARER})
         ctx = mock.MagicMock()
         ctx.__aenter__ = mock.AsyncMock(return_value=response)
         ctx.__aexit__ = mock.AsyncMock(return_value=False)
@@ -717,7 +719,7 @@ class TestOAuthCodeExchange(unittest.TestCase):
             await self.anilist.code_cmd("abc", self.message)
         auth_users.update_one.assert_not_awaited()
         doc = pending.insert_one.await_args.args[0]
-        self.assertEqual((doc["user"], doc["token"], doc["name"]), (4242, "tok", "SomeUser"))
+        self.assertEqual((doc["user"], doc["token"], doc["name"]), (4242, FAKE_BEARER, "SomeUser"))
         reply = self.message.reply_text.await_args
         self.assertIn("SomeUser", reply.args[0])
         buttons = reply.kwargs["reply_markup"].inline_keyboard[0]
@@ -736,7 +738,7 @@ class TestOAuthCodeExchange(unittest.TestCase):
 
     @async_test
     async def test_confirm_button_saves_token(self):
-        doc = {"_id": "k1", "user": 4242, "token": "tok", "name": "SomeUser", "created_at": _utcnow()}
+        doc = {"_id": "k1", "user": 4242, "token": FAKE_BEARER, "name": "SomeUser", "created_at": _utcnow()}
         cq = self._confirm_cq("authok_k1_4242")
         with mock.patch.object(self.anilist, "OAUTH_PENDING_LINKS") as pending, \
                 mock.patch.object(self.anilist, "AUTH_USERS") as auth_users:
@@ -745,7 +747,7 @@ class TestOAuthCodeExchange(unittest.TestCase):
             await self.anilist.auth_confirm_btn.__wrapped__(None, cq)
         pending.find_one_and_delete.assert_awaited_once_with({"_id": "k1", "user": 4242})
         auth_users.update_one.assert_awaited_once_with(
-            {"id": 4242}, {"$set": {"token": "tok"}}, upsert=True
+            {"id": 4242}, {"$set": {"token": FAKE_BEARER}}, upsert=True
         )
         self.assertIn("SomeUser", cq.edit_message_text.await_args.args[0])
 
@@ -753,7 +755,7 @@ class TestOAuthCodeExchange(unittest.TestCase):
     async def test_cancel_or_stale_button_saves_nothing(self):
         from datetime import timedelta
 
-        fresh = {"_id": "k1", "user": 4242, "token": "tok", "name": "X", "created_at": _utcnow()}
+        fresh = {"_id": "k1", "user": 4242, "token": FAKE_BEARER, "name": "X", "created_at": _utcnow()}
         stale = dict(fresh, created_at=_utcnow() - timedelta(minutes=11))
         for data, doc, expected in (
             ("authno_k1_4242", fresh, "Cancelled"),
@@ -810,8 +812,9 @@ class _FakeCollection:
 
 def _subsplease_feed(items):
     """Build a SubsPlease-like RSS feed from (title, quality, link, minutes_ago) tuples."""
-    from email.utils import format_datetime
     from datetime import timedelta
+    from email.utils import format_datetime
+
     from bs4 import BeautifulSoup
 
     now = _utcnow()

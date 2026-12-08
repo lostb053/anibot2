@@ -1056,7 +1056,7 @@ _ACTIVITY_FLT = _command_filter("me", "activity")
 async def activity_cmd(client: Client, message: Message):
     """Show recent AniList media list activity for the linked user."""
     chat_id = message.chat.id
-    command_name = _extract_command_name((message.text or message.caption or ""))
+    command_name = _extract_command_name(message.text or message.caption or "")
     if command_name in ("me", "activity") and await _is_command_disabled(chat_id, command_name):
         return
 

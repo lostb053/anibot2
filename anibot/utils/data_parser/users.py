@@ -13,7 +13,7 @@ from ._core import (
     _pick_title,
     _query_anilist,
 )
-from .queries import (
+from .user_queries import (
     ACTIVITY_QUERY,
     ANILIST_MUTATION,
     ANILIST_MUTATION_DEL,
@@ -332,9 +332,7 @@ async def update_media_progress(
     new_status = info["status"]
     if total is not None and total > 0 and clamped >= total:
         new_status = "COMPLETED"
-    elif clamped > 0 and new_status in (None, "PLANNING"):
-        new_status = "CURRENT"
-    elif new_status is None:
+    elif (clamped > 0 and new_status in (None, "PLANNING")) or new_status is None:
         new_status = "CURRENT"
 
     response = await _query_anilist(

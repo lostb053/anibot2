@@ -26,7 +26,7 @@ from ._core import (
     _resolve_cached_query,
     _safe_int,
 )
-from .queries import (
+from .catalog_queries import (
     ALLTOP_QUERY,
     BIRTHDAY_CHARACTERS_QUERY,
     CHARACTER_QUERY,
@@ -36,8 +36,8 @@ from .queries import (
     STUDIO_QUERY,
     TOP_QUERY,
     TOPT_QUERY,
-    WATCH_LINKS_QUERY,
 )
+from .queries import WATCH_LINKS_QUERY
 
 
 async def get_studios(

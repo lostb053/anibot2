@@ -72,17 +72,16 @@ def _patch_dp(name, new=mock.DEFAULT, **kwargs):
     data_parser is a package of topic modules that import shared helpers by name,
     so patching only the package attribute would miss the copies the functions use.
     """
-    import pkgutil
-
     from anibot.utils import data_parser
 
     original = getattr(data_parser, name)
     if new is mock.DEFAULT:
         factory = mock.AsyncMock if inspect.iscoroutinefunction(original) else mock.MagicMock
         new = factory(**kwargs)
+    # The package imports all of its submodules, so they are already in sys.modules.
+    prefix = data_parser.__name__ + "."
     modules = [data_parser] + [
-        importlib.import_module(f"{data_parser.__name__}.{info.name}")
-        for info in pkgutil.iter_modules(data_parser.__path__)
+        module for module_name, module in list(sys.modules.items()) if module_name.startswith(prefix)
     ]
     with contextlib.ExitStack() as stack:
         for module in modules:

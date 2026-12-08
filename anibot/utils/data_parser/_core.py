@@ -17,7 +17,7 @@ from ... import BOT_NAME, get_session
 from ..db import get_collection
 from ..google_trans_new import google_new_transError, google_translator
 from ..helper import BoundedDict, cache_get, query_anilist_graphql
-from .queries import GET_TAGS
+from .catalog_queries import GET_TAGS
 
 translator = google_translator()
 ANIME_DB: BoundedDict = BoundedDict(maxsize=500)

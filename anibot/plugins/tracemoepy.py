@@ -7,7 +7,7 @@ import asyncio
 from contextlib import suppress
 import logging
 import os
-import random
+import secrets
 from traceback import format_exc
 
 import aiohttp
@@ -324,7 +324,7 @@ async def _send_trace_result(
     """Reply with the match: NSFW placeholder, the preview clip, or text when there is no preview."""
     if is_nsfw_blocked:
         await message.reply_photo(
-            random.choice(no_pic),
+            secrets.choice(no_pic),
             caption="The results seems to be 18+ and not allowed in this group",
             reply_markup=markup,
         )
@@ -480,7 +480,7 @@ async def tracemoe_btn(client: Client, cq: CallbackQuery):
 
     if is_nsfw_blocked:
         media_item = InputMediaPhoto(
-            random.choice(no_pic),
+            secrets.choice(no_pic),
             caption="The results seems to be 18+ and not allowed in this group",
         )
     elif preview_url:

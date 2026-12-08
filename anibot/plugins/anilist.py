@@ -6,7 +6,6 @@
 import asyncio
 import html
 import inspect
-import random
 import re
 import secrets
 import time
@@ -555,7 +554,7 @@ async def _handle_paginated_media_search(
             sfw="True",
         )
         await message.reply_photo(
-            random.choice(no_pic),
+            secrets.choice(no_pic),
             caption=sfw_caption,
             reply_markup=sfw_buttons,
         )
@@ -728,7 +727,7 @@ async def anime_cmd(client: Client, message: Message):
 
     if await _is_sfw_group(chat_id) and _is_result_adult(result):
         await message.reply_photo(
-            random.choice(no_pic),
+            secrets.choice(no_pic),
             caption="This anime is marked 18+ and not allowed in this group",
         )
         return
@@ -1497,7 +1496,7 @@ async def page_btn(client: Client, cq: CallbackQuery):
         )
         await _edit_media_safe(
             cq,
-            random.choice(no_pic),
+            secrets.choice(no_pic),
             "This material is marked 18+ and not allowed in this group",
             reply_markup=sfw_buttons,
         )

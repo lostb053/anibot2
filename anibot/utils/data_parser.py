@@ -1,4 +1,4 @@
-"""AniList GraphQL, Jikan, Chiaki, and AnimeFillerList parsing & formatting utilities."""
+"""AniList GraphQL, Chiaki, and AnimeFillerList parsing & formatting utilities."""
 
 from __future__ import annotations
 

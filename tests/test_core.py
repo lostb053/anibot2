@@ -83,6 +83,13 @@ class _Filter:
 
 
 def _install_pyrogram_stub() -> None:
+    _install_pyrogram_client()
+    _install_pyrogram_filters_and_enums()
+    _install_pyrogram_errors()
+    _install_pyrogram_types()
+
+
+def _install_pyrogram_client() -> None:
     pyrogram = _register("pyrogram", types.ModuleType("pyrogram"))
 
     class Client:
@@ -110,6 +117,8 @@ def _install_pyrogram_stub() -> None:
     pyrogram.Client = Client
     pyrogram.idle = idle
 
+
+def _install_pyrogram_filters_and_enums() -> None:
     filters_mod = _register("pyrogram.filters", types.ModuleType("pyrogram.filters"))
     for attr in ("command", "regex", "user", "private", "group", "text", "chat", "create"):
         setattr(filters_mod, attr, _Filter())
@@ -126,6 +135,8 @@ def _install_pyrogram_stub() -> None:
     _register("pyrogram.enums.parse_mode", types.ModuleType("pyrogram.enums.parse_mode"))
     sys.modules["pyrogram.enums.parse_mode"].ParseMode = enums_mod.ParseMode
 
+
+def _install_pyrogram_errors() -> None:
     errors_mod = _register("pyrogram.errors", types.ModuleType("pyrogram.errors"))
 
     class RPCError(Exception):
@@ -149,6 +160,8 @@ def _install_pyrogram_stub() -> None:
 
     errors_mod.__getattr__ = _errors_getattr
 
+
+def _install_pyrogram_types() -> None:
     types_mod = _register("pyrogram.types", types.ModuleType("pyrogram.types"))
 
     class InlineKeyboardButton:
@@ -1860,6 +1873,23 @@ class TestSourceHygiene(unittest.TestCase):
                 if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     with self.subTest(handler=f"{path.name}:{node.name}"):
                         self.assertNotIn(node.name, imported)
+
+
+
+class TestLivechartEpisodeMessages(unittest.TestCase):
+    def test_groups_batches_into_ranges(self):
+        from anibot.plugins.livechartme import _episode_messages
+
+        raw = [
+            (["Show A", "12"], "u12"), (["Show A", "11"], "u11"), (["Show A", "10"], "u10"),
+            (["Show B", "3"], "b3"), (["Movie C"], "c"), (["Show D", "SP"], "d2"), (["Show D", "OVA"], "d1"),
+        ]
+        self.assertEqual(_episode_messages(raw), [
+            ("Movie C just aired", "c"),
+            ("\nEpisode 10 - 12 of Show A just aired", "u12"),
+            ("\nEpisode 3 of Show B just aired", "b3"),
+            ("\nEpisode OVA - SP of Show D just aired", "d2"),
+        ])
 
 
 if __name__ == "__main__":

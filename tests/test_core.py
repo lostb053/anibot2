@@ -1978,7 +1978,7 @@ class TestWebApp(unittest.TestCase):
     def test_schedule_and_taxonomy_drop_adult_content(self):
         sched = {"data": {"Page": {"pageInfo": {"hasNextPage": False}, "airingSchedules": [
             {"media": {"id": 1}}, {"media": {"id": 2, "isAdult": True}}]}}}
-        status, body = self.call("schedule", {"start": 1_800_000_000}, mock.AsyncMock(return_value=sched))
+        _status, body = self.call("schedule", {"start": 1_800_000_000}, mock.AsyncMock(return_value=sched))
         self.assertEqual([i["media"]["id"] for i in body["items"]], [1])
         tax = {"data": {"GenreCollection": ["Action", "Hentai"], "MediaTagCollection": [
             {"name": "Isekai", "category": "Setting"}, {"name": "Nudity", "isAdult": True}]}}

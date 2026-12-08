@@ -679,7 +679,7 @@ class TestOAuthCodeExchange(unittest.TestCase):
                 mock.patch.object(self.anilist, "AUTH_USERS") as auth_users:
             auth_users.find_one_and_delete = mock.AsyncMock()
             await self.anilist.code_cmd(" abc ", self.message)
-        self.assertIn("already authorized", self.message.reply_text.await_args.args[0])
+        self.assertIn("/logout first", self.message.reply_text.await_args.args[0])
         auth_users.find_one_and_delete.assert_awaited_once_with({"code": "abc", "id": "pending"})
 
     @async_test
@@ -784,7 +784,22 @@ class TestOAuthCodeExchange(unittest.TestCase):
             auth_users.update_one = mock.AsyncMock()
             await self.anilist.auth_confirm_btn.__wrapped__(None, cq)
         auth_users.update_one.assert_not_awaited()
-        self.assertIn("/logout", cq.edit_message_text.await_args.args[0])
+        self.assertIn("/logout first", cq.edit_message_text.await_args.args[0])
+
+    @async_test
+    async def test_auth_cmd_refuses_when_already_linked(self):
+        for chat_id in (4242, -100123):  # private chat and group
+            self.message.reset_mock()
+            self.message.chat.id = chat_id
+            with self.subTest(chat_id=chat_id), \
+                    mock.patch.object(self.anilist, "_is_user_authorized", mock.AsyncMock(return_value=True)), \
+                    mock.patch.object(self.anilist, "create_oauth_state", mock.AsyncMock()) as create_state:
+                await self.anilist.auth_link_cmd.__wrapped__(None, self.message)
+                create_state.assert_not_awaited()
+                self.assertEqual(
+                    self.message.reply_text.await_args.args[0],
+                    "Please /logout first to connect a different account with /auth",
+                )
 
     @async_test
     async def test_manual_code_rejects_callback_code_of_another_user(self):

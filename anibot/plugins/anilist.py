@@ -922,6 +922,7 @@ async def airing_cmd(client: Client, message: Message):
 
 
 _AUTH_FLT = _command_filter("auth")
+_ALREADY_LINKED_TEXT = "Please /logout first to connect a different account with /auth"
 
 
 @anibot.on_message(_AUTH_FLT)
@@ -930,6 +931,9 @@ _AUTH_FLT = _command_filter("auth")
 async def auth_link_cmd(client: Client, message: Message):
     """Send AniList OAuth authorization link in PM or redirect from groups."""
     user_id = (message.from_user.id if message.from_user else 0)
+    if user_id and await _is_user_authorized(user_id):
+        await message.reply_text(_ALREADY_LINKED_TEXT)
+        return
     if message.chat.id == user_id and user_id != 0:
         oauth_state = await create_oauth_state(user_id)
         oauth_url = (
@@ -1025,10 +1029,7 @@ async def code_cmd(code: str, message: Message):
 async def _exchange_oauth_code(clean_code: str, user_id: int, message: Message) -> None:
     """Swap an AniList authorization code for a token and store it for user_id."""
     if await _is_user_authorized(user_id):
-        await message.reply_text(
-            "You have already authorized yourself\n"
-            "If you wish to logout send /logout"
-        )
+        await message.reply_text(_ALREADY_LINKED_TEXT)
         return
 
     headers = {
@@ -1133,9 +1134,7 @@ async def auth_confirm_btn(client: Client, cq: CallbackQuery):
         return await cq.answer()
     if await _is_user_authorized(pending["user"]):
         # An older prompt must not silently replace a link confirmed since.
-        await _edit_text_safe(
-            cq, "You already have a linked AniList account. Send /logout first to switch."
-        )
+        await _edit_text_safe(cq, _ALREADY_LINKED_TEXT)
         return await cq.answer()
     # Upsert keeps one token document per user even if two logins race.
     await AUTH_USERS.update_one(

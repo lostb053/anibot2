@@ -97,11 +97,25 @@
   .toast { position: fixed; left: 50%; bottom: calc(80px + env(safe-area-inset-bottom)); transform: translateX(-50%);
     background: rgba(0,0,0,.82); color: #fff; padding: 9px 14px; border-radius: 10px; font-size: 14px;
     z-index: 20; max-width: 90vw; }
+  .topbar { position: sticky; top: 0; z-index: 6; display: flex; align-items: center; gap: 10px;
+    padding: 8px 14px; background: var(--bg); border-bottom: 1px solid var(--bg2); }
+  .topbar .name { flex: 1; font-weight: 700; font-size: 16px; }
+  .avatar { width: 32px; height: 32px; border-radius: 50%; flex: none; overflow: hidden; background: var(--accent);
+    color: var(--accent-text); font-weight: 700; display: flex; align-items: center; justify-content: center; }
+  .avatar img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .avatar.big { width: 56px; height: 56px; font-size: 22px; }
+  .switch-row { display: flex; gap: 12px; align-items: flex-start; cursor: pointer; }
+  .switch-row input { width: 22px; height: 22px; flex: none; margin: 1px 0 0; accent-color: var(--accent); padding: 0; }
+  .badge.adult { left: 6px; right: auto; background: var(--danger); }
   .filter-count { background: var(--accent); color: var(--accent-text); border-radius: 999px;
     font-size: 11px; padding: 1px 6px; margin-left: 4px; }
 </style>
 </head>
 <body>
+<header class="topbar" id="topbar">
+  <div class="name" id="topname">Discover</div>
+  <button id="me-btn" aria-label="Settings" style="padding:0"></button>
+</header>
 <div id="view"></div>
 <nav class="tabs" id="tabs">
   <button data-tab="discover" class="on"><span class="i">🔎</span>Discover</button>
@@ -170,6 +184,7 @@ const state = {
   stack: [],              // detail pages pushed over a tab
   viewer: undefined,      // undefined = unknown, null = not linked
   taxonomy: null,
+  settings: { adult: false },
   discover: { type: "ANIME", search: "", filters: {}, items: [], page: 1, hasNext: false, loaded: false },
   scheduleDay: 0,
   list: { type: "ANIME", status: "CURRENT" },
@@ -186,6 +201,7 @@ function render() {
   const top = state.stack[state.stack.length - 1];
   if (top) top(view);
   else ({ discover: renderDiscover, schedule: renderSchedule, list: renderList })[state.tab](view);
+  $("#topname").textContent = top ? (top.label || "Details") : ({ discover: "Discover", schedule: "Schedule", list: "My List" })[state.tab];
   setBack();
 }
 function push(pageFn) { state.stack.push(pageFn); render(); }
@@ -208,7 +224,8 @@ function mediaCard(m) {
   const sub = [pretty(m.format), m.seasonYear || (m.startDate && m.startDate.year)].filter(Boolean).join(" · ");
   return h("button", { class: "card", onclick: () => openMedia(m.id) },
     h("div", { class: "cover" }, h("img", { src: m.coverImage && m.coverImage.large, loading: "lazy", alt: "" }),
-      score && h("span", { class: "badge" }, "★ " + score)),
+      score && h("span", { class: "badge" }, "★ " + score),
+      m.isAdult && h("span", { class: "badge adult" }, "18+")),
     h("div", { class: "t" }, title(m.title)),
     h("div", { class: "s" }, sub));
 }
@@ -621,14 +638,64 @@ function renderList(view) {
   }
 }
 
+// ---------- settings ----------
+function tgUser() { return (tg && tg.initDataUnsafe && tg.initDataUnsafe.user) || {}; }
+function avatarEl(cls) {
+  const u = tgUser();
+  const el = h("span", { class: cls || "avatar" });
+  const initial = h("span", {}, ((u.first_name || "?")[0] || "?").toUpperCase());
+  if (u.photo_url && /^https:\/\//.test(u.photo_url)) {
+    const img = h("img", { src: u.photo_url, alt: "", onerror: () => img.replaceWith(initial) });
+    el.append(img);
+  } else el.append(initial);
+  return el;
+}
+async function loadSettings() {
+  try { state.settings = (await api("settings")).settings; } catch (e) { /* keep defaults */ }
+}
+function settingsPage(view) {
+  const u = tgUser();
+  const page = h("div", { class: "page" });
+  const linked = h("div", { class: "hint" }, "Checking AniList…");
+  ensureViewer().then((v) => { linked.textContent = v ? "AniList: " + v.name : "AniList not linked. Send /auth to the bot."; });
+  const box = h("input", { type: "checkbox", checked: !!state.settings.adult, onchange: async (e) => {
+    const want = e.target.checked;
+    box.disabled = true; haptic();
+    try {
+      state.settings = (await api("set_settings", { adult: want })).settings;
+      state.taxonomy = null; state.discover.loaded = false;
+      toast(want ? "Adult content on" : "Adult content off");
+    } catch (err) { e.target.checked = !want; toast(err.message); }
+    box.disabled = false;
+  } });
+  page.append(
+    h("div", { class: "row" }, avatarEl("avatar big"),
+      h("div", { class: "grow" }, h("div", { class: "title", style: "font-size:17px" },
+        [u.first_name, u.last_name].filter(Boolean).join(" ") || "You"),
+        u.username && h("div", { class: "hint" }, "@" + u.username), linked)),
+    h("div", { class: "h2" }, "Content"),
+    h("label", { class: "panel switch-row" }, box,
+      h("div", { class: "grow" }, h("div", {}, "Show adult (18+) content"),
+        h("div", { class: "hint" }, "Includes 18+ titles, the Hentai genre and adult tags in search, filters, schedule and details. Only turn this on if you are 18 or older."))),
+    h("div", { class: "hint", style: "margin-top:14px" }, "Settings are saved by the bot against your Telegram ID, so they follow you across devices."));
+  view.append(page);
+}
+settingsPage.label = "Settings";
+$("#me-btn").append(avatarEl("avatar"));
+$("#me-btn").addEventListener("click", () => {
+  haptic();
+  if (state.stack[state.stack.length - 1] !== settingsPage) push(settingsPage);
+});
+
 // ---------- start ----------
 (function start() {
   if (!tg || !tg.initData) {
     $("#view").append(h("div", { class: "empty" }, "Open this page from the bot in Telegram."));
     $("#tabs").classList.add("hidden");
+    $("#topbar").classList.add("hidden");
     return;
   }
-  render();
+  loadSettings().then(render);
   // t.me/<bot>/<app>?startapp=anime_123 or char_456 opens straight to that page.
   const param = tg.initDataUnsafe && tg.initDataUnsafe.start_param;
   const match = /^(anime|manga|char)_(\d+)$/.exec(param || "");

@@ -15,7 +15,7 @@ import time
 from collections import defaultdict, deque
 from collections.abc import Awaitable, Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 from urllib.parse import parse_qsl
 
 from aiohttp import web
@@ -144,13 +144,13 @@ SEARCH_QUERY = """
 query ($page: Int, $type: MediaType, $search: String, $genres: [String], $excludeGenres: [String],
        $tags: [String], $excludeTags: [String], $format: MediaFormat, $status: MediaStatus,
        $season: MediaSeason, $yearFrom: FuzzyDateInt, $yearTo: FuzzyDateInt, $minScore: Int,
-       $sort: [MediaSort]) {
+       $sort: [MediaSort], $isAdult: Boolean) {
   Page(page: $page, perPage: 24) {
     pageInfo { hasNextPage }
     media(type: $type, search: $search, genre_in: $genres, genre_not_in: $excludeGenres,
           tag_in: $tags, tag_not_in: $excludeTags, minimumTagRank: 60, format: $format,
           status: $status, season: $season, startDate_greater: $yearFrom,
-          startDate_lesser: $yearTo, averageScore_greater: $minScore, isAdult: false,
+          startDate_lesser: $yearTo, averageScore_greater: $minScore, isAdult: $isAdult,
           sort: $sort) {""" + _MEDIA_CARD + """}
   }
 }
@@ -244,7 +244,7 @@ def _data_or_raise(response: dict) -> dict:
     return data or {}
 
 
-async def op_search(body: dict, user_id: int, query: QueryFn) -> dict:
+async def op_search(body: dict, user_id: int, query: QueryFn, adult: bool = False) -> dict:
     year_from = _int(body, "yearFrom", 1940, 2100)
     year_to = _int(body, "yearTo", 1940, 2100)
     variables = {
@@ -263,6 +263,8 @@ async def op_search(body: dict, user_id: int, query: QueryFn) -> dict:
         "yearTo": (year_to + 1) * 10000 if year_to else None,
         "minScore": _int(body, "minScore", 0, 99),
         "sort": [_choice(body, "sort", SORTS, "POPULARITY_DESC")],
+        # Leaving isAdult out returns both; users who opted in see 18+ titles too.
+        "isAdult": None if adult else False,
     }
     if variables["search"] and body.get("sort") in (None, ""):
         variables["sort"] = ["SEARCH_MATCH"]
@@ -274,27 +276,27 @@ async def op_search(body: dict, user_id: int, query: QueryFn) -> dict:
     }
 
 
-async def op_media(body: dict, user_id: int, query: QueryFn) -> dict:
+async def op_media(body: dict, user_id: int, query: QueryFn, adult: bool = False) -> dict:
     media_id = _int(body, "id", 1, 10**9)
     media = _data_or_raise(
         await query(MEDIA_QUERY, {"id": media_id}, auth=True, user=user_id)
     ).get("Media")
     if not media:
         raise ApiError("Not found", status=404)
-    if media.get("isAdult"):
-        raise ApiError("This title is 18+ and isn't shown here.", status=403)
+    if media.get("isAdult") and not adult:
+        raise ApiError("This title is 18+. Turn on adult content in Settings to see it.", status=403)
     recs = (media.get("recommendations") or {}).get("nodes") or []
     media["recommendations"] = [
         node["mediaRecommendation"]
         for node in recs
         if isinstance(node, dict)
         and isinstance(node.get("mediaRecommendation"), dict)
-        and not node["mediaRecommendation"].get("isAdult")
+        and (adult or not node["mediaRecommendation"].get("isAdult"))
     ]
     return {"media": media}
 
 
-async def op_character(body: dict, user_id: int, query: QueryFn) -> dict:
+async def op_character(body: dict, user_id: int, query: QueryFn, adult: bool = False) -> dict:
     char_id = _int(body, "id", 1, 10**9)
     character = _data_or_raise(await query(CHARACTER_QUERY, {"id": char_id})).get("Character")
     if not character:
@@ -302,12 +304,12 @@ async def op_character(body: dict, user_id: int, query: QueryFn) -> dict:
     edges = ((character.get("media") or {}).get("edges")) or []
     character["media"] = [
         edge for edge in edges
-        if isinstance(edge, dict) and not (edge.get("node") or {}).get("isAdult")
+        if isinstance(edge, dict) and (adult or not (edge.get("node") or {}).get("isAdult"))
     ]
     return {"character": character}
 
 
-async def op_schedule(body: dict, user_id: int, query: QueryFn) -> dict:
+async def op_schedule(body: dict, user_id: int, query: QueryFn, adult: bool = False) -> dict:
     start = _int(body, "start", 0, 2**31 - 86401)
     schedules: list = []
     for page in range(1, 5):
@@ -321,19 +323,19 @@ async def op_schedule(body: dict, user_id: int, query: QueryFn) -> dict:
     return {
         "items": [
             item for item in schedules
-            if isinstance(item, dict) and not (item.get("media") or {}).get("isAdult")
+            if isinstance(item, dict) and (adult or not (item.get("media") or {}).get("isAdult"))
         ]
     }
 
 
-async def op_taxonomy(body: dict, user_id: int, query: QueryFn) -> dict:
+async def op_taxonomy(body: dict, user_id: int, query: QueryFn, adult: bool = False) -> dict:
     data = _data_or_raise(await query(TAXONOMY_QUERY, {}))
     tags = [
-        {"name": tag["name"], "category": tag.get("category") or "Other"}
+        {"name": tag["name"], "category": tag.get("category") or "Other", "adult": bool(tag.get("isAdult"))}
         for tag in data.get("MediaTagCollection") or []
-        if isinstance(tag, dict) and tag.get("name") and not tag.get("isAdult")
+        if isinstance(tag, dict) and tag.get("name") and (adult or not tag.get("isAdult"))
     ]
-    genres = [genre for genre in data.get("GenreCollection") or [] if genre != "Hentai"]
+    genres = [genre for genre in data.get("GenreCollection") or [] if adult or genre != "Hentai"]
     return {"genres": genres, "tags": tags}
 
 
@@ -388,6 +390,39 @@ async def op_me(body: dict, user_id: int, query: QueryFn, is_linked) -> dict:
     return {"viewer": await _viewer(user_id, query, is_linked)}
 
 
+class PrefsStore(Protocol):
+    """Per-user Mini App settings, keyed by Telegram user ID."""
+
+    async def get(self, user_id: int) -> dict: ...
+
+    async def set(self, user_id: int, prefs: dict) -> None: ...
+
+
+SETTING_KEYS = {"adult": bool}
+
+
+async def op_settings(body: dict, user_id: int, prefs: PrefsStore | None) -> dict:
+    stored = await prefs.get(user_id) if prefs else {}
+    return {"settings": {key: bool(stored.get(key)) for key in SETTING_KEYS}}
+
+
+async def op_set_settings(body: dict, user_id: int, prefs: PrefsStore | None) -> dict:
+    if prefs is None:
+        raise ApiError("Settings aren't available on this server.", status=503)
+    update = {}
+    for key, kind in SETTING_KEYS.items():
+        if key in body:
+            if not isinstance(body[key], kind):
+                raise ApiError(f"Invalid {key}")
+            update[key] = body[key]
+    if not update:
+        raise ApiError("Nothing to save")
+    current = await prefs.get(user_id)
+    current.update(update)
+    await prefs.set(user_id, current)
+    return await op_settings({}, user_id, prefs)
+
+
 PUBLIC_OPS = {
     "search": op_search,
     "media": op_media,
@@ -396,6 +431,7 @@ PUBLIC_OPS = {
     "taxonomy": op_taxonomy,
 }
 ACCOUNT_OPS = {"me": op_me, "list": op_list, "save": op_save}
+SETTINGS_OPS = {"settings": op_settings, "set_settings": op_set_settings}
 
 
 async def handle_api_call(
@@ -405,12 +441,13 @@ async def handle_api_call(
     signing_key: str,
     query: QueryFn,
     is_linked: Callable[[int], Awaitable[bool]],
+    prefs: PrefsStore | None = None,
 ) -> tuple[int, dict]:
     """Validate and run one API call; return (HTTP status, JSON body)."""
     user = verify_init_data(init_data, signing_key)
     if user is None:
         return 401, {"error": "Open this page from the bot in Telegram."}
-    if op not in PUBLIC_OPS and op not in ACCOUNT_OPS:
+    if op not in PUBLIC_OPS and op not in ACCOUNT_OPS and op not in SETTINGS_OPS:
         return 404, {"error": "Unknown operation"}
     if not isinstance(body, dict):
         return 400, {"error": "Invalid request"}
@@ -418,7 +455,10 @@ async def handle_api_call(
         return 429, {"error": "Too many requests, slow down a little."}
     try:
         if op in PUBLIC_OPS:
-            result = await PUBLIC_OPS[op](body, user["id"], query)
+            adult = bool(prefs and (await prefs.get(user["id"])).get("adult"))
+            result = await PUBLIC_OPS[op](body, user["id"], query, adult)
+        elif op in SETTINGS_OPS:
+            result = await SETTINGS_OPS[op](body, user["id"], prefs)
         else:
             result = await ACCOUNT_OPS[op](body, user["id"], query, is_linked)
     except ApiError as exc:
@@ -431,6 +471,7 @@ def register_routes(
     signing_key: str,
     query: QueryFn,
     is_linked: Callable[[int], Awaitable[bool]],
+    prefs: PrefsStore | None = None,
 ) -> None:
     """Serve the Mini App page at /app and its API at /app/api/<op>."""
 
@@ -453,6 +494,7 @@ def register_routes(
             signing_key,
             query,
             is_linked,
+            prefs,
         )
         return web.json_response(payload, status=status)
 

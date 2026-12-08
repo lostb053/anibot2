@@ -1886,12 +1886,22 @@ class TestWebApp(unittest.TestCase):
         self.now = 1_800_000_000
         self.init = _signed_init_data(self.SIGNING_KEY, {"id": 42, "first_name": "A"}, self.now, query_id="q")
 
-    def call(self, op, body, query, linked=False, init=None):
+    class FakePrefs:
+        def __init__(self, data=None):
+            self.data = dict(data or {})
+
+        async def get(self, user_id):
+            return dict(self.data.get(user_id, {}))
+
+        async def set(self, user_id, prefs):
+            self.data[user_id] = dict(prefs)
+
+    def call(self, op, body, query, linked=False, init=None, prefs=None):
         async def is_linked(_uid):
             return linked
 
         with mock.patch.object(self.wa.time, "time", return_value=self.now + 5):
-            return _drive(self.wa.handle_api_call(op, init or self.init, body, self.SIGNING_KEY, query, is_linked))
+            return _drive(self.wa.handle_api_call(op, init or self.init, body, self.SIGNING_KEY, query, is_linked, prefs))
 
     def test_init_data_verification(self):
         verify = self.wa.verify_init_data
@@ -1926,7 +1936,7 @@ class TestWebApp(unittest.TestCase):
         self.assertEqual(variables["yearTo"], 20210000)
         self.assertEqual(variables["sort"], ["POPULARITY_DESC"])
         self.assertNotIn("search", variables)
-        self.assertIn("isAdult: false", query.await_args.args[0])
+        self.assertIs(variables["isAdult"], False)
 
         query.reset_mock()
         self.call("search", {"search": "frieren"}, query)
@@ -1983,7 +1993,39 @@ class TestWebApp(unittest.TestCase):
         tax = {"data": {"GenreCollection": ["Action", "Hentai"], "MediaTagCollection": [
             {"name": "Isekai", "category": "Setting"}, {"name": "Nudity", "isAdult": True}]}}
         _status, body = self.call("taxonomy", {}, mock.AsyncMock(return_value=tax))
-        self.assertEqual(body, {"genres": ["Action"], "tags": [{"name": "Isekai", "category": "Setting"}]})
+        self.assertEqual(body, {"genres": ["Action"], "tags": [{"name": "Isekai", "category": "Setting", "adult": False}]})
+
+    def test_settings_persist_and_unlock_adult_content(self):
+        prefs = self.FakePrefs()
+        query = mock.AsyncMock()
+        self.assertEqual(self.call("settings", {}, query, prefs=prefs), (200, {"settings": {"adult": False}}))
+        self.assertEqual(self.call("set_settings", {"adult": "yes"}, query, prefs=prefs)[0], 400)
+        self.assertEqual(self.call("set_settings", {}, query, prefs=prefs)[0], 400)
+        self.assertEqual(self.call("set_settings", {"adult": True}, query, prefs=prefs), (200, {"settings": {"adult": True}}))
+        self.assertEqual(prefs.data, {42: {"adult": True}})
+        self.assertEqual(self.call("set_settings", {"adult": True}, query, prefs=None)[0], 503)
+        query.assert_not_awaited()
+
+        page = {"data": {"Page": {"pageInfo": {"hasNextPage": False}, "media": []}}}
+        search = mock.AsyncMock(return_value=page)
+        self.call("search", {}, search, prefs=prefs)
+        self.assertNotIn("isAdult", search.await_args.args[1])
+
+        media = mock.AsyncMock(return_value={"data": {"Media": {"id": 9, "isAdult": True, "recommendations": {
+            "nodes": [{"mediaRecommendation": {"id": 6, "isAdult": True}}]}}}})
+        status, body = self.call("media", {"id": 9}, media, prefs=prefs)
+        self.assertEqual(status, 200)
+        self.assertEqual([r["id"] for r in body["media"]["recommendations"]], [6])
+
+        tax = {"data": {"GenreCollection": ["Action", "Hentai"], "MediaTagCollection": [
+            {"name": "Nudity", "category": "Sexual Content", "isAdult": True}]}}
+        _status, body = self.call("taxonomy", {}, mock.AsyncMock(return_value=tax), prefs=prefs)
+        self.assertEqual(body["genres"], ["Action", "Hentai"])
+        self.assertEqual(body["tags"], [{"name": "Nudity", "category": "Sexual Content", "adult": True}])
+
+        # Another user's opt-in doesn't leak.
+        other = self.FakePrefs({7: {"adult": True}})
+        self.assertEqual(self.call("media", {"id": 9}, media, prefs=other)[0], 403)
 
     def test_rate_limit(self):
         self.assertFalse(any(self.wa._rate_limited(1, now=100.0) for _ in range(20)))

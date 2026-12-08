@@ -47,6 +47,7 @@ A Telegram Mini App for browsing without typing commands:
 - **Details**: synopsis, tags, where to watch, characters, related titles and recommendations, with an inline editor for your list status, progress and score.
 - **Schedule**: the next 7 days of episodes, shown in your own timezone.
 - **My List**: your anime or manga list by status, with a one-tap **+1** button for progress.
+- **Settings** (your picture, top right): opt in to 18+ titles, genres and tags. It's off by default and saved per Telegram user.
 
 The app is served by the built-in web server at `/app`. Its API checks Telegram's signed `initData` on every call, so only the fixed operations the app needs are available and your AniList token never leaves the server. Set `WEBAPP_URL` to its public HTTPS address, or leave it empty to use the `ANILIST_REDIRECT_URL` host. To pin it to the chat's menu button, use BotFather's `/setmenubutton`.
 

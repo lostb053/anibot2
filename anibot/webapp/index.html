@@ -325,7 +325,8 @@ async function loadTaxonomy() {
   if (state.taxonomy) return state.taxonomy;
   const gen = state.taxonomyGen;
   const tax = await api("taxonomy");
-  if (gen === state.taxonomyGen) state.taxonomy = tax;
+  if (gen !== state.taxonomyGen) return loadTaxonomy();  // the adult setting changed mid-flight
+  state.taxonomy = tax;
   return tax;
 }
 

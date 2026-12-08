@@ -1004,7 +1004,7 @@ async def man_code_cmd(client: Client, message: Message):
         return
     manual_code = parts[1].strip()
     callback_doc = await AUTH_USERS.find_one({"code": manual_code, "id": "pending"})
-    if callback_doc and message.from_user and callback_doc.get("owner") not in (None, message.from_user.id):
+    if callback_doc and message.from_user and callback_doc.get("owner") != message.from_user.id:
         # A code the callback server received belongs to whoever ran /auth.
         await message.reply_text(
             "This login code was started from a different Telegram account.\n"

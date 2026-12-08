@@ -812,6 +812,10 @@ class TestOAuthCodeExchange(unittest.TestCase):
             code_cmd.assert_not_awaited()
             self.assertIn("different Telegram account", self.message.reply_text.await_args.args[0])
 
+            auth_users.find_one = mock.AsyncMock(return_value={"code": "abc", "id": "pending"})
+            await self.anilist.man_code_cmd.__wrapped__(None, self.message)
+            code_cmd.assert_not_awaited()  # pre-deploy record with no owner
+
             auth_users.find_one = mock.AsyncMock(return_value={"code": "abc", "id": "pending", "owner": 4242})
             await self.anilist.man_code_cmd.__wrapped__(None, self.message)
             code_cmd.assert_awaited_once_with("abc", self.message)

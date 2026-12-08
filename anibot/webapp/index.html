@@ -274,7 +274,9 @@ async function runSearch(reset) {
   if (d.search) body.search = d.search;
   if (!d.search && !body.sort && !activeFilterCount(d.filters)) body.sort = "TRENDING_DESC";
   const seq = ++state.searchSeq;
-  const res = await api("search", body);
+  let res;
+  try { res = await api("search", body); }
+  catch (err) { if (seq !== state.searchSeq) return false; throw err; }  // an outdated failure changes nothing
   if (seq !== state.searchSeq) return false;
   d.items = d.items.concat(res.items);
   d.hasNext = res.hasNextPage;
@@ -681,8 +683,13 @@ function avatarEl(cls) {
   } else el.append(initial);
   return el;
 }
-async function loadSettings() {
-  try { state.settings = (await api("settings")).settings; state.settingsLoaded = true; } catch (e) { /* keep defaults */ }
+let settingsRead = null;  // one shared read, so overlapping visits can't land out of order
+function loadSettings() {
+  settingsRead = settingsRead || api("settings")
+    .then((res) => { if (!state.settingsLoaded) { state.settings = res.settings; state.settingsLoaded = true; } })
+    .catch(() => { /* keep defaults */ })
+    .finally(() => { settingsRead = null; });
+  return settingsRead;
 }
 function settingsPage(view) {
   const u = tgUser();
@@ -696,6 +703,8 @@ function settingsPage(view) {
       state.settings = (await api("set_settings", { adult: want })).settings;
       state.settingsLoaded = true;
       state.taxonomy = null; state.taxonomyGen += 1; state.searchSeq += 1; state.discover.loaded = false;
+      // If the user already went back to Discover, its search was just invalidated: start a fresh one.
+      if (!state.stack.length && state.tab === "discover") render();
       toast(want ? "Adult content on" : "Adult content off");
     } catch (err) { e.target.checked = !want; toast(err.message); }
     box.disabled = false;

@@ -74,12 +74,15 @@ async def get_additional_info(
     auth: bool = False,
     user: int | None = None,
     page: int = 0,
+    *,
+    sfw: bool = False,
 ):
     """Fetch one extra section for a media (category "ANI") or character (any other category).
 
     section "desc" -> (image_url, synopsis or None)            [media or character]
     section "char" -> (banner_url, cast_text, page_info)        [media only]
     anything else  -> (banner_url, related_series_text)         [media only]
+    With sfw enabled, return None unless the selected media is explicitly non-adult.
     """
     entity_id = int(entity_id)
     variables: dict[str, Any] = {"id": entity_id}
@@ -91,6 +94,8 @@ async def get_additional_info(
     response = await _query_anilist(query, variables, auth=auth, user=user)
     raw_data = response.get("data") or {}
     entity_data = (raw_data.get("Media") if is_media else raw_data.get("Character")) or {}
+    if sfw and is_media and entity_data.get("isAdult") is not False:
+        return None
     media_pic = f"https://img.anili.st/media/{entity_id}"
 
     if section == "desc":

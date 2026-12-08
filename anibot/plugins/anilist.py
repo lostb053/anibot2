@@ -1956,6 +1956,12 @@ async def additional_info_btn(client: Client, cq: CallbackQuery):
     """Display Description, Related Series list, or paginated Characters list."""
     cb = _parse_info_callback(cq.data or "")
     action, media_id, category = cb["action"], cb["media_id"], cb["category"]
+    if category != "ANI" and (category != "CHAR" or action != "desc"):
+        await cq.answer("Invalid detail request.", show_alert=True)
+        return
+    if category == "ANI" and (cq.message is None or cq.message.chat is None):
+        await cq.answer("Open these details from the original anime message.", show_alert=True)
+        return
     auth_flag, char_page, user_id = cb["auth_flag"], cb["char_page"], cb["user_id"]
     # Re-appended to every Prev/Next/Back button so the search list survives the round trip.
     list_context = (
@@ -1964,7 +1970,11 @@ async def additional_info_btn(client: Client, cq: CallbackQuery):
     if cb["list_query"] is not None:
         await _ensure_cached_query("ANIME" if category == "ANI" else "CHARACTER", cb["list_query"])
 
-    info_data = await get_additional_info(media_id, category, action, page=char_page)
+    sfw = category == "ANI" and await _is_sfw_group(cq.message.chat.id)
+    info_data = await get_additional_info(media_id, category, action, page=char_page, sfw=sfw)
+    if info_data is None:
+        await cq.answer("These details are unavailable with the group's 18+ filter on.", show_alert=True)
+        return
     photo_url, result_text = info_data[0], info_data[1]
     if not result_text:
         await cq.answer(_INFO_EMPTY_NOTICES.get(action, _INFO_EMPTY_NOTICES["char"]), show_alert=True)

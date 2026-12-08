@@ -1042,6 +1042,42 @@ class TestNewAniListFeatures(unittest.TestCase):
     def _query(self, payload):
         return _patch_dp("_query_anilist", mock.AsyncMock(return_value=payload))
 
+    @async_test
+    async def test_anime_details_follow_current_group_filter(self):
+        chat_id = -100123
+        buttons = self.anilist.get_btns("ANIME", user=123, result=[None, None, [101]])
+        media = {
+            "description": "Synopsis",
+            "characters": {"edges": [{"node": {"name": {"full": "Cast member"}}}]},
+            "relations": {"edges": [{"node": {"title": {"romaji": "Related title"}}}]},
+        }
+        for callback in _all_callback_data(buttons):
+            for filtered, rating, allowed in (
+                (True, {"isAdult": True}, False),
+                (True, {}, False),
+                (True, {"isAdult": False}, True),
+                (False, {"isAdult": True}, True),
+            ):
+                with self.subTest(action=callback.split("_")[0], filtered=filtered, rating=rating):
+                    cq = SimpleNamespace(
+                        data=callback,
+                        message=SimpleNamespace(chat=SimpleNamespace(id=chat_id)),
+                        answer=mock.AsyncMock(),
+                    )
+                    policy = mock.AsyncMock(return_value={"_id": chat_id} if filtered else None)
+                    with self._query({"data": {"Media": media | rating}}) as query, \
+                         mock.patch.object(self.anilist.SFW_GROUPS, "find_one", policy), \
+                         mock.patch.object(self.anilist, "_edit_media_safe", mock.AsyncMock()) as edit:
+                        await self.anilist.additional_info_btn.__wrapped__(None, cq)
+                    policy.assert_awaited_once_with({"_id": chat_id})
+                    self.assertRegex(query.await_args.args[0], r"\bisAdult\b")
+                    if allowed:
+                        edit.assert_awaited_once()
+                        self.assertEqual(edit.await_args.args[1], "https://img.anili.st/media/101")
+                    else:
+                        edit.assert_not_awaited()
+                        self.assertTrue(cq.answer.await_args.kwargs["show_alert"])
+
     def test_watch_links_lists_enabled_streaming_sites_once(self):
         links = [
             {"site": "Crunchyroll", "url": "https://cr/x", "type": "STREAMING", "language": "English"},

@@ -53,13 +53,18 @@ def _cast_list(media_data: dict[str, Any]) -> tuple[str, dict[str, Any]]:
     return "\n".join(char_lines), page_info
 
 
-def _related_series(media_data: dict[str, Any]) -> str:
-    """Format a media's relations as "• Title (TYPE) `RELATION`" lines."""
+def _related_series(media_data: dict[str, Any], sfw: bool = False) -> str:
+    """Format a media's relations as "• Title (TYPE) `RELATION`" lines.
+
+    With sfw enabled, relations not explicitly marked non-adult are left out.
+    """
     relation_lines: list[str] = []
     for edge in ((media_data.get("relations") or {}).get("edges")) or []:
         if not isinstance(edge, dict):
             continue
         node = edge.get("node") or {}
+        if sfw and node.get("isAdult") is not False:
+            continue
         rel_title = _pick_title(node.get("title"))
         rel_media_type = node.get("type") or "UNKNOWN"
         rel_kind = edge.get("relationType") or "RELATED"
@@ -74,12 +79,15 @@ async def get_additional_info(
     auth: bool = False,
     user: int | None = None,
     page: int = 0,
+    *,
+    sfw: bool = False,
 ):
     """Fetch one extra section for a media (category "ANI") or character (any other category).
 
     section "desc" -> (image_url, synopsis or None)            [media or character]
     section "char" -> (banner_url, cast_text, page_info)        [media only]
     anything else  -> (banner_url, related_series_text)         [media only]
+    With sfw enabled, return None unless the selected media is explicitly non-adult.
     """
     entity_id = int(entity_id)
     variables: dict[str, Any] = {"id": entity_id}
@@ -91,6 +99,8 @@ async def get_additional_info(
     response = await _query_anilist(query, variables, auth=auth, user=user)
     raw_data = response.get("data") or {}
     entity_data = (raw_data.get("Media") if is_media else raw_data.get("Character")) or {}
+    if sfw and is_media and entity_data.get("isAdult") is not False:
+        return None
     media_pic = f"https://img.anili.st/media/{entity_id}"
 
     if section == "desc":
@@ -109,7 +119,7 @@ async def get_additional_info(
         cast_text, page_info = _cast_list(entity_data)
         return media_pic, cast_text, page_info
 
-    return media_pic, _related_series(entity_data)
+    return media_pic, _related_series(entity_data, sfw=sfw)
 
 
 def _extract_relations(

@@ -18,6 +18,7 @@ import inspect
 import json
 import os
 import re
+import secrets
 import sys
 import types
 import unittest
@@ -1092,6 +1093,56 @@ class TestNewAniListFeatures(unittest.TestCase):
                 else:
                     self.assertEqual((photo.media, photo.caption), (cover, caption))
 
+    @async_test
+    async def test_anime_details_follow_current_group_filter(self):
+        chat_id = -100123
+        buttons = self.anilist.get_btns("ANIME", user=123, result=[None, None, [101]])
+        media = {
+            "description": "Synopsis",
+            "characters": {"edges": [{"node": {"name": {"full": "Cast member"}}}]},
+            "relations": {"edges": [{"node": {"title": {"romaji": "Related title"}}}]},
+        }
+        for callback in _all_callback_data(buttons):
+            for filtered, rating, allowed in (
+                (True, {"isAdult": True}, False),
+                (True, {}, False),
+                (True, {"isAdult": False}, True),
+                (False, {"isAdult": True}, True),
+            ):
+                with self.subTest(action=callback.split("_")[0], filtered=filtered, rating=rating):
+                    cq = SimpleNamespace(
+                        data=callback,
+                        message=SimpleNamespace(chat=SimpleNamespace(id=chat_id)),
+                        answer=mock.AsyncMock(),
+                    )
+                    policy = mock.AsyncMock(return_value={"_id": chat_id} if filtered else None)
+                    with self._query({"data": {"Media": media | rating}}) as query, \
+                         mock.patch.object(self.anilist.SFW_GROUPS, "find_one", policy), \
+                         mock.patch.object(self.anilist, "_edit_media_safe", mock.AsyncMock()) as edit:
+                        await self.anilist.additional_info_btn.__wrapped__(None, cq)
+                    policy.assert_awaited_once_with({"_id": chat_id})
+                    self.assertRegex(query.await_args.args[0], r"\bisAdult\b")
+                    if allowed:
+                        edit.assert_awaited_once()
+                        self.assertEqual(edit.await_args.args[1], "https://img.anili.st/media/101")
+                    else:
+                        edit.assert_not_awaited()
+                        self.assertTrue(cq.answer.await_args.kwargs["show_alert"])
+
+    def test_relations_drop_adult_and_unrated_titles_in_filtered_groups(self):
+        media = {"isAdult": False, "relations": {"edges": [
+            {"node": {"title": {"romaji": "Safe"}, "type": "ANIME", "isAdult": False}, "relationType": "SEQUEL"},
+            {"node": {"title": {"romaji": "Adult"}, "type": "ANIME", "isAdult": True}, "relationType": "SPIN_OFF"},
+            {"node": {"title": {"romaji": "Unrated"}, "type": "MANGA"}, "relationType": "SOURCE"},
+        ]}}
+        with self._query({"data": {"Media": media}}) as query:
+            _, filtered = _drive(self.dp.get_additional_info(1, "ANI", "ls", sfw=True))
+            _, unfiltered = _drive(self.dp.get_additional_info(1, "ANI", "ls"))
+        self.assertRegex(query.await_args.args[0], r"type\s+isAdult\s+}")
+        self.assertEqual(filtered, "• Safe (ANIME) `SEQUEL`\n")
+        for title in ("Safe", "Adult", "Unrated"):
+            self.assertIn(title, unfiltered)
+
     def test_watch_links_lists_enabled_streaming_sites_once(self):
         links = [
             {"site": "Crunchyroll", "url": "https://cr/x", "type": "STREAMING", "language": "English"},
@@ -1222,6 +1273,45 @@ class TestNewAniListFeatures(unittest.TestCase):
 
 
 class TestTraceMoeFrames(unittest.TestCase):
+    def test_callback_media_retry_respects_group_filter(self):
+        from anibot.plugins import tracemoepy as tm
+
+        chat_id = -100123
+        entry = {
+            "anilist": {"id": 21, "title": {"romaji": "Adult match"}, "isAdult": True},
+            "similarity": 0.9,
+            "episode": 5,
+            "video": "https://example.com/preview.mp4",
+        }
+        handler = inspect.unwrap(tm.tracemoe_btn)
+        for filtered in (True, False):
+            with self.subTest(filtered=filtered):
+                cq = SimpleNamespace(
+                    data="tracech_0_0_key_42",
+                    message=SimpleNamespace(chat=SimpleNamespace(id=chat_id)),
+                    edit_message_media=mock.AsyncMock(side_effect=[tm.WebpageCurlFailed(), None]),
+                    answer=mock.AsyncMock(),
+                )
+                group = {"_id": chat_id} if filtered else None
+                with mock.patch.object(tm, "TRACE_MOE", {"key": [[entry]]}), \
+                        mock.patch.object(tm.SFW_GROUPS, "find_one", mock.AsyncMock(return_value=group)):
+                    _drive(handler(None, cq))
+
+                first, retry = cq.edit_message_media.await_args_list
+                self.assertIsInstance(retry.args[0], tm.InputMediaPhoto)
+                self.assertEqual(retry.args[0].media, tm.failed_pic)
+                if filtered:
+                    self.assertIn(first.args[0].media, tm.no_pic)
+                    self.assertEqual(
+                        retry.args[0].caption,
+                        "The results seems to be 18+ and not allowed in this group",
+                    )
+                else:
+                    self.assertEqual(first.args[0].media, entry["video"])
+                    self.assertIn("Adult match", retry.args[0].caption)
+                self.assertEqual(first.args[0].caption, retry.args[0].caption)
+                cq.answer.assert_awaited_once_with()
+
     def test_callback_parsing_and_frame_caption(self):
         from anibot.plugins import tracemoepy as tm
 
@@ -1816,6 +1906,58 @@ class TestBotPlugin(unittest.TestCase):
     def test_disable_registry_covers_newer_commands(self):
         for cmd in ("archive", "staff", "progress", "sauce", "studio", "reverse", "watch"):
             self.assertIn(cmd, self.bot.CMD)
+
+    @async_test
+    async def test_db_cleanup_keeps_auth_records_out_of_reports(self):
+        pending_code, link_token = secrets.token_hex(8), secrets.token_hex(8)
+        auth_docs = [
+            {"_id": "pending", "id": "pending", "code": pending_code,
+             "link_token": link_token, "owner": 4242},
+            {"_id": "linked", "id": 4242, "token": FAKE_BEARER},
+        ]
+        for group_title in (None, "Removed group", "G" * 4096):
+            with self.subTest(report="none" if group_title is None else len(group_title)):
+                groups = [] if group_title is None else [{"_id": -1001, "grp": group_title}]
+                status = mock.AsyncMock()
+                self.message.reply_text = mock.AsyncMock(return_value=status)
+                self.client.get_chat.side_effect = self.bot.PeerIdInvalid
+                self.client.get_users.side_effect = self.bot.PeerIdInvalid
+
+                def collection(docs=()):
+                    coll = mock.MagicMock()
+                    coll.find.return_value.__aiter__.return_value = docs
+                    coll.delete_one = mock.AsyncMock()
+                    coll.estimated_document_count = mock.AsyncMock(return_value=0)
+                    return coll
+
+                with contextlib.ExitStack() as stack:
+                    for name in (
+                        "GROUPS", "SFW_GROUPS", "GROUP_UI_COLL", "DISABLED_CMDS",
+                        "AIRING_GROUPS", "HEADLINES_GROUPS", "MAL_HEADLINES_GROUPS",
+                        "CRUNCHY_GROUPS", "TOPIC_GROUPS", "AUTH_USERS",
+                    ):
+                        docs = groups if name == "GROUPS" else auth_docs if name == "AUTH_USERS" else ()
+                        stack.enter_context(mock.patch.object(self.bot, name, collection(docs)))
+                    stack.enter_context(mock.patch.object(self.bot.asyncio, "sleep", mock.AsyncMock()))
+
+                    async def read_attachment(document, expected=str(groups[0]) if groups else ""):
+                        self.assertEqual(document.read().decode("utf-8"), expected)
+
+                    status.reply_document.side_effect = read_attachment
+                    await self.bot.db_cleanup.__wrapped__(self.client, self.message)
+                    self.assertEqual(self.bot.AUTH_USERS.delete_one.await_args_list, [
+                        mock.call({"_id": "pending"}), mock.call({"_id": "linked"}),
+                    ])
+
+                summary = status.edit_text.await_args.args[0]
+                self.assertIn(f"{2 + len(groups)} entries removed", summary)
+                for secret in (FAKE_BEARER, pending_code, link_token):
+                    self.assertNotIn(secret, summary)
+                if group_title == "Removed group":
+                    status.reply_text.assert_awaited_once_with(str(groups[0]))
+                else:
+                    status.reply_text.assert_not_awaited()
+                self.assertEqual(status.reply_document.await_count, int(group_title == "G" * 4096))
 
     @async_test
     async def test_des_char_deeplink_accepts_three_tuple(self):

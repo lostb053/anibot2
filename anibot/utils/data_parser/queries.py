@@ -129,6 +129,7 @@ DES_INFO_QUERY = """
 query ($id: Int) {
     Media (id: $id) {
         id
+        isAdult
         description (asHtml: false)
     }
 }
@@ -138,6 +139,7 @@ CHA_INFO_QUERY = """
 query ($id: Int, $page: Int) {
     Media (id: $id, type: ANIME) {
         id
+        isAdult
         characters (page: $page, perPage: 25, sort: ROLE) {
             pageInfo {
                 hasNextPage
@@ -161,6 +163,7 @@ REL_INFO_QUERY = """
 query ($id: Int) {
     Media (id: $id, type: ANIME) {
         id
+        isAdult
         relations {
             edges {
                 node {
@@ -168,6 +171,7 @@ query ($id: Int) {
                         romaji
                     }
                     type
+                    isAdult
                 }
                 relationType
             }

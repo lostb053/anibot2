@@ -8,7 +8,9 @@ import html
 import inspect
 import random
 import re
+import secrets
 import time
+from datetime import datetime, timezone
 from typing import Any
 
 import aiohttp
@@ -112,6 +114,8 @@ CRUNCHY_GROUPS = get_collection("CRUNCHY_GROUPS")
 SUBSPLEASE_GROUPS = get_collection("SUBSPLEASE_GROUPS")
 HEADLINES_GROUPS = get_collection("HEADLINES_GROUPS")
 MAL_HEADLINES_GROUPS = get_collection("MAL_HEADLINES_GROUPS")
+# Tokens waiting for the user to confirm which AniList account to link (10-minute TTL).
+OAUTH_PENDING_LINKS = get_collection("OAUTH_PENDING_LINKS")
 
 CHAT_OWNER = ChatMemberStatus.OWNER
 MEMBER = ChatMemberStatus.MEMBER
@@ -1052,17 +1056,98 @@ async def _exchange_oauth_code(clean_code: str, user_id: int, message: Message) 
         response_data = {}
 
     access_token = response_data.get("access_token") if isinstance(response_data, dict) else None
-    if access_token:
-        # Upsert keeps one token document per user even if two logins race.
-        await AUTH_USERS.update_one(
-            {"id": user_id}, {"$set": {"token": access_token}}, upsert=True
-        )
-        await message.reply_text("Authorization Successfull!!!")
-    else:
+    profile = await _fetch_viewer_profile(access_token) if access_token else None
+    if not profile:
         await message.reply_text(
             "Please retry authorization process!!!\n"
             "Something unexpected happened"
         )
+        return
+
+    # Ask before saving: whoever approved on AniList might not be this Telegram user.
+    link_key = secrets.token_hex(6)
+    await OAUTH_PENDING_LINKS.insert_one(
+        {
+            "_id": link_key,
+            "user": user_id,
+            "token": access_token,
+            "name": profile["name"],
+            "created_at": datetime.now(timezone.utc),
+        }
+    )
+    await message.reply_text(
+        f"Link AniList account **{profile['name']}** to this Telegram account?\n"
+        f"{profile.get('siteUrl') or ''}\n\n"
+        "If this isn't your AniList account, tap Cancel.",
+        reply_markup=InlineKeyboardMarkup(
+            [[
+                InlineKeyboardButton("Confirm", callback_data=f"authok_{link_key}_{user_id}"),
+                InlineKeyboardButton("Cancel", callback_data=f"authno_{link_key}_{user_id}"),
+            ]]
+        ),
+    )
+
+
+_VIEWER_PROFILE_QUERY = "query { Viewer { name siteUrl } }"
+_PENDING_LINK_TTL_SECONDS = 600
+
+
+async def _fetch_viewer_profile(access_token: str) -> dict | None:
+    """Return the AniList Viewer's {name, siteUrl} for access_token, or None on failure."""
+    try:
+        http_session = await get_session()
+        async with http_session.post(
+            "https://graphql.anilist.co",
+            json={"query": _VIEWER_PROFILE_QUERY},
+            headers={
+                "Authorization": f"Bearer {access_token}",
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+            },
+        ) as resp:
+            data = await resp.json(content_type=None)
+    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, TypeError):
+        return None
+    viewer = ((data or {}).get("data") or {}).get("Viewer") if isinstance(data, dict) else None
+    if isinstance(viewer, dict) and viewer.get("name"):
+        return viewer
+    return None
+
+
+@anibot.on_callback_query(filters.regex(pattern=r"^auth(ok|no)_(.*)"))
+@check_user
+async def auth_confirm_btn(client: Client, cq: CallbackQuery):
+    """Save (Confirm) or discard (Cancel) a pending AniList account link."""
+    parts = (cq.data or "").split("_")
+    if len(parts) != 3:
+        return await cq.answer("Invalid callback data.", show_alert=True)
+    action, link_key = parts[0], parts[1]
+    # Bind to the clicker too: bot owners pass check_user for any button.
+    pending = await OAUTH_PENDING_LINKS.find_one_and_delete(
+        {"_id": link_key, "user": cq.from_user.id}
+    )
+    if not pending or _is_pending_link_stale(pending):
+        await _edit_text_safe(cq, "This link request expired. Send /auth to start again.")
+        return await cq.answer()
+    if action == "authno":
+        await _edit_text_safe(cq, "Cancelled. No AniList account was linked.")
+        return await cq.answer()
+    # Upsert keeps one token document per user even if two logins race.
+    await AUTH_USERS.update_one(
+        {"id": pending["user"]}, {"$set": {"token": pending["token"]}}, upsert=True
+    )
+    await _edit_text_safe(cq, f"Linked AniList account **{pending.get('name', '')}**.")
+    await cq.answer("Authorization successful!")
+
+
+def _is_pending_link_stale(pending: dict) -> bool:
+    """Return True if a pending AniList link is older than its 10-minute lifetime."""
+    created_at = pending.get("created_at")
+    if not isinstance(created_at, datetime):
+        return True
+    if created_at.tzinfo is None:  # PyMongo returns naive UTC datetimes by default
+        created_at = created_at.replace(tzinfo=timezone.utc)
+    return (datetime.now(timezone.utc) - created_at).total_seconds() > _PENDING_LINK_TTL_SECONDS
 
 
 _ACTIVITY_FLT = _command_filter("me", "activity")

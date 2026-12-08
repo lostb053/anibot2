@@ -696,6 +696,80 @@ class TestOAuthCodeExchange(unittest.TestCase):
         auth_users.insert_one.assert_not_awaited()
         auth_users.find_one_and_delete.assert_awaited_once_with({"code": "abc", "id": "pending"})
 
+    @async_test
+    async def test_successful_exchange_asks_for_confirmation_first(self):
+        response = mock.MagicMock()
+        response.json = mock.AsyncMock(return_value={"access_token": "tok"})
+        ctx = mock.MagicMock()
+        ctx.__aenter__ = mock.AsyncMock(return_value=response)
+        ctx.__aexit__ = mock.AsyncMock(return_value=False)
+        session = mock.MagicMock()
+        session.post.return_value = ctx
+        profile = {"name": "SomeUser", "siteUrl": "https://anilist.co/user/SomeUser"}
+        with mock.patch.object(self.anilist, "_is_user_authorized", mock.AsyncMock(return_value=False)), \
+                mock.patch.object(self.anilist, "get_session", mock.AsyncMock(return_value=session)), \
+                mock.patch.object(self.anilist, "_fetch_viewer_profile", mock.AsyncMock(return_value=profile)), \
+                mock.patch.object(self.anilist, "OAUTH_PENDING_LINKS") as pending, \
+                mock.patch.object(self.anilist, "AUTH_USERS") as auth_users:
+            pending.insert_one = mock.AsyncMock()
+            auth_users.find_one_and_delete = mock.AsyncMock()
+            auth_users.update_one = mock.AsyncMock()
+            await self.anilist.code_cmd("abc", self.message)
+        auth_users.update_one.assert_not_awaited()
+        doc = pending.insert_one.await_args.args[0]
+        self.assertEqual((doc["user"], doc["token"], doc["name"]), (4242, "tok", "SomeUser"))
+        reply = self.message.reply_text.await_args
+        self.assertIn("SomeUser", reply.args[0])
+        buttons = reply.kwargs["reply_markup"].inline_keyboard[0]
+        self.assertEqual(
+            [b.callback_data for b in buttons],
+            [f"authok_{doc['_id']}_4242", f"authno_{doc['_id']}_4242"],
+        )
+
+    def _confirm_cq(self, data):
+        cq = mock.MagicMock()
+        cq.data = data
+        cq.from_user.id = 4242
+        cq.answer = mock.AsyncMock()
+        cq.edit_message_text = mock.AsyncMock()
+        return cq
+
+    @async_test
+    async def test_confirm_button_saves_token(self):
+        doc = {"_id": "k1", "user": 4242, "token": "tok", "name": "SomeUser", "created_at": _utcnow()}
+        cq = self._confirm_cq("authok_k1_4242")
+        with mock.patch.object(self.anilist, "OAUTH_PENDING_LINKS") as pending, \
+                mock.patch.object(self.anilist, "AUTH_USERS") as auth_users:
+            pending.find_one_and_delete = mock.AsyncMock(return_value=doc)
+            auth_users.update_one = mock.AsyncMock()
+            await self.anilist.auth_confirm_btn.__wrapped__(None, cq)
+        pending.find_one_and_delete.assert_awaited_once_with({"_id": "k1", "user": 4242})
+        auth_users.update_one.assert_awaited_once_with(
+            {"id": 4242}, {"$set": {"token": "tok"}}, upsert=True
+        )
+        self.assertIn("SomeUser", cq.edit_message_text.await_args.args[0])
+
+    @async_test
+    async def test_cancel_or_stale_button_saves_nothing(self):
+        from datetime import timedelta
+
+        fresh = {"_id": "k1", "user": 4242, "token": "tok", "name": "X", "created_at": _utcnow()}
+        stale = dict(fresh, created_at=_utcnow() - timedelta(minutes=11))
+        for data, doc, expected in (
+            ("authno_k1_4242", fresh, "Cancelled"),
+            ("authok_k1_4242", stale, "expired"),
+            ("authok_k1_4242", None, "expired"),
+        ):
+            cq = self._confirm_cq(data)
+            with self.subTest(data=data, doc=bool(doc)), \
+                    mock.patch.object(self.anilist, "OAUTH_PENDING_LINKS") as pending, \
+                    mock.patch.object(self.anilist, "AUTH_USERS") as auth_users:
+                pending.find_one_and_delete = mock.AsyncMock(return_value=doc)
+                auth_users.update_one = mock.AsyncMock()
+                await self.anilist.auth_confirm_btn.__wrapped__(None, cq)
+                auth_users.update_one.assert_not_awaited()
+                self.assertIn(expected, cq.edit_message_text.await_args.args[0])
+
     def test_cover_urls_not_queued_without_user_session(self):
         url = "https://img.anili.st/media/1"
         self.anilist.PIC_LS.clear()
@@ -1430,7 +1504,7 @@ class TestSourceHygiene(unittest.TestCase):
             "stf_char_abc123_1_123", "progmenu_ANIME_101_123", "prog_ANIME_101_5_123",
             "help_Anilist_123", "hlplist_123", "fill_abc123_0_123", "quoteref_123",
             "sauce_1_abc123_123", "tracech_1_abc123_123", "watch_5_0_123", "wol_abc123_123",
-            "sched_2_123",
+            "sched_2_123", "authok_abc123def456_123", "authno_abc123def456_123",
         ]
         patterns = self._callback_patterns()
         self.assertGreater(len(patterns), 20)

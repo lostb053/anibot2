@@ -1789,45 +1789,69 @@ async def update_anilist_btn(client: Client, cq: CallbackQuery):
     )
 
 
+_INFO_HEADINGS = {"desc": "Description", "ls": "Series List", "char": "Characters List"}
+_INFO_EMPTY_NOTICES = {
+    "desc": "No description available!!!",
+    "ls": "No related series available!!!",
+    "char": "No characters available!!!",
+}
+
+
+def _parse_info_callback(data: str) -> dict[str, Any]:
+    """Split desc_/ls_/char_ callback data (built by helper.get_btns) into named fields.
+
+    Layouts ("[...]" only when the card was opened from a paginated search list):
+        desc_<id>_<ANI|CHAR>[_<query>_<page>]_<auth>_<user>
+        ls_<id>_ANI[_<query>_<page>]_<auth>_<user>
+        char_<id>_ANI[_<query>_<page>]_<auth>_<charPage>_<user>
+    Query keys are hex, so "_" never appears inside a field.
+    """
+    parts = data.split("_")
+    action, media_id, category = parts[0], parts[1], parts[2]
+    middle = parts[3:-1]
+    char_page = int(middle.pop()) if action == "char" else 0
+    if len(middle) == 3:
+        list_query, list_page, auth_flag = middle
+    else:
+        list_query = list_page = None
+        auth_flag = middle[0]
+    return {
+        "action": action,
+        "media_id": media_id,
+        "category": category,
+        "list_query": list_query,
+        "list_page": list_page,
+        "auth_flag": auth_flag,
+        "char_page": char_page,
+        "user_id": parts[-1],
+    }
+
+
 @anibot.on_callback_query(filters.regex(pattern=r"^(desc|ls|char)_(.*)"))
 @check_user
 async def additional_info_btn(client: Client, cq: CallbackQuery):
     """Display Description, Related Series list, or paginated Characters list."""
-    parts = (cq.data or "").split("_")
-    action, media_id, category = parts[0], parts[1], parts[2]
-    heading = (
-        "<b>Description</b>"
-        if action == "desc"
-        else "<b>Series List</b>"
-        if action == "ls"
-        else "<b>Characters List</b>"
+    cb = _parse_info_callback(cq.data or "")
+    action, media_id, category = cb["action"], cb["media_id"], cb["category"]
+    auth_flag, char_page, user_id = cb["auth_flag"], cb["char_page"], cb["user_id"]
+    # Re-appended to every Prev/Next/Back button so the search list survives the round trip.
+    list_context = (
+        f"_{cb['list_query']}_{cb['list_page']}" if cb["list_query"] is not None else ""
     )
-    has_list_context = len(parts) > 6
-    if has_list_context:
-        parent_media = "ANIME" if category == "ANI" else "CHARACTER"
-        await _ensure_cached_query(parent_media, parts[3])
-
-    list_query_suffix = f"_{parts[3]}" if has_list_context else ""
-    list_page_suffix = f"_{parts[4]}" if has_list_context else ""
-    char_page = int(parts[6] if has_list_context else parts[4]) if action == "char" else 0
+    if cb["list_query"] is not None:
+        await _ensure_cached_query("ANIME" if category == "ANI" else "CHARACTER", cb["list_query"])
 
     info_data = await get_additional_info(media_id, category, action, page=char_page)
     photo_url, result_text = info_data[0], info_data[1]
     if not result_text:
-        empty_notice = (
-            "No description available!!!"
-            if action == "desc"
-            else "No related series available!!!"
-            if action == "ls"
-            else "No characters available!!!"
-        )
-        await cq.answer(empty_notice, show_alert=True)
+        await cq.answer(_INFO_EMPTY_NOTICES.get(action, _INFO_EMPTY_NOTICES["char"]), show_alert=True)
         return
 
     buttons: list[list[InlineKeyboardButton]] = []
     has_spoiler = False
     bot_username = _bot_username()
     if "~!" in result_text and "!~" in result_text:
+        # AniList marks spoilers as ~!text!~; hide them here and offer the full text in PM.
         result_text = re.sub(r"~!.*?!~", "[Spoiler]", result_text, flags=re.DOTALL)
         has_spoiler = True
         buttons.append(
@@ -1838,6 +1862,7 @@ async def additional_info_btn(client: Client, cq: CallbackQuery):
                 )
             ]
         )
+    # Media captions are capped at 1024 characters; 940 leaves room for heading, footer and hint.
     if len(result_text) > 1000:
         result_text = result_text[:940] + "..."
         if not has_spoiler:
@@ -1852,37 +1877,30 @@ async def additional_info_btn(client: Client, cq: CallbackQuery):
             )
 
     footer = ""
-    user_id = parts.pop()
     if action == "char":
         page_info = info_data[2]
         last_page = int(page_info.get("lastPage") or 1)
         if last_page > 1:
-            auth_flag = parts[5] if len(parts) != 5 else parts[3]
-            prev_cb = (
-                f"{action}_{media_id}_{category}{list_query_suffix}"
-                f"{list_page_suffix}_{auth_flag}_{char_page - 1}_{user_id}"
-            )
-            next_cb = (
-                f"{action}_{media_id}_{category}{list_query_suffix}"
-                f"{list_page_suffix}_{auth_flag}_{char_page + 1}_{user_id}"
-            )
+            page_cb_prefix = f"{action}_{media_id}_{category}{list_context}_{auth_flag}"
             nav_row: list[InlineKeyboardButton] = []
             if char_page > 1:
-                nav_row.append(InlineKeyboardButton(text="Prev", callback_data=prev_cb))
+                nav_row.append(
+                    InlineKeyboardButton(text="Prev", callback_data=f"{page_cb_prefix}_{char_page - 1}_{user_id}")
+                )
             if char_page < last_page:
-                nav_row.append(InlineKeyboardButton(text="Next", callback_data=next_cb))
+                nav_row.append(
+                    InlineKeyboardButton(text="Next", callback_data=f"{page_cb_prefix}_{char_page + 1}_{user_id}")
+                )
             if nav_row:
                 buttons.append(nav_row)
         footer = f"\n\nTotal Characters: {page_info['total']}"
 
-    caption = f"{heading}:\n\n{result_text}{footer}"
-    back_cb = (
-        f"btn_{media_id}_{parts[3]}_{user_id}"
-        if len(parts) <= 5
-        else f"page_ANIME{list_query_suffix}{list_page_suffix}_{parts[5]}_{user_id}"
-        if category == "ANI"
-        else f"page_CHARACTER{list_query_suffix}{list_page_suffix}_{parts[5]}_{user_id}"
-    )
+    caption = f"<b>{_INFO_HEADINGS.get(action, _INFO_HEADINGS['char'])}</b>:\n\n{result_text}{footer}"
+    if cb["list_query"] is None:
+        back_cb = f"btn_{media_id}_{auth_flag}_{user_id}"
+    else:
+        list_media = "ANIME" if category == "ANI" else "CHARACTER"
+        back_cb = f"page_{list_media}{list_context}_{auth_flag}_{user_id}"
     buttons.append([InlineKeyboardButton(text="Back", callback_data=back_cb)])
     await _edit_media_safe(
         cq, photo_url, caption, reply_markup=InlineKeyboardMarkup(buttons)
@@ -2808,19 +2826,113 @@ def _inline_notice_article(
     ]
 
 
+def _id_or_search_variables(search_arg: str) -> dict[str, Any]:
+    """AniList lookup variables: a numeric argument is an exact ID, anything else a search."""
+    return {"id": int(search_arg)} if search_arg.isdigit() else {"search": search_arg}
+
+
+def _page_items(response: dict, key: str) -> list:
+    """Return `data.Page.<key>` from an AniList response, or [] when any level is missing."""
+    return ((response.get("data") or {}).get("Page") or {}).get(key) or []
+
+
+def _inline_heading(image_url: str | None, name: str) -> str:
+    """Bold name line, prefixed by a zero-width link so Telegram shows image_url as the preview."""
+    if image_url:
+        return f'<a href="{html.escape(image_url, quote=True)}">&#8203;</a><b>{html.escape(name)}</b>'
+    return f"<b>{html.escape(name)}</b>"
+
+
+def _media_status_lines(item: dict, media_type: str, media_id: Any, fmt: str, status: str, score: str) -> list[str]:
+    """ID/type/score/status lines; anime adds MAL ID, duration and next-airing, manga adds chapters/volumes."""
+    if media_type != "ANIME":
+        return [
+            f"<b>ID:</b> <code>{media_id}</code>",
+            f"<b>Type:</b> <code>{html.escape(str(fmt))}</code> | <b>Score:</b> <code>{html.escape(score)}</code>",
+            f"<b>Status:</b> <code>{html.escape(str(status))}</code>",
+            f"<b>Chapters:</b> <code>{item.get('chapters') or '?'}</code> | <b>Volumes:</b> <code>{item.get('volumes') or '?'}</code>",
+        ]
+    mal_id = item.get("idMal") or "N/A"
+    lines = [
+        f"<b>ID | MAL ID:</b> <code>{media_id}</code> | <code>{mal_id}</code>",
+        f"<b>Type:</b> <code>{html.escape(str(fmt))}</code> | <b>Score:</b> <code>{html.escape(score)}</code>",
+    ]
+    if item.get("duration"):
+        lines.append(f"<b>Duration:</b> <code>{item['duration']} min/ep</code>")
+    next_air = item.get("nextAiringEpisode")
+    if next_air and next_air.get("timeUntilAiring") is not None:
+        countdown = format_duration_ms(int(next_air["timeUntilAiring"]) * 1000)
+        ep_no = next_air.get("episode", "?")
+        lines.append(
+            f"<b>Status:</b> <code>{html.escape(str(status))}</code>\n"
+            f"<b>Next Airing:</b> <code>{html.escape(countdown)} ({ep_no}{ordinal_suffix(ep_no)} ep)</code>"
+        )
+    else:
+        eps = item.get("episodes")
+        ep_suffix = f" ({eps} eps)" if eps else ""
+        lines.append(f"<b>Status:</b> <code>{html.escape(str(status))}{html.escape(ep_suffix)}</code>")
+    return lines
+
+
+def _media_inline_article(item: dict, media_type: str, bot_handle: str) -> InlineQueryResultArticle:
+    """Build one inline result card for an anime or manga search hit."""
+    media_id = item.get("id")
+    titles = item.get("title") or {}
+    romaji = titles.get("romaji") or titles.get("english") or "Unknown"
+    english = titles.get("english")
+    native = titles.get("native")
+    flag = country_to_flag(item.get("countryOfOrigin"))
+    fmt = item.get("format") or "N/A"
+    status = item.get("status") or "N/A"
+    score = f"{item['averageScore']}%" if item.get("averageScore") is not None else "N/A"
+    genres = ", ".join((item.get("genres") or [])[:5])
+    synopsis = _clean_inline_text(item.get("description"), max_length=350)
+    banner_url = f"https://img.anili.st/media/{media_id}"
+    thumb_url = (item.get("coverImage") or {}).get("large") or banner_url
+
+    lines = [_inline_heading(banner_url, f"{flag} {romaji}")]
+    if english and english != romaji:
+        lines.append(f"<i>{html.escape(english)}</i>")
+    if native:
+        lines.append(f"<code>{html.escape(native)}</code>")
+    lines.append("")
+    lines.extend(_media_status_lines(item, media_type, media_id, fmt, status, score))
+    if genres:
+        lines.append(f"<b>Genres:</b> <code>{html.escape(genres)}</code>")
+    if synopsis:
+        lines.append(f"\n<i>{synopsis}</i>")
+
+    btn_row: list[InlineKeyboardButton] = []
+    if bot_handle and media_id:
+        # Anime has its own /start handler; manga opens via the shared description deep link.
+        deep_target = (
+            f"https://t.me/{bot_handle}?start=anime_{media_id}"
+            if media_type == "ANIME"
+            else f"https://t.me/{bot_handle}?start=des_ANI_{media_id}_desc"
+        )
+        btn_row.append(InlineKeyboardButton("View in Bot", url=deep_target))
+    if item.get("siteUrl"):
+        btn_row.append(InlineKeyboardButton("Official Site", url=item["siteUrl"]))
+
+    return _make_inline_article(
+        article_id=f"{media_type.lower()}_{media_id}",
+        title=english or romaji,
+        description=f"{fmt} • {status} • Score: {score}" + (f" • {genres}" if genres else ""),
+        html_text="\n".join(lines),
+        thumb_url=thumb_url,
+        reply_markup=InlineKeyboardMarkup([btn_row]) if btn_row else None,
+    )
+
+
 async def _inline_search_media(
     search_arg: str, media_type: str
 ) -> list[InlineQueryResultArticle]:
     """Search SFW Anime or Manga on AniList and format inline cards."""
-    variables: dict[str, Any] = {"type": media_type}
-    if search_arg.isdigit():
-        variables["id"] = int(search_arg)
-    else:
-        variables["search"] = search_arg
-
+    variables: dict[str, Any] = {"type": media_type, **_id_or_search_variables(search_arg)}
     response = await query_anilist_graphql(_INLINE_MEDIA_QUERY, variables, auth=False)
-    media_items = ((response.get("data") or {}).get("Page") or {}).get("media") or []
-    media_items = [item for item in media_items if item and not item.get("isAdult")]
+    media_items = [
+        item for item in _page_items(response, "media") if item and not item.get("isAdult")
+    ]
     if not media_items:
         label = media_type.title()
         return _inline_notice_article(
@@ -2829,96 +2941,60 @@ async def _inline_search_media(
             f"No SFW {label.lower()} matched '{search_arg}'.",
             f"No SFW {html.escape(label.lower())} results found for <code>{html.escape(search_arg)}</code>.",
         )
-
     bot_handle = _bot_username()
-    articles: list[InlineQueryResultArticle] = []
-    for item in media_items:
-        media_id = item.get("id")
-        titles = item.get("title") or {}
-        romaji = titles.get("romaji") or titles.get("english") or "Unknown"
-        english = titles.get("english")
-        native = titles.get("native")
-        display_title = english or romaji
-        flag = country_to_flag(item.get("countryOfOrigin"))
-        fmt = item.get("format") or "N/A"
-        status = item.get("status") or "N/A"
-        score = f"{item['averageScore']}%" if item.get("averageScore") is not None else "N/A"
-        genres = ", ".join((item.get("genres") or [])[:5])
-        synopsis = _clean_inline_text(item.get("description"), max_length=350)
-        banner_url = f"https://img.anili.st/media/{media_id}"
-        thumb_url = (item.get("coverImage") or {}).get("large") or banner_url
+    return [_media_inline_article(item, media_type, bot_handle) for item in media_items]
 
-        lines = [f'<a href="{html.escape(banner_url, quote=True)}">&#8203;</a><b>{html.escape(flag)} {html.escape(romaji)}</b>']
-        if english and english != romaji:
-            lines.append(f"<i>{html.escape(english)}</i>")
-        if native:
-            lines.append(f"<code>{html.escape(native)}</code>")
-        lines.append("")
 
-        if media_type == "ANIME":
-            mal_id = item.get("idMal") or "N/A"
-            lines.append(f"<b>ID | MAL ID:</b> <code>{media_id}</code> | <code>{mal_id}</code>")
-            lines.append(f"<b>Type:</b> <code>{html.escape(str(fmt))}</code> | <b>Score:</b> <code>{html.escape(score)}</code>")
-            if item.get("duration"):
-                lines.append(f"<b>Duration:</b> <code>{item['duration']} min/ep</code>")
-            next_air = item.get("nextAiringEpisode")
-            if next_air and next_air.get("timeUntilAiring") is not None:
-                countdown = format_duration_ms(int(next_air["timeUntilAiring"]) * 1000)
-                ep_no = next_air.get("episode", "?")
-                lines.append(
-                    f"<b>Status:</b> <code>{html.escape(str(status))}</code>\n"
-                    f"<b>Next Airing:</b> <code>{html.escape(countdown)} ({ep_no}{ordinal_suffix(ep_no)} ep)</code>"
-                )
-            else:
-                eps = item.get("episodes")
-                ep_suffix = f" ({eps} eps)" if eps else ""
-                lines.append(f"<b>Status:</b> <code>{html.escape(str(status))}{html.escape(ep_suffix)}</code>")
-        else:
-            chapters = item.get("chapters") or "?"
-            volumes = item.get("volumes") or "?"
-            lines.append(f"<b>ID:</b> <code>{media_id}</code>")
-            lines.append(f"<b>Type:</b> <code>{html.escape(str(fmt))}</code> | <b>Score:</b> <code>{html.escape(score)}</code>")
-            lines.append(f"<b>Status:</b> <code>{html.escape(str(status))}</code>")
-            lines.append(f"<b>Chapters:</b> <code>{chapters}</code> | <b>Volumes:</b> <code>{volumes}</code>")
+def _character_inline_article(char_item: dict, bot_handle: str) -> InlineQueryResultArticle:
+    """Build one inline result card for a character search hit (adult media hidden)."""
+    char_id = char_item.get("id")
+    names = char_item.get("name") or {}
+    full_name = names.get("full") or "Unknown"
+    native_name = names.get("native")
+    image_url = (char_item.get("image") or {}).get("large")
+    bio = _clean_inline_text(char_item.get("description"), max_length=400)
+    featured = [
+        (node.get("title") or {}).get("english") or (node.get("title") or {}).get("romaji")
+        for node in ((char_item.get("media") or {}).get("nodes")) or []
+        if node and not node.get("isAdult")
+    ]
+    featured = [title for title in featured if title][:3]
 
-        if genres:
-            lines.append(f"<b>Genres:</b> <code>{html.escape(genres)}</code>")
-        if synopsis:
-            lines.append(f"\n<i>{synopsis}</i>")
+    lines = [_inline_heading(image_url, full_name)]
+    if native_name:
+        lines.append(f"<code>{html.escape(native_name)}</code>")
+    lines.append(f"<b>ID:</b> <code>{char_id}</code>")
+    if featured:
+        lines.append(f"<b>Featured in:</b> <code>{html.escape(', '.join(featured))}</code>")
+    if bio:
+        lines.append(f"\n<i>{bio}</i>")
 
-        btn_row: list[InlineKeyboardButton] = []
-        if bot_handle and media_id:
-            deep_target = (
-                f"https://t.me/{bot_handle}?start=anime_{media_id}"
-                if media_type == "ANIME"
-                else f"https://t.me/{bot_handle}?start=des_ANI_{media_id}_desc"
-            )
-            btn_row.append(InlineKeyboardButton("View in Bot", url=deep_target))
-        if item.get("siteUrl"):
-            btn_row.append(InlineKeyboardButton("Official Site", url=item["siteUrl"]))
-        markup = InlineKeyboardMarkup([btn_row]) if btn_row else None
-
-        popup_desc = f"{fmt} • {status} • Score: {score}" + (f" • {genres}" if genres else "")
-        articles.append(
-            _make_inline_article(
-                article_id=f"{media_type.lower()}_{media_id}",
-                title=display_title,
-                description=popup_desc,
-                html_text="\n".join(lines),
-                thumb_url=thumb_url,
-                reply_markup=markup,
+    btn_row: list[InlineKeyboardButton] = []
+    if bot_handle and char_id:
+        btn_row.append(
+            InlineKeyboardButton(
+                "Description", url=f"https://t.me/{bot_handle}?start=des_CHAR_{char_id}_desc"
             )
         )
-    return articles
+    if char_item.get("siteUrl"):
+        btn_row.append(InlineKeyboardButton("Official Site", url=char_item["siteUrl"]))
+
+    return _make_inline_article(
+        article_id=f"char_{char_id}",
+        title=full_name,
+        description=", ".join(featured) if featured else (native_name or f"Character ID: {char_id}"),
+        html_text="\n".join(lines),
+        thumb_url=image_url,
+        reply_markup=InlineKeyboardMarkup([btn_row]) if btn_row else None,
+    )
 
 
 async def _inline_search_character(search_arg: str) -> list[InlineQueryResultArticle]:
     """Search AniList characters and format SFW-safe inline cards."""
-    variables: dict[str, Any] = (
-        {"id": int(search_arg)} if search_arg.isdigit() else {"search": search_arg}
+    response = await query_anilist_graphql(
+        _INLINE_CHARACTER_QUERY, _id_or_search_variables(search_arg), auth=False
     )
-    response = await query_anilist_graphql(_INLINE_CHARACTER_QUERY, variables, auth=False)
-    characters = ((response.get("data") or {}).get("Page") or {}).get("characters") or []
+    characters = _page_items(response, "characters")
     if not characters:
         return _inline_notice_article(
             "empty_character",
@@ -2926,72 +3002,83 @@ async def _inline_search_character(search_arg: str) -> list[InlineQueryResultArt
             f"No character matched '{search_arg}'.",
             f"No character results found for <code>{html.escape(search_arg)}</code>.",
         )
-
     bot_handle = _bot_username()
-    articles: list[InlineQueryResultArticle] = []
-    for char_item in characters:
-        if not char_item:
+    return [_character_inline_article(item, bot_handle) for item in characters if item]
+
+
+def _staff_credits_and_roles(person: dict) -> tuple[list[str], list[str]]:
+    """Return ("Title (role)" credits without adult media, voiced character names)."""
+    credits: list[str] = []
+    for edge in ((person.get("staffMedia") or {}).get("edges")) or []:
+        node = (edge or {}).get("node") or {}
+        if node.get("isAdult"):
             continue
-        char_id = char_item.get("id")
-        names = char_item.get("name") or {}
-        full_name = names.get("full") or "Unknown"
-        native_name = names.get("native")
-        image_url = (char_item.get("image") or {}).get("large")
-        bio = _clean_inline_text(char_item.get("description"), max_length=400)
-        media_nodes = ((char_item.get("media") or {}).get("nodes")) or []
-        featured = [
-            (node.get("title") or {}).get("english")
-            or (node.get("title") or {}).get("romaji")
-            for node in media_nodes
-            if node and not node.get("isAdult")
-        ]
-        featured = [title for title in featured if title][:3]
+        romaji = (node.get("title") or {}).get("romaji")
+        if romaji:
+            credits.append(f"{romaji} ({edge.get('staffRole') or 'Staff'})")
+    voiced = [
+        char_name
+        for edge in ((person.get("characters") or {}).get("edges")) or []
+        if (char_name := (((edge or {}).get("node") or {}).get("name") or {}).get("full"))
+    ]
+    return credits, voiced
 
-        lines = []
-        if image_url:
-            lines.append(f'<a href="{html.escape(image_url, quote=True)}">&#8203;</a><b>{html.escape(full_name)}</b>')
-        else:
-            lines.append(f"<b>{html.escape(full_name)}</b>")
-        if native_name:
-            lines.append(f"<code>{html.escape(native_name)}</code>")
-        lines.append(f"<b>ID:</b> <code>{char_id}</code>")
-        if featured:
-            lines.append(f"<b>Featured in:</b> <code>{html.escape(', '.join(featured))}</code>")
-        if bio:
-            lines.append(f"\n<i>{bio}</i>")
 
-        btn_row: list[InlineKeyboardButton] = []
-        if bot_handle and char_id:
-            btn_row.append(
-                InlineKeyboardButton(
-                    "Description", url=f"https://t.me/{bot_handle}?start=des_CHAR_{char_id}_desc"
-                )
-            )
-        if char_item.get("siteUrl"):
-            btn_row.append(InlineKeyboardButton("Official Site", url=char_item["siteUrl"]))
-        markup = InlineKeyboardMarkup([btn_row]) if btn_row else None
+def _staff_inline_article(person: dict) -> InlineQueryResultArticle:
+    """Build one inline result card for a staff / voice actor search hit."""
+    staff_id = person.get("id")
+    names = person.get("name") or {}
+    full_name = names.get("full") or "Unknown"
+    native_name = names.get("native")
+    image_url = (person.get("image") or {}).get("large")
+    occupations = [occ for occ in (person.get("primaryOccupations") or []) if occ]
+    bio = _clean_inline_text(person.get("description"), max_length=320)
+    credits, voiced = _staff_credits_and_roles(person)
 
-        popup_desc = ", ".join(featured) if featured else (native_name or f"Character ID: {char_id}")
-        articles.append(
-            _make_inline_article(
-                article_id=f"char_{char_id}",
-                title=full_name,
-                description=popup_desc,
-                html_text="\n".join(lines),
-                thumb_url=image_url,
-                reply_markup=markup,
-            )
-        )
-    return articles
+    lines = [_inline_heading(image_url, full_name)]
+    if native_name:
+        lines.append(f"<code>{html.escape(native_name)}</code>")
+    lines.append(f"<b>ID:</b> <code>{staff_id}</code>")
+    if occupations:
+        lines.append(f"<b>Occupations:</b> <code>{html.escape(', '.join(occupations[:4]))}</code>")
+    if person.get("age"):
+        lines.append(f"<b>Age:</b> <code>{person['age']}</code>")
+    for label, field in (("Gender", "gender"), ("Hometown", "homeTown")):
+        if person.get(field):
+            lines.append(f"<b>{label}:</b> <code>{html.escape(str(person[field]))}</code>")
+    if credits:
+        lines.append(f"<b>Credits:</b> <code>{html.escape(', '.join(credits[:3]))}</code>")
+    if voiced:
+        lines.append(f"<b>Roles:</b> <code>{html.escape(', '.join(voiced[:4]))}</code>")
+    if bio:
+        lines.append(f"\n<i>{bio}</i>")
+
+    if occupations:
+        popup_desc = ", ".join(occupations)
+    elif voiced:
+        popup_desc = ", ".join(voiced[:3])
+    else:
+        popup_desc = f"Staff ID: {staff_id}"
+    return _make_inline_article(
+        article_id=f"staff_{staff_id}",
+        title=full_name,
+        description=popup_desc,
+        html_text="\n".join(lines),
+        thumb_url=image_url,
+        reply_markup=(
+            InlineKeyboardMarkup([[InlineKeyboardButton("Official Site", url=person["siteUrl"])]])
+            if person.get("siteUrl")
+            else None
+        ),
+    )
 
 
 async def _inline_search_staff(search_arg: str) -> list[InlineQueryResultArticle]:
     """Search AniList staff/voice actors and format SFW-safe inline cards."""
-    variables: dict[str, Any] = (
-        {"id": int(search_arg)} if search_arg.isdigit() else {"search": search_arg}
+    response = await query_anilist_graphql(
+        _INLINE_STAFF_QUERY, _id_or_search_variables(search_arg), auth=False
     )
-    response = await query_anilist_graphql(_INLINE_STAFF_QUERY, variables, auth=False)
-    staff_items = ((response.get("data") or {}).get("Page") or {}).get("staff") or []
+    staff_items = _page_items(response, "staff")
     if not staff_items:
         return _inline_notice_article(
             "empty_staff",
@@ -2999,79 +3086,7 @@ async def _inline_search_staff(search_arg: str) -> list[InlineQueryResultArticle
             f"No staff member matched '{search_arg}'.",
             f"No staff/VA results found for <code>{html.escape(search_arg)}</code>.",
         )
-
-    articles: list[InlineQueryResultArticle] = []
-    for person in staff_items:
-        if not person:
-            continue
-        staff_id = person.get("id")
-        names = person.get("name") or {}
-        full_name = names.get("full") or "Unknown"
-        native_name = names.get("native")
-        image_url = (person.get("image") or {}).get("large")
-        occupations = [occ for occ in (person.get("primaryOccupations") or []) if occ]
-        bio = _clean_inline_text(person.get("description"), max_length=320)
-
-        credits: list[str] = []
-        for edge in ((person.get("staffMedia") or {}).get("edges")) or []:
-            node = (edge or {}).get("node") or {}
-            if node.get("isAdult"):
-                continue
-            romaji = (node.get("title") or {}).get("romaji")
-            if romaji:
-                role = edge.get("staffRole") or "Staff"
-                credits.append(f"{romaji} ({role})")
-
-        voiced: list[str] = []
-        for edge in ((person.get("characters") or {}).get("edges")) or []:
-            char_name = (((edge or {}).get("node") or {}).get("name") or {}).get("full")
-            if char_name:
-                voiced.append(char_name)
-
-        lines = []
-        if image_url:
-            lines.append(f'<a href="{html.escape(image_url, quote=True)}">&#8203;</a><b>{html.escape(full_name)}</b>')
-        else:
-            lines.append(f"<b>{html.escape(full_name)}</b>")
-        if native_name:
-            lines.append(f"<code>{html.escape(native_name)}</code>")
-        lines.append(f"<b>ID:</b> <code>{staff_id}</code>")
-        if occupations:
-            lines.append(f"<b>Occupations:</b> <code>{html.escape(', '.join(occupations[:4]))}</code>")
-        if person.get("age"):
-            lines.append(f"<b>Age:</b> <code>{person['age']}</code>")
-        if person.get("gender"):
-            lines.append(f"<b>Gender:</b> <code>{html.escape(str(person['gender']))}</code>")
-        if person.get("homeTown"):
-            lines.append(f"<b>Hometown:</b> <code>{html.escape(str(person['homeTown']))}</code>")
-        if credits:
-            lines.append(f"<b>Credits:</b> <code>{html.escape(', '.join(credits[:3]))}</code>")
-        if voiced:
-            lines.append(f"<b>Roles:</b> <code>{html.escape(', '.join(voiced[:4]))}</code>")
-        if bio:
-            lines.append(f"\n<i>{bio}</i>")
-
-        markup = (
-            InlineKeyboardMarkup([[InlineKeyboardButton("Official Site", url=person["siteUrl"])]])
-            if person.get("siteUrl")
-            else None
-        )
-        popup_desc = (
-            ", ".join(occupations)
-            if occupations
-            else (", ".join(voiced[:3]) if voiced else f"Staff ID: {staff_id}")
-        )
-        articles.append(
-            _make_inline_article(
-                article_id=f"staff_{staff_id}",
-                title=full_name,
-                description=popup_desc,
-                html_text="\n".join(lines),
-                thumb_url=image_url,
-                reply_markup=markup,
-            )
-        )
-    return articles
+    return [_staff_inline_article(person) for person in staff_items if person]
 
 
 async def _inline_user_card(

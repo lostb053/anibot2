@@ -60,23 +60,24 @@ _FILLER_SHOWS_CACHE: dict[str, Any] = {
 }
 _SCHEDULE_CACHE: dict[int, tuple[str, float, Any]] = {}
 
-_UI_LABELS = (
-    "Source",
-    "Type",
-    "Score",
-    "Duration",
-    "User Data",
-    "Adult Rated",
-    "Status",
-    "Genres",
-    "Tags",
-    "Sequel",
-    "Prequel",
-    "Next Airing",
-    "Description",
-    "Volumes",
-    "Chapters",
-)
+# Field labels used in media cards; groups can switch them to UPPER case via /settings.
+_UI_LABELS = {
+    "source": "Source",
+    "type": "Type",
+    "score": "Score",
+    "duration": "Duration",
+    "user_data": "User Data",
+    "adult_rated": "Adult Rated",
+    "status": "Status",
+    "genres": "Genres",
+    "tags": "Tags",
+    "sequel": "Sequel",
+    "prequel": "Prequel",
+    "next_airing": "Next Airing",
+    "description": "Description",
+    "volumes": "Volumes",
+    "chapters": "Chapters",
+}
 
 _BR_TAG_RE = re.compile(r"<br\s*/?>", flags=re.IGNORECASE)
 _CLOSE_P_RE = re.compile(r"</p\s*>", flags=re.IGNORECASE)
@@ -119,28 +120,28 @@ async def get_group_ui_settings(chat_id: int | str | None) -> tuple[str, str]:
     return _DEFAULT_BULLET, _DEFAULT_CASE
 
 
-async def get_ui_text(case: str) -> list[str]:
-    """Return UI field labels formatted in UPPER or Title case."""
+async def get_ui_text(case: str) -> dict[str, str]:
+    """Return UI field labels by key (see `_UI_LABELS`), in UPPER or Title case."""
     if case == "UPPER":
-        return [label.upper() for label in _UI_LABELS]
-    return list(_UI_LABELS)
+        return {key: label.upper() for key, label in _UI_LABELS.items()}
+    return dict(_UI_LABELS)
 
 
 #### Anilist part ####
 
 ANIME_TEMPLATE = """{name}
 
-**ID | MAL ID:** `{idm}` | `{idmal}`
-{bl}**{psrc}:** `{source}`
-{bl}**{ptype}:** `{formats}`{avscd}{dura}{user_data}
-{status_air}{gnrs_}{tags_}
+**ID | MAL ID:** `{media_id}` | `{mal_id}`
+{bullet}**{source_label}:** `{source}`
+{bullet}**{type_label}:** `{media_format}`{score_line}{duration_line}{user_data}
+{status_air}{genres_line}{tags_line}
 
 🎬 {trailer_link}
-📖 <a href="{surl}">Synopsis</a>
-📖 <a href="{url}">Official Site</a>
-<a href="https://t.me/{bot}?start=anirec_{idm}">Recommendations</a>
+📖 <a href="{synopsis_url}">Synopsis</a>
+📖 <a href="{site_url}">Official Site</a>
+<a href="https://t.me/{bot_username}?start=anirec_{media_id}">Recommendations</a>
 
-{additional}"""
+{relation_lines}"""
 
 
 # GraphQL Queries.
@@ -1610,67 +1611,30 @@ async def get_featured_in_lists(
     return [heading + "".join(page_slice), total], image_url
 
 
-async def get_additional_info(
-    idm: int | str,
-    ctgry: str,
-    req: str | None = None,
-    auth: bool = False,
-    user: int | None = None,
-    page: int = 0,
-):
-    """Fetch description, character cast list, or related series for a media/character ID."""
-    entity_id = int(idm)
-    variables: dict[str, Any] = {"id": entity_id}
-    if req == "char":
-        variables["page"] = max(1, int(page))
+_MEDIA_SECTION_QUERIES = {"desc": DES_INFO_QUERY, "char": CHA_INFO_QUERY}
 
-    if ctgry == "ANI":
-        query = (
-            DES_INFO_QUERY
-            if req == "desc"
-            else CHA_INFO_QUERY
-            if req == "char"
-            else REL_INFO_QUERY
-        )
-    else:
-        query = DESC_INFO_QUERY
 
-    response = await _query_anilist(query, variables, auth=auth, user=user)
-    raw_data = response.get("data") or {}
-    entity_data = (raw_data.get("Media") if ctgry == "ANI" else raw_data.get("Character")) or {}
-    media_pic = f"https://img.anili.st/media/{entity_id}"
+def _cast_list(media_data: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    """Format a media's character cast as "• `Name` (ROLE)" lines plus its pageInfo."""
+    characters_conn = media_data.get("characters") or {}
+    char_lines = [
+        f"• `{((edge.get('node') or {}).get('name') or {}).get('full') or 'Unknown'}` "
+        f"({edge.get('role') or 'UNKNOWN'})"
+        for edge in characters_conn.get("edges") or []
+        if isinstance(edge, dict)
+    ]
+    page_info = characters_conn.get("pageInfo") or {
+        "hasNextPage": False,
+        "lastPage": 1,
+        "total": len(char_lines),
+    }
+    return "\n".join(char_lines), page_info
 
-    if req == "desc":
-        cleaned_desc, _ = _clean_description(entity_data.get("description"))
-        synopsis: str | None = cleaned_desc if cleaned_desc else None
-        if synopsis:
-            synopsis = await _translate_if_configured(synopsis)
-        image_url = (
-            media_pic
-            if ctgry == "ANI"
-            else ((entity_data.get("image") or {}).get("large") or _FALLBACK_IMAGE_URL)
-        )
-        return image_url, synopsis
 
-    if req == "char":
-        characters_conn = entity_data.get("characters") or {}
-        char_edges = characters_conn.get("edges") or []
-        char_lines = [
-            f"• `{((edge.get('node') or {}).get('name') or {}).get('full') or 'Unknown'}` "
-            f"({edge.get('role') or 'UNKNOWN'})"
-            for edge in char_edges
-            if isinstance(edge, dict)
-        ]
-        page_info = characters_conn.get("pageInfo") or {
-            "hasNextPage": False,
-            "lastPage": 1,
-            "total": len(char_lines),
-        }
-        return media_pic, "\n".join(char_lines), page_info
-
-    relation_edges = ((entity_data.get("relations") or {}).get("edges")) or []
+def _related_series(media_data: dict[str, Any]) -> str:
+    """Format a media's relations as "• Title (TYPE) `RELATION`" lines."""
     relation_lines: list[str] = []
-    for edge in relation_edges:
+    for edge in ((media_data.get("relations") or {}).get("edges")) or []:
         if not isinstance(edge, dict):
             continue
         node = edge.get("node") or {}
@@ -1678,13 +1642,57 @@ async def get_additional_info(
         rel_media_type = node.get("type") or "UNKNOWN"
         rel_kind = edge.get("relationType") or "RELATED"
         relation_lines.append(f"• {rel_title} ({rel_media_type}) `{rel_kind}`")
-    relations_text = "\n".join(relation_lines) + "\n" if relation_lines else "No related series found."
-    return media_pic, relations_text
+    return "\n".join(relation_lines) + "\n" if relation_lines else "No related series found."
+
+
+async def get_additional_info(
+    entity_id: int | str,
+    category: str,
+    section: str | None = None,
+    auth: bool = False,
+    user: int | None = None,
+    page: int = 0,
+):
+    """Fetch one extra section for a media (category "ANI") or character (any other category).
+
+    section "desc" -> (image_url, synopsis or None)            [media or character]
+    section "char" -> (banner_url, cast_text, page_info)        [media only]
+    anything else  -> (banner_url, related_series_text)         [media only]
+    """
+    entity_id = int(entity_id)
+    variables: dict[str, Any] = {"id": entity_id}
+    if section == "char":
+        variables["page"] = max(1, int(page))
+
+    is_media = category == "ANI"
+    query = _MEDIA_SECTION_QUERIES.get(section, REL_INFO_QUERY) if is_media else DESC_INFO_QUERY
+    response = await _query_anilist(query, variables, auth=auth, user=user)
+    raw_data = response.get("data") or {}
+    entity_data = (raw_data.get("Media") if is_media else raw_data.get("Character")) or {}
+    media_pic = f"https://img.anili.st/media/{entity_id}"
+
+    if section == "desc":
+        cleaned_desc, _ = _clean_description(entity_data.get("description"))
+        synopsis: str | None = cleaned_desc if cleaned_desc else None
+        if synopsis:
+            synopsis = await _translate_if_configured(synopsis)
+        image_url = (
+            media_pic
+            if is_media
+            else ((entity_data.get("image") or {}).get("large") or _FALLBACK_IMAGE_URL)
+        )
+        return image_url, synopsis
+
+    if section == "char":
+        cast_text, page_info = _cast_list(entity_data)
+        return media_pic, cast_text, page_info
+
+    return media_pic, _related_series(entity_data)
 
 
 def _extract_relations(
     edges: list[dict[str, Any]],
-    ui_labels: list[str],
+    ui_labels: dict[str, str],
 ) -> tuple[str, int | str, str, int | str]:
     """Extract first anime prequel and sequel lines and IDs from relation edges."""
     prequel_line, prequel_id = "", "None"
@@ -1699,10 +1707,10 @@ def _extract_relations(
         rel_title = _pick_title(node.get("title"), prefer_english=True)
         node_id = node.get("id") if node.get("id") is not None else "None"
         if rel_type == "PREQUEL" and prequel_id == "None":
-            prequel_line = f"**{ui_labels[10]}:** `{rel_title}`\n"
+            prequel_line = f"**{ui_labels['prequel']}:** `{rel_title}`\n"
             prequel_id = node_id
         elif rel_type == "SEQUEL" and sequel_id == "None":
-            sequel_line = f"**{ui_labels[9]}:** `{rel_title}`\n"
+            sequel_line = f"**{ui_labels['sequel']}:** `{rel_title}`\n"
             sequel_id = node_id
     return prequel_line, prequel_id, sequel_line, sequel_id
 
@@ -1712,7 +1720,7 @@ def _format_user_entry(
     auth: bool,
     fav_suffix: str,
     bullet: str,
-    ui_labels: list[str],
+    ui_labels: dict[str, str],
     trailing_newline: bool = False,
 ) -> tuple[bool, int | str, str]:
     """Format the authenticated user's media list status and score line."""
@@ -1721,7 +1729,7 @@ def _format_user_entry(
     list_entry = media_data.get("mediaListEntry")
     if not isinstance(list_entry, dict):
         if fav_suffix:
-            line = f"{bullet}**{ui_labels[4]}:** `{fav_suffix.lstrip(', ')}`"
+            line = f"{bullet}**{ui_labels['user_data']}:** `{fav_suffix.lstrip(', ')}`"
             formatted = f"{line}\n" if trailing_newline else f"\n{line}"
             return False, "", formatted
         return False, "", ""
@@ -1735,7 +1743,7 @@ def _format_user_entry(
     score_suffix = f" and scored {entry_score}" if entry_score else ""
     entry_status = list_entry.get("status") or "UNKNOWN"
     entry_id = list_entry.get("id", "")
-    line = f"{bullet}**{ui_labels[4]}:** `{entry_status}{progress_suffix}{fav_suffix}{score_suffix}`"
+    line = f"{bullet}**{ui_labels['user_data']}:** `{entry_status}{progress_suffix}{fav_suffix}{score_suffix}`"
     formatted = f"{line}\n" if trailing_newline else f"\n{line}"
     return True, entry_id, formatted
 
@@ -1743,7 +1751,7 @@ def _format_user_entry(
 def _format_airing_status(
     media_data: dict[str, Any],
     bullet: str,
-    ui_labels: list[str],
+    ui_labels: dict[str, str],
 ) -> str:
     """Format anime airing status and next airing countdown line."""
     status = media_data.get("status") or "N/A"
@@ -1754,9 +1762,9 @@ def _format_airing_status(
         countdown = format_duration_ms(seconds_left * 1000) or "Airing now"
         ep_num = next_airing.get("episode") or "?"
         air_summary = f"{countdown} | {ep_num}{ordinal_suffix(str(ep_num))} eps"
-        return f"{bullet}**{ui_labels[6]}:** `{status}`\n{bullet}**{ui_labels[11]}:** `{air_summary}`"
+        return f"{bullet}**{ui_labels['status']}:** `{status}`\n{bullet}**{ui_labels['next_airing']}:** `{air_summary}`"
     eps_suffix = f"` | `{episodes} eps" if episodes is not None else ""
-    return f"{bullet}**{ui_labels[6]}:** `{status}{eps_suffix}`"
+    return f"{bullet}**{ui_labels['status']}:** `{status}{eps_suffix}`"
 
 
 async def _format_anime_card(
@@ -1779,16 +1787,16 @@ async def _format_anime_card(
     bullet, case_style = await get_group_ui_settings(chat_id)
     ui_labels = await get_ui_text(case_style)
 
-    score_line = f"\n{bullet}**{ui_labels[2]}:** `{score}%` 🌟" if score is not None else ""
+    score_line = f"\n{bullet}**{ui_labels['score']}:** `{score}%` 🌟" if score is not None else ""
     tag_names = [
         str(tag["name"])
         for tag in (media_data.get("tags") or [])
         if isinstance(tag, dict) and tag.get("name")
     ]
-    tags_line = f"\n{bullet}**{ui_labels[8]}:** `{', '.join(tag_names[:5])}`" if tag_names else ""
+    tags_line = f"\n{bullet}**{ui_labels['tags']}:** `{', '.join(tag_names[:5])}`" if tag_names else ""
 
     genres = [str(g) for g in (media_data.get("genres") or []) if g]
-    genres_line = f"\n{bullet}**{ui_labels[7]}:** `{', '.join(genres)}`" if genres else ""
+    genres_line = f"\n{bullet}**{ui_labels['genres']}:** `{', '.join(genres)}`" if genres else ""
 
     is_fav = bool(media_data.get("isFavourite"))
     fav_suffix = ", ❤️" if is_fav else ""
@@ -1806,7 +1814,7 @@ async def _format_anime_card(
     bot_user = _bot_username()
     synopsis_url = f"https://t.me/{bot_user}/?start=des_ANI_{media_id}_desc"
     duration_line = (
-        f"\n{bullet}**{ui_labels[3]}:** `{duration} min/ep`"
+        f"\n{bullet}**{ui_labels['duration']}:** `{duration} min/ep`"
         if duration is not None
         else ""
     )
@@ -1823,24 +1831,24 @@ async def _format_anime_card(
     try:
         caption = ANIME_TEMPLATE.format(
             name=heading_name,
-            idm=media_id,
-            idmal=mal_id,
-            bl=bullet,
-            psrc=ui_labels[0],
+            media_id=media_id,
+            mal_id=mal_id,
+            bullet=bullet,
+            source_label=ui_labels["source"],
             source=source,
-            ptype=ui_labels[1],
-            formats=media_format,
-            avscd=score_line,
-            dura=duration_line,
+            type_label=ui_labels["type"],
+            media_format=media_format,
+            score_line=score_line,
+            duration_line=duration_line,
             user_data=user_data_line,
             status_air=status_air,
-            gnrs_=genres_line,
-            tags_=tags_line,
+            genres_line=genres_line,
+            tags_line=tags_line,
             trailer_link=trailer_link,
-            surl=synopsis_url,
-            url=site_url,
-            bot=bot_user,
-            additional=f"{prequel_line}{sequel_line}",
+            synopsis_url=synopsis_url,
+            site_url=site_url,
+            bot_username=bot_user,
+            relation_lines=f"{prequel_line}{sequel_line}",
         )
     except KeyError as missing_key:
         return None, f"{missing_key}", None, None, None
@@ -2072,14 +2080,14 @@ async def get_manga(
     caption = (
         f"{heading_name}\n\n"
         f"{bullet}**ID:** `{media_id}`\n"
-        f"{bullet}**{ui_labels[6]}:** `{status}`\n"
-        f"{bullet}**{ui_labels[13]}:** `{volumes}`\n"
-        f"{bullet}**{ui_labels[14]}:** `{chapters}`\n"
-        f"{bullet}**{ui_labels[2]}:** `{score}`\n"
-        f"{bullet}**{ui_labels[1]}:** `{media_format}`\n"
-        f"{bullet}**{ui_labels[0]}:** `{source}`\n"
+        f"{bullet}**{ui_labels['status']}:** `{status}`\n"
+        f"{bullet}**{ui_labels['volumes']}:** `{volumes}`\n"
+        f"{bullet}**{ui_labels['chapters']}:** `{chapters}`\n"
+        f"{bullet}**{ui_labels['score']}:** `{score}`\n"
+        f"{bullet}**{ui_labels['type']}:** `{media_format}`\n"
+        f"{bullet}**{ui_labels['source']}:** `{source}`\n"
         f"{user_data_line}"
-        f"\n**{ui_labels[12]}**: {formatted_desc}\n\n{more_info_link}"
+        f"\n**{ui_labels['description']}**: {formatted_desc}\n\n{more_info_link}"
     )
 
     banner_url = f"https://img.anili.st/media/{media_id}"
@@ -2668,6 +2676,88 @@ def _format_fuzzy_date(fuzzy_date: dict[str, Any] | None) -> str:
     return "-".join(parts) if parts else "Unknown"
 
 
+def _staff_detail_lines(staff: dict[str, Any], full_name: str) -> list[str]:
+    """Header, ID, optional personal facts, birth/death dates and a spoiler-free bio."""
+    native_name = (staff.get("name") or {}).get("native")
+    header = f"**{full_name}**" + (f" (`{native_name}`)" if native_name else "")
+    details = [header, f"**ID:** `{staff.get('id')}`"]
+    for label, field in (
+        ("Age", "age"),
+        ("Gender", "gender"),
+        ("Hometown", "homeTown"),
+        ("Blood Type", "bloodType"),
+    ):
+        if staff.get(field):
+            details.append(f"**{label}:** `{staff[field]}`")
+    for label, field in (("Born", "dateOfBirth"), ("Died", "dateOfDeath")):
+        date_text = _format_fuzzy_date(staff.get(field))
+        if date_text != "Unknown":
+            details.append(f"**{label}:** `{date_text}`")
+    cleaned_bio, _ = _clean_description(
+        staff.get("description"),
+        max_length=350,
+        strip_spoilers=True,
+    )
+    if cleaned_bio:
+        details.append(f"\n{cleaned_bio}")
+    return details
+
+
+def _bot_or_anilist_url(bot_username: str, start_param: str, entity_id: Any, fallback_url: str) -> str:
+    """Prefer a bot deep link (?start=<param>_<id>); fall back to AniList when either is missing."""
+    if bot_username and entity_id:
+        return f"https://t.me/{bot_username}?start={start_param}_{entity_id}"
+    return fallback_url
+
+
+def _staff_credit_lines(staff: dict[str, Any], bot_username: str) -> list[str]:
+    """HTML "• Title — Role" lines for each production credit."""
+    lines: list[str] = []
+    for edge in ((staff.get("staffMedia") or {}).get("edges")) or []:
+        if not isinstance(edge, dict):
+            continue
+        node = edge.get("node") or {}
+        media_id = node.get("id", "")
+        media_url = _bot_or_anilist_url(
+            bot_username, "anime", media_id,
+            node.get("siteUrl") or f"https://anilist.co/anime/{media_id}",
+        )
+        role_label = edge.get("staffRole") or "Staff"
+        lines.append(
+            f'• <a href="{html.escape(media_url, quote=True)}">{html.escape(_pick_title(node.get("title")))}</a>'
+            f" — {html.escape(role_label)}"
+        )
+    return lines
+
+
+def _voiced_character_lines(staff: dict[str, Any], bot_username: str) -> list[str]:
+    """HTML "• Character (ROLE) — first show" lines for each voiced character."""
+    lines: list[str] = []
+    for edge in ((staff.get("characters") or {}).get("edges")) or []:
+        if not isinstance(edge, dict):
+            continue
+        node = edge.get("node") or {}
+        char_name = (node.get("name") or {}).get("full") or "Unknown"
+        char_id = node.get("id", "")
+        char_url = _bot_or_anilist_url(
+            bot_username, "char", char_id,
+            node.get("siteUrl") or f"https://anilist.co/character/{char_id}",
+        )
+        char_role = edge.get("role") or "?"
+        appearances = edge.get("media") or []
+        first_media_title = (
+            _pick_title(appearances[0].get("title"))
+            if appearances and isinstance(appearances[0], dict)
+            else ""
+        )
+        media_suffix = f" — <i>{html.escape(first_media_title)}</i>" if first_media_title else ""
+        lines.append(
+            f'• <a href="{html.escape(char_url, quote=True)}">{html.escape(char_name)}</a>'
+            f" ({html.escape(char_role)}){media_suffix}"
+        )
+    return lines
+
+
 async def get_staff(query: str | int, page: int = 1) -> dict[str, Any] | None:
     """Fetch staff / voice actor bio, production credits, and voiced characters."""
     page_num = max(1, min(5, _safe_int(page, 1) or 1))
@@ -2686,89 +2776,20 @@ async def get_staff(query: str | int, page: int = 1) -> dict[str, Any] | None:
 
     staff = staff_list[0]
     staff_id = staff.get("id")
-    page_info = page_data.get("pageInfo") or {}
-    name_info = staff.get("name") or {}
-    full_name = name_info.get("full") or "Unknown"
-    native_name = name_info.get("native")
-
-    header = f"**{full_name}**" + (f" (`{native_name}`)" if native_name else "")
-    details = [header, f"**ID:** `{staff_id}`"]
-    if staff.get("age"):
-        details.append(f"**Age:** `{staff['age']}`")
-    if staff.get("gender"):
-        details.append(f"**Gender:** `{staff['gender']}`")
-    if staff.get("homeTown"):
-        details.append(f"**Hometown:** `{staff['homeTown']}`")
-    if staff.get("bloodType"):
-        details.append(f"**Blood Type:** `{staff['bloodType']}`")
-
-    born_date = _format_fuzzy_date(staff.get("dateOfBirth"))
-    if born_date != "Unknown":
-        details.append(f"**Born:** `{born_date}`")
-    died_date = _format_fuzzy_date(staff.get("dateOfDeath"))
-    if died_date != "Unknown":
-        details.append(f"**Died:** `{died_date}`")
-
-    cleaned_bio, _ = _clean_description(
-        staff.get("description"),
-        max_length=350,
-        strip_spoilers=True,
-    )
-    if cleaned_bio:
-        details.append(f"\n{cleaned_bio}")
-
+    full_name = (staff.get("name") or {}).get("full") or "Unknown"
     bot_username = _bot_username()
-    media_edges = ((staff.get("staffMedia") or {}).get("edges")) or []
-    credit_lines: list[str] = []
-    for edge in media_edges:
-        if not isinstance(edge, dict):
-            continue
-        node = edge.get("node") or {}
-        media_title = _pick_title(node.get("title"))
-        media_id = node.get("id", "")
-        media_url = (
-            f"https://t.me/{bot_username}?start=anime_{media_id}"
-            if bot_username and media_id
-            else (node.get("siteUrl") or f"https://anilist.co/anime/{media_id}")
-        )
-        role_label = edge.get("staffRole") or "Staff"
-        credit_lines.append(
-            f'• <a href="{html.escape(media_url, quote=True)}">{html.escape(media_title)}</a> — {html.escape(role_label)}'
-        )
-    media_text = _join_lines_within_limit(credit_lines, "No staff credits found.")
-
-    char_edges = ((staff.get("characters") or {}).get("edges")) or []
-    char_lines: list[str] = []
-    for edge in char_edges:
-        if not isinstance(edge, dict):
-            continue
-        node = edge.get("node") or {}
-        char_name = (node.get("name") or {}).get("full") or "Unknown"
-        char_id = node.get("id", "")
-        char_url = (
-            f"https://t.me/{bot_username}?start=char_{char_id}"
-            if bot_username and char_id
-            else (node.get("siteUrl") or f"https://anilist.co/character/{char_id}")
-        )
-        char_role = edge.get("role") or "?"
-        appearances = edge.get("media") or []
-        first_media_title = (
-            _pick_title(appearances[0].get("title"))
-            if appearances and isinstance(appearances[0], dict)
-            else ""
-        )
-        media_suffix = f" — <i>{html.escape(first_media_title)}</i>" if first_media_title else ""
-        char_lines.append(
-            f'• <a href="{html.escape(char_url, quote=True)}">{html.escape(char_name)}</a> ({html.escape(char_role)}){media_suffix}'
-        )
-    char_text = _join_lines_within_limit(char_lines, "No voiced characters found.")
-
+    media_text = _join_lines_within_limit(
+        _staff_credit_lines(staff, bot_username), "No staff credits found."
+    )
+    char_text = _join_lines_within_limit(
+        _voiced_character_lines(staff, bot_username), "No voiced characters found."
+    )
     return {
         "id": staff_id,
-        "caption": "\n".join(details),
+        "caption": "\n".join(_staff_detail_lines(staff, full_name)),
         "image": (staff.get("image") or {}).get("large"),
         "siteUrl": staff.get("siteUrl") or f"https://anilist.co/staff/{staff_id}",
         "media_text": f"<b>Staff Credits for {html.escape(full_name)}:</b>\n\n{media_text}",
         "char_text": f"<b>Characters Voiced by {html.escape(full_name)}:</b>\n\n{char_text}",
-        "page_info": page_info,
+        "page_info": page_data.get("pageInfo") or {},
     }

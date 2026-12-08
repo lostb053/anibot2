@@ -71,9 +71,10 @@ BOT_NAME = (
 DB_URL = _require_env("DATABASE_URL")
 ANILIST_CLIENT = os.environ.get("ANILIST_CLIENT", "").strip()
 ANILIST_SECRET = os.environ.get("ANILIST_SECRET", "").strip()
+# AniList's own pin page shows the code for /code when no callback server is configured.
+ANILIST_PIN_REDIRECT_URL = "https://anilist.co/api/v2/oauth/pin"
 ANILIST_REDIRECT_URL = (
-    os.environ.get("ANILIST_REDIRECT_URL", "").strip()
-    or "https://hanabi.invalid.gq/auth"
+    os.environ.get("ANILIST_REDIRECT_URL", "").strip() or ANILIST_PIN_REDIRECT_URL
 )
 SAUCENAO_API_KEY = os.environ.get("SAUCENAO_API_KEY", "").strip()
 

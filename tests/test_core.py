@@ -364,7 +364,7 @@ class TestCoreRuntimeConfig(unittest.TestCase):
     def test_empty_env_overrides_fall_back_to_defaults(self):
         _, triggers, redirect = self._reload_anibot(TRIGGERS="", ANILIST_REDIRECT_URL="")
         self.assertEqual(triggers, ["/", "!"])
-        self.assertTrue(redirect.startswith("https://"))
+        self.assertEqual(redirect, "https://anilist.co/api/v2/oauth/pin")
 
     def test_invalid_integer_env_raises_clear_error(self):
         import anibot

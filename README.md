@@ -112,14 +112,14 @@ python -m anibot
 | `LOG_CHANNEL_ID` | Yes | Private log channel/group ID |
 | `OWNER_ID` | Yes | Space-separated owner Telegram user IDs |
 | `BOT_NAME` | Recommended | Bot `@username` for deep links and group commands |
-| `ANILIST_CLIENT` | Optional | AniList OAuth client ID |
-| `ANILIST_SECRET` | Optional | AniList OAuth client secret |
-| `ANILIST_REDIRECT_URL` | Optional | OAuth redirect URL (e.g. `https://your-domain/anilist`) |
+| `ANILIST_CLIENT` | Yes | AniList OAuth client ID |
+| `ANILIST_SECRET` | Yes | AniList OAuth client secret |
+| `ANILIST_REDIRECT_URL` | Yes | OAuth redirect URL, which must match the one set on your AniList client (e.g. `https://your-domain/anilist`). Default: `https://anilist.co/api/v2/oauth/pin`, where AniList shows a code that users send with `/code` |
 | `SAUCENAO_API_KEY` | Optional | SauceNAO API key for `/sauce` |
 | `TRIGGERS` | Optional | Command prefixes (default: `/ !`) |
 | `PREFERRED_LANGUAGE` | Optional | Target translation language code |
 | `USER_SESSION` | Optional | Pyrogram user session string for preview cache |
-| `WEBAPP_URL` | Optional | Public HTTPS URL of the Mini App (default: `ANILIST_REDIRECT_URL` host + `/app`) |
+| `WEBAPP_URL` | Optional | Public HTTPS URL of the Mini App (default: the host of your own `ANILIST_REDIRECT_URL` + `/app`) |
 | `PORT` | Optional | Built-in OAuth HTTP server port (default: `5000`) |
 
 ## Testing

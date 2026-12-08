@@ -901,11 +901,15 @@ class TestOAuthCodeExchange(unittest.TestCase):
         with mock.patch.object(helper, "TRIGGERS", ["/", "/c"]), \
                 mock.patch.object(helper, "is_user_ignored", mock.AsyncMock(return_value=False)), \
                 mock.patch.object(helper, "_record_spam_and_check_ban", mock.AsyncMock(return_value=None)), \
-                mock.patch.object(helper, "_execute_with_retry", mock.AsyncMock()) as run:
+                mock.patch.object(helper, "clog", mock.AsyncMock()) as clog:
             self.assertEqual(helper._extract_raw_cmd(self.message.text), "ode")
             await helper.control_user(man_code_cmd)(None, self.message)
-        self.assertNotIn("example-pin", run.await_args.args[1])
-        self.assertIsNone(run.await_args.kwargs["msg"])
+        clog.assert_awaited_once()
+        report = clog.await_args
+        self.assertIn("/code [redacted]", report.args[1])
+        self.assertIn("RuntimeError", report.args[1])
+        self.assertNotIn("example-pin", repr(report))
+        self.assertIsNone(report.kwargs["msg"])
 
     @async_test
     async def test_manual_code_rejects_callback_code_of_another_user(self):

@@ -859,7 +859,10 @@ class TestMediaToImage(unittest.TestCase):
             Path(path).write_bytes(b"data")
             return path
 
+        conversions = []
+
         async def make_output(*args):
+            conversions.append(args)
             if convert_ok:
                 Path(args[-1]).write_bytes(b"img")
 
@@ -874,6 +877,13 @@ class TestMediaToImage(unittest.TestCase):
         edits = [c.args[0] for c in status.edit_text.await_args_list]
         leftovers = sorted(name.rsplit(".", 1)[-1] for name in os.listdir(tmp))
         suffix = os.path.splitext(result)[1] if result else None
+        for args in conversions:
+            # Every converter reads the downloaded file and writes the path that gets returned.
+            source, target = (args[-2], args[-1]) if len(args) > 3 else (args[0], args[2])
+            self.assertTrue(source.startswith(os.path.join(tmp, "")) and source.endswith(download_ext))
+            self.assertEqual(target if convert_ok else None, result)
+            if len(args) > 3:
+                self.assertEqual(args[:-2], ("lottie_convert.py", "--frame", "0", "-if", "lottie", "-of", "png"))
         return suffix, edits, leftovers, status.delete.await_count
 
     @staticmethod

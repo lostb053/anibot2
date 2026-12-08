@@ -3008,21 +3008,21 @@ async def _inline_search_character(search_arg: str) -> list[InlineQueryResultArt
 
 
 def _staff_credits_and_roles(person: dict) -> tuple[list[str], list[str]]:
-    """Return ("Title (role)" credits without adult media, voiced character names)."""
-    credits: list[str] = []
+    """Return ("Title (role)" credit_lines without adult media, voiced character names)."""
+    credit_lines: list[str] = []
     for edge in ((person.get("staffMedia") or {}).get("edges")) or []:
         node = (edge or {}).get("node") or {}
         if node.get("isAdult"):
             continue
         romaji = (node.get("title") or {}).get("romaji")
         if romaji:
-            credits.append(f"{romaji} ({edge.get('staffRole') or 'Staff'})")
+            credit_lines.append(f"{romaji} ({edge.get('staffRole') or 'Staff'})")
     voiced = [
         char_name
         for edge in ((person.get("characters") or {}).get("edges")) or []
         if (char_name := (((edge or {}).get("node") or {}).get("name") or {}).get("full"))
     ]
-    return credits, voiced
+    return credit_lines, voiced
 
 
 def _staff_inline_article(person: dict) -> InlineQueryResultArticle:
@@ -3034,7 +3034,7 @@ def _staff_inline_article(person: dict) -> InlineQueryResultArticle:
     image_url = (person.get("image") or {}).get("large")
     occupations = [occ for occ in (person.get("primaryOccupations") or []) if occ]
     bio = _clean_inline_text(person.get("description"), max_length=320)
-    credits, voiced = _staff_credits_and_roles(person)
+    credit_lines, voiced = _staff_credits_and_roles(person)
 
     lines = [_inline_heading(image_url, full_name)]
     if native_name:
@@ -3047,8 +3047,8 @@ def _staff_inline_article(person: dict) -> InlineQueryResultArticle:
     for label, field in (("Gender", "gender"), ("Hometown", "homeTown")):
         if person.get(field):
             lines.append(f"<b>{label}:</b> <code>{html.escape(str(person[field]))}</code>")
-    if credits:
-        lines.append(f"<b>Credits:</b> <code>{html.escape(', '.join(credits[:3]))}</code>")
+    if credit_lines:
+        lines.append(f"<b>Credits:</b> <code>{html.escape(', '.join(credit_lines[:3]))}</code>")
     if voiced:
         lines.append(f"<b>Roles:</b> <code>{html.escape(', '.join(voiced[:4]))}</code>")
     if bio:

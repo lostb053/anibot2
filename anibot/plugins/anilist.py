@@ -9,11 +9,13 @@ import inspect
 import re
 import secrets
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from itertools import islice
 from typing import Any
 
 import aiohttp
+from pymongo import ReturnDocument
+from pymongo.errors import DuplicateKeyError
 from pyrogram import Client, filters
 from pyrogram.enums import ChatMemberStatus, ChatType, ParseMode
 from pyrogram.errors import (
@@ -241,7 +243,8 @@ def _build_start_link_markup(param: str, label: str) -> InlineKeyboardMarkup:
 
 async def _is_user_authorized(auth_user_id: int) -> bool:
     """Return True if `auth_user_id` has linked an AniList OAuth token."""
-    return bool(await AUTH_USERS.find_one({"id": int(auth_user_id)}))
+    doc = await AUTH_USERS.find_one({"id": int(auth_user_id)})
+    return bool(doc and doc.get("token"))
 
 
 async def _reply_auth_required(message: Message) -> Message:
@@ -927,6 +930,7 @@ async def airing_cmd(client: Client, message: Message):
 
 _AUTH_FLT = _command_filter("auth")
 _ALREADY_LINKED_TEXT = "Please /logout first to connect a different account with /auth"
+_LINK_EXPIRED_TEXT = "This link request expired. Send /auth to start again."
 
 
 @anibot.on_message(_AUTH_FLT)
@@ -1038,8 +1042,21 @@ async def code_cmd(code: str, message: Message):
 
 async def _exchange_oauth_code(clean_code: str, user_id: int, message: Message) -> None:
     """Swap an AniList authorization code for a token and store it for user_id."""
-    if await _is_user_authorized(user_id):
-        await message.reply_text(_ALREADY_LINKED_TEXT)
+    # Reserve the owner's one credential slot before calling AniList. Its _id
+    # binds any resulting prompt to this slot, including across bot processes.
+    try:
+        slot = await AUTH_USERS.find_one_and_update(
+            {"id": user_id, "token": {"$exists": False}},
+            {"$set": {"link_expires_at": datetime.now(timezone.utc) + timedelta(
+                seconds=_PENDING_LINK_TTL_SECONDS
+            )}},
+            upsert=True,
+            projection={"_id": 1},
+            return_document=ReturnDocument.AFTER,
+        )
+    except DuplicateKeyError:
+        text = _ALREADY_LINKED_TEXT if await _is_user_authorized(user_id) else _LINK_EXPIRED_TEXT
+        await message.reply_text(text)
         return
 
     headers = {
@@ -1080,6 +1097,7 @@ async def _exchange_oauth_code(clean_code: str, user_id: int, message: Message) 
         {
             "_id": link_key,
             "user": user_id,
+            "slot": slot["_id"],
             "token": access_token,
             "name": profile["name"],
             "created_at": datetime.now(timezone.utc),
@@ -1137,19 +1155,24 @@ async def auth_confirm_btn(client: Client, cq: CallbackQuery):
         {"_id": link_key, "user": cq.from_user.id}
     )
     if not pending or _is_pending_link_stale(pending):
-        await _edit_text_safe(cq, "This link request expired. Send /auth to start again.")
+        await _edit_text_safe(cq, _LINK_EXPIRED_TEXT)
         return await cq.answer()
     if action == "authno":
         await _edit_text_safe(cq, "Cancelled. No AniList account was linked.")
         return await cq.answer()
-    if await _is_user_authorized(pending["user"]):
-        # An older prompt must not silently replace a link confirmed since.
-        await _edit_text_safe(cq, _ALREADY_LINKED_TEXT)
+    if "slot" not in pending:
+        await _edit_text_safe(cq, _LINK_EXPIRED_TEXT)
         return await cq.answer()
-    # Upsert keeps one token document per user even if two logins race.
-    await AUTH_USERS.update_one(
-        {"id": pending["user"]}, {"$set": {"token": pending["token"]}}, upsert=True
+    # Never create a slot at confirmation. Logout may have deleted it, and a
+    # different confirmation may already have filled it.
+    result = await AUTH_USERS.update_one(
+        {"_id": pending["slot"], "id": pending["user"], "token": {"$exists": False}},
+        {"$set": {"token": pending["token"]}, "$unset": {"link_expires_at": ""}},
     )
+    if not result.matched_count:
+        text = _ALREADY_LINKED_TEXT if await _is_user_authorized(pending["user"]) else _LINK_EXPIRED_TEXT
+        await _edit_text_safe(cq, text)
+        return await cq.answer()
     await _edit_text_safe(cq, f"Linked AniList account **{pending.get('name', '')}**.")
     await cq.answer("Authorization successful!")
 
@@ -1276,8 +1299,8 @@ async def logout_cmd(client: Client, message: Message):
     user_id = (message.from_user.id if message.from_user else 0)
     chat_id = message.chat.id
     if chat_id == user_id and user_id != 0:
-        if await _is_user_authorized(user_id):
-            await AUTH_USERS.find_one_and_delete({"id": user_id})
+        result = await AUTH_USERS.delete_many({"id": user_id})
+        if result.deleted_count:
             await message.reply_text("Logged out!!!")
         else:
             await message.reply_text("You are not authorized to begin with!!!")

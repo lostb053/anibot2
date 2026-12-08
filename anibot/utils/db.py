@@ -5,7 +5,7 @@ __all__ = ["get_collection", "init_db", "_close_db"]
 import logging
 from motor.motor_asyncio import AsyncIOMotorClient
 from motor.core import AgnosticClient, AgnosticDatabase, AgnosticCollection
-from pymongo.errors import OperationFailure, PyMongoError
+from pymongo.errors import DuplicateKeyError, OperationFailure, PyMongoError
 from .. import DB_URL
 
 logger = logging.getLogger(__name__)
@@ -30,6 +30,7 @@ async def init_db() -> None:
     await _DATABASE["QUERY_CACHE"].create_index(
         "created_at", expireAfterSeconds=86400
     )
+    await _ensure_auth_indexes()
     try:
         await _DATABASE["OAUTH_STATES"].create_index(
             "created_at", expireAfterSeconds=600
@@ -50,6 +51,31 @@ async def init_db() -> None:
         )
     except PyMongoError as exc:
         logger.warning("Could not ensure index on AUTH_USERS.id: %s", exc)
+
+
+async def _ensure_auth_indexes() -> None:
+    auth_users = _DATABASE["AUTH_USERS"]
+    # Callback codes share this collection but have the string id "pending".
+    owner_filter = {"id": {"$type": "number"}}
+    index_options = dict(
+        name="unique_credential_owner", unique=True, partialFilterExpression=owner_filter
+    )
+    try:
+        await auth_users.create_index("id", **index_options)
+    except DuplicateKeyError:
+        # We cannot tell which of several credentials the owner meant to keep.
+        # Delete the conflicting records by _id so a fresh link is never removed.
+        async for duplicate in auth_users.aggregate([
+            {"$match": owner_filter},
+            {"$group": {"_id": "$id", "records": {"$push": "$_id"}, "count": {"$sum": 1}}},
+            {"$match": {"count": {"$gt": 1}}},
+        ]):
+            await auth_users.delete_many({"_id": {"$in": duplicate["records"]}})
+        logger.warning("Removed duplicate AniList credentials; affected users must relink.")
+        await auth_users.create_index("id", **index_options)
+    # Only unfinished exchanges have this deadline. Require both indexes before
+    # starting the bot.
+    await auth_users.create_index("link_expires_at", expireAfterSeconds=0)
 
 
 def get_collection(name: str) -> AgnosticCollection:

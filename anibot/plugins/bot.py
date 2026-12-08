@@ -346,7 +346,7 @@ async def db_cleanup(client: Client, message: Message):
             removed_entries.append(str(auth_doc))
             await AUTH_USERS.delete_one({"_id": auth_doc["_id"]})
             continue
-        if user_id is None:
+        if user_id is None or not auth_doc.get("token"):
             continue
         await asyncio.sleep(2)
         for attempt in range(2):
@@ -367,7 +367,7 @@ async def db_cleanup(client: Client, message: Message):
     await asyncio.sleep(5)
     total_groups = await GROUPS.estimated_document_count()
     total_sfw_groups = await SFW_GROUPS.estimated_document_count()
-    total_auth_users = await AUTH_USERS.estimated_document_count()
+    total_auth_users = await AUTH_USERS.count_documents({"token": {"$exists": True}})
 
     if removed_count == 0:
         summary = (
@@ -465,7 +465,8 @@ async def _handle_start_deeplink(
         return True
 
     if prefix == "anime" and len(parts) >= 2 and parts[1].isdigit():
-        is_auth = bool(await AUTH_USERS.find_one({"id": user_id}))
+        auth_doc = await AUTH_USERS.find_one({"id": user_id})
+        is_auth = bool(auth_doc and auth_doc.get("token"))
         result = await get_anime({"id": int(parts[1])}, user=user_id, auth=is_auth)
         if len(result) == 1:
             await client.send_message(user_id, result[0])
@@ -814,7 +815,7 @@ async def stats_(client: Client, message: Message):
         crunchyroll_count,
     ) = await asyncio.gather(
         USERS.estimated_document_count(),
-        AUTH_USERS.estimated_document_count(),
+        AUTH_USERS.count_documents({"token": {"$exists": True}}),
         GROUPS.estimated_document_count(),
         SFW_GROUPS.estimated_document_count(),
         HEADLINES_GROUPS.estimated_document_count(),

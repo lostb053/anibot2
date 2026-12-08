@@ -233,7 +233,8 @@ def _install_motor_stub() -> None:
 
 
 def _install_pymongo_stub() -> None:
-    _register("pymongo", types.ModuleType("pymongo"))
+    pymongo = _register("pymongo", types.ModuleType("pymongo"))
+    pymongo.ReturnDocument = SimpleNamespace(AFTER=True)
     errors_mod = _register("pymongo.errors", types.ModuleType("pymongo.errors"))
     errors_mod.PyMongoError = type("PyMongoError", (Exception,), {})
     errors_mod.OperationFailure = type("OperationFailure", (errors_mod.PyMongoError,), {})
@@ -743,6 +744,7 @@ class TestOAuthCodeExchange(unittest.TestCase):
     async def test_already_authorized_still_consumes_pending_code(self):
         with mock.patch.object(self.anilist, "_is_user_authorized", mock.AsyncMock(return_value=True)), \
                 mock.patch.object(self.anilist, "AUTH_USERS") as auth_users:
+            auth_users.find_one_and_update = mock.AsyncMock(side_effect=self.anilist.DuplicateKeyError)
             auth_users.find_one_and_delete = mock.AsyncMock()
             await self.anilist.code_cmd(" abc ", self.message)
         self.assertIn("/logout first", self.message.reply_text.await_args.args[0])
@@ -759,6 +761,7 @@ class TestOAuthCodeExchange(unittest.TestCase):
                 mock.patch.object(self.anilist, "AUTH_USERS") as auth_users:
             auth_users.find_one_and_delete = mock.AsyncMock()
             auth_users.insert_one = mock.AsyncMock()
+            auth_users.find_one_and_update = mock.AsyncMock(return_value={"_id": "slot1"})
             await self.anilist.code_cmd("abc", self.message)
         self.assertIn("retry", self.message.reply_text.await_args.args[0])
         auth_users.insert_one.assert_not_awaited()
@@ -782,9 +785,11 @@ class TestOAuthCodeExchange(unittest.TestCase):
             pending.insert_one = mock.AsyncMock()
             auth_users.find_one_and_delete = mock.AsyncMock()
             auth_users.update_one = mock.AsyncMock()
+            auth_users.find_one_and_update = mock.AsyncMock(return_value={"_id": "slot1"})
             await self.anilist.code_cmd("abc", self.message)
         auth_users.update_one.assert_not_awaited()
         doc = pending.insert_one.await_args.args[0]
+        self.assertEqual(doc["slot"], "slot1")
         self.assertEqual((doc["user"], doc["token"], doc["name"]), (4242, FAKE_BEARER, "SomeUser"))
         reply = self.message.reply_text.await_args
         self.assertIn("SomeUser", reply.args[0])
@@ -804,17 +809,19 @@ class TestOAuthCodeExchange(unittest.TestCase):
 
     @async_test
     async def test_confirm_button_saves_token(self):
-        doc = {"_id": "k1", "user": 4242, "token": FAKE_BEARER, "name": "SomeUser", "created_at": _utcnow()}
+        doc = {"_id": "k1", "user": 4242, "slot": "slot1", "token": FAKE_BEARER,
+               "name": "SomeUser", "created_at": _utcnow()}
         cq = self._confirm_cq("authok_k1_4242")
         with mock.patch.object(self.anilist, "OAUTH_PENDING_LINKS") as pending, \
                 mock.patch.object(self.anilist, "AUTH_USERS") as auth_users:
             pending.find_one_and_delete = mock.AsyncMock(return_value=doc)
             auth_users.find_one = mock.AsyncMock(return_value=None)
-            auth_users.update_one = mock.AsyncMock()
+            auth_users.update_one = mock.AsyncMock(return_value=SimpleNamespace(matched_count=1))
             await self.anilist.auth_confirm_btn.__wrapped__(None, cq)
         pending.find_one_and_delete.assert_awaited_once_with({"_id": "k1", "user": 4242})
         auth_users.update_one.assert_awaited_once_with(
-            {"id": 4242}, {"$set": {"token": FAKE_BEARER}}, upsert=True
+            {"_id": "slot1", "id": 4242, "token": {"$exists": False}},
+            {"$set": {"token": FAKE_BEARER}, "$unset": {"link_expires_at": ""}},
         )
         self.assertIn("SomeUser", cq.edit_message_text.await_args.args[0])
 
@@ -822,12 +829,14 @@ class TestOAuthCodeExchange(unittest.TestCase):
     async def test_cancel_or_stale_button_saves_nothing(self):
         from datetime import timedelta
 
-        fresh = {"_id": "k1", "user": 4242, "token": FAKE_BEARER, "name": "X", "created_at": _utcnow()}
+        fresh = {"_id": "k1", "user": 4242, "slot": "slot1", "token": FAKE_BEARER,
+                 "name": "X", "created_at": _utcnow()}
         stale = dict(fresh, created_at=_utcnow() - timedelta(minutes=11))
         for data, doc, expected in (
             ("authno_k1_4242", fresh, "Cancelled"),
             ("authok_k1_4242", stale, "expired"),
             ("authok_k1_4242", None, "expired"),
+            ("authok_k1_4242", {k: v for k, v in fresh.items() if k != "slot"}, "expired"),
         ):
             cq = self._confirm_cq(data)
             with self.subTest(data=data, doc=bool(doc)), \
@@ -841,16 +850,53 @@ class TestOAuthCodeExchange(unittest.TestCase):
 
     @async_test
     async def test_confirm_refuses_when_already_linked(self):
-        doc = {"_id": "k1", "user": 4242, "token": FAKE_BEARER, "name": "Other", "created_at": _utcnow()}
+        doc = {"_id": "k1", "user": 4242, "slot": "slot1", "token": FAKE_BEARER,
+               "name": "Other", "created_at": _utcnow()}
         cq = self._confirm_cq("authok_k1_4242")
         with mock.patch.object(self.anilist, "OAUTH_PENDING_LINKS") as pending, \
                 mock.patch.object(self.anilist, "AUTH_USERS") as auth_users:
             pending.find_one_and_delete = mock.AsyncMock(return_value=doc)
             auth_users.find_one = mock.AsyncMock(return_value={"id": 4242, "token": FAKE_BEARER})
-            auth_users.update_one = mock.AsyncMock()
+            auth_users.update_one = mock.AsyncMock(return_value=SimpleNamespace(matched_count=0))
             await self.anilist.auth_confirm_btn.__wrapped__(None, cq)
-        auth_users.update_one.assert_not_awaited()
+        cq.answer.assert_awaited_once_with()
         self.assertIn("/logout first", cq.edit_message_text.await_args.args[0])
+
+    @async_test
+    async def test_logout_invalidates_an_older_confirmation_even_after_a_new_exchange(self):
+        self.message.chat.id = 4242
+        docs = [{"_id": "old", "id": 4242}, {"_id": "duplicate", "id": 4242, "token": FAKE_BEARER}]
+
+        async def delete_many(query):
+            self.assertEqual(query, {"id": 4242})
+            count = len(docs)
+            docs.clear()
+            return SimpleNamespace(deleted_count=count)
+
+        async def update_one(query, update, *, upsert=False):
+            self.assertFalse(upsert)
+            for doc in docs:
+                if doc["_id"] == query["_id"] and doc["id"] == query["id"]:
+                    doc.update(update["$set"])
+                    return SimpleNamespace(matched_count=1)
+            return SimpleNamespace(matched_count=0)
+
+        cq = self._confirm_cq("authok_k1_4242")
+        old_prompt = {"_id": "k1", "user": 4242, "slot": "old", "token": FAKE_BEARER,
+                      "created_at": _utcnow()}
+        with mock.patch.object(self.anilist, "AUTH_USERS") as auth_users, \
+                mock.patch.object(self.anilist, "OAUTH_PENDING_LINKS") as pending:
+            auth_users.delete_many = mock.AsyncMock(side_effect=delete_many)
+            auth_users.update_one = mock.AsyncMock(side_effect=update_one)
+            auth_users.find_one = mock.AsyncMock(side_effect=lambda _: docs[0] if docs else None)
+            pending.find_one_and_delete = mock.AsyncMock(return_value=old_prompt)
+            await self.anilist.logout_cmd.__wrapped__(None, self.message)
+            self.assertEqual(docs, [])
+            self.message.reply_text.assert_awaited_once_with("Logged out!!!")
+            docs.append({"_id": "new", "id": 4242})
+            await self.anilist.auth_confirm_btn.__wrapped__(None, cq)
+        self.assertNotIn("token", docs[0])
+        self.assertIn("expired", cq.edit_message_text.await_args.args[0])
 
     @async_test
     async def test_auth_cmd_refuses_when_already_linked(self):

@@ -951,7 +951,11 @@ class TestNewAniListFeatures(unittest.TestCase):
         )
         payload["data"]["Media"]["externalLinks"] = links[4:]
         with self._query(payload):
-            self.assertIn("No official streaming links", _drive(self.dp.get_watch_links(1)))
+            self.assertEqual(
+                _drive(self.dp.get_watch_links(1)),
+                "No official streaming links are listed on AniList for <b>E &amp; F</b>.\n"
+                '<a href="https://anilist.co/anime/1">AniList page</a>',
+            )
         self.assertEqual(_drive(self.dp.get_watch_links("abc")), "Invalid anime ID.")
 
     def test_birthdays_hide_adult_media_in_sfw_chats(self):
@@ -967,6 +971,7 @@ class TestNewAniListFeatures(unittest.TestCase):
         self.assertIn('<a href="https://t.me/bot?start=char_1">A</a> — <i>Show</i> (❤ 1,234)', full)
         self.assertIn(">B</a>", full)
         self.assertNotIn(">B</a>", sfw)
+        self.assertIn(">A</a> — <i>Show</i>", sfw)
         self.assertIn(">C</a> (❤ 0)", sfw)
 
     def test_feature_lookups_report_anilist_failures(self):

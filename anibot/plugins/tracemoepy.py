@@ -53,6 +53,7 @@ SFW_GROUPS = get_collection("SFW_GROUPS")
 TRACE_MOE: BoundedDict = BoundedDict(maxsize=300)
 
 _REVERSE_FILTER = filters.command(["reverse", f"reverse{BOT_NAME}"], prefixes=TRIGGERS)
+_NSFW_NOTICE = "The results seems to be 18+ and not allowed in this group"
 
 
 def _extract_entry_details(entry: dict) -> tuple[str, int | None, str | None, bool | None]:
@@ -325,7 +326,7 @@ async def _send_trace_result(
     if is_nsfw_blocked:
         await message.reply_photo(
             secrets.choice(no_pic),
-            caption="The results seems to be 18+ and not allowed in this group",
+            caption=_NSFW_NOTICE,
             reply_markup=markup,
         )
     elif preview_url:
@@ -453,10 +454,7 @@ def _frame_caption(caption: str, frame_idx: int, total_frames: int) -> str:
 def _trace_media_item(is_nsfw_blocked: bool, preview_url: str | None, caption: str):
     """Pick the media shown for a result: NSFW notice, video preview, or fallback picture."""
     if is_nsfw_blocked:
-        return InputMediaPhoto(
-            secrets.choice(no_pic),
-            caption="The results seems to be 18+ and not allowed in this group",
-        )
+        return InputMediaPhoto(secrets.choice(no_pic), caption=caption)
     if preview_url:
         return InputMediaVideo(preview_url, caption=caption)
     return InputMediaPhoto(failed_pic, caption=caption)
@@ -491,9 +489,11 @@ async def tracemoe_btn(client: Client, cq: CallbackQuery):
         return await cq.answer("No more results available.", show_alert=True)
 
     caption, anilist_id, preview_url, inline_adult = _extract_entry_details(results[page_idx])
-    caption = _frame_caption(caption, frame_idx, len(frames_results))
     chat_id = cq.message.chat.id if cq.message and cq.message.chat else 0
     is_nsfw_blocked = await _is_blocked_nsfw(chat_id, anilist_id, inline_adult)
+    caption = (
+        _NSFW_NOTICE if is_nsfw_blocked else _frame_caption(caption, frame_idx, len(frames_results))
+    )
 
     markup = _build_trace_buttons(
         anilist_id=anilist_id,

@@ -1042,6 +1042,45 @@ class TestNewAniListFeatures(unittest.TestCase):
     def _query(self, payload):
         return _patch_dp("_query_anilist", mock.AsyncMock(return_value=payload))
 
+    def test_profile_back_uses_only_the_authorized_account(self):
+        from anibot.utils import helper
+
+        cases = (
+            ("personal", 42, 42, [], 42),
+            ("other user", 42, 43, [], None),
+            ("connected channel", 42, CHANNEL_ID, [{"usr": 42}] * 2, 42),
+            ("changed connection", 42, CHANNEL_ID, [{"usr": 42}, {"usr": 43}], None),
+            ("bot owner", 99, 43, [], 43),
+        )
+        for name, caller, display, connections, expected in cases:
+            with (
+                self.subTest(name=name),
+                mock.patch.object(helper, "OWNER", {99}),
+                mock.patch.object(self.anilist, "OWNER", {99}),
+                mock.patch.object(helper, "is_user_ignored", mock.AsyncMock(return_value=False)),
+                mock.patch.object(helper, "_record_spam_and_check_ban", mock.AsyncMock(return_value=None)),
+                mock.patch.object(helper, "CONNECTED_CHANNELS", SimpleNamespace(
+                    find_one=mock.AsyncMock(side_effect=connections)
+                )),
+                mock.patch.object(self.anilist, "get_user", mock.AsyncMock(
+                    return_value=["photo", "stats", "buttons"]
+                )) as get_user,
+                mock.patch.object(self.anilist, "_edit_media_safe", mock.AsyncMock()) as edit,
+            ):
+                cq = SimpleNamespace(
+                    data=f"getusrbc_{display}",
+                    from_user=SimpleNamespace(id=caller),
+                    answer=mock.AsyncMock(),
+                )
+                _drive(self.anilist.get_user_back_btn(None, cq))
+                if expected is None:
+                    get_user.assert_not_awaited()
+                    edit.assert_not_awaited()
+                    cq.answer.assert_awaited_once_with("Not your query!!!", show_alert=True)
+                else:
+                    get_user.assert_awaited_once_with(None, "flex", user=expected, display_user=str(display))
+                    edit.assert_awaited_once_with(cq, "photo", "stats", reply_markup="buttons")
+
     def test_watch_links_lists_enabled_streaming_sites_once(self):
         links = [
             {"site": "Crunchyroll", "url": "https://cr/x", "type": "STREAMING", "language": "English"},
@@ -1973,7 +2012,8 @@ class TestSourceHygiene(unittest.TestCase):
             "stuani_1_55_1_abc123_True_123", "btn_101_True_123", "topanimu_Action_2_123",
             "settogl_sfw_-100123", "settogl_call_-100123", "headlines_lchd_-100123",
             "headlines_call_-100123", "cui_call_-100123", "myacc_5_123", "myfavs_5_yes_123",
-            "myfavqry_CHAR_5_1_yes_123", "getusrbc_123", "fav_CHARACTER_7_abc123_1_123",
+            "myfavqry_CHAR_5_1_yes_123", "getusrbc_123", f"getusrbc_{CHANNEL_ID}",
+            "fav_CHARACTER_7_abc123_1_123",
             "lsadd_ANIME_101_123", "lsupdt_ANIME_101_9_123", "lsas_0_ANIME_101_123",
             "lsus_0_ANIME_101_9_123", "dlt_0_ANIME_101_9_abc123_1_123", "browse_popular_123",
             "desc_101_ANI_True_123", "ls_101_ANI_True_123", "char_101_ANI_True_1_123",
@@ -1999,6 +2039,12 @@ class TestSourceHygiene(unittest.TestCase):
         for filename, lineno, pattern in self._callback_patterns():
             with self.subTest(handler=f"{filename}:{lineno}"):
                 self.assertTrue(pattern.startswith("^"), pattern)
+
+    def test_malformed_profile_back_data_does_not_route(self):
+        patterns = self._callback_patterns()
+        for data in ("getusrbc_", "getusrbc_123_extra", "getusrbc_123\n"):
+            with self.subTest(callback=data):
+                self.assertFalse(any(re.search(pattern, data) for _, _, pattern in patterns))
 
     def test_handlers_do_not_shadow_imported_names(self):
         # A handler named like an imported helper rebinds the module global, so later

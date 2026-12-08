@@ -1747,13 +1747,17 @@ async def favourites_btn(client: Client, cq: CallbackQuery):
     await _edit_media_safe(cq, photo_url, caption, reply_markup=buttons)
 
 
-@anibot.on_callback_query(filters.regex(pattern=r"^getusrbc_(.*)"))
+@anibot.on_callback_query(filters.regex(pattern=r"^getusrbc_(-?[0-9]+)\Z"))
 @check_user
 async def get_user_back_btn(client: Client, cq: CallbackQuery):
     """Return to `/flex` user stats card from Favourites or Activity views."""
-    await cq.answer()
-    display_user_str = (cq.data or "").split("_")[1]
+    display_user_str = cq.data.rsplit("_", 1)[-1]
     auth_user_id = await _resolve_auth_user(display_user_str)
+    # The channel connection may have changed since check_user read it.
+    if auth_user_id != cq.from_user.id and cq.from_user.id not in OWNER:
+        await cq.answer("Not your query!!!", show_alert=True)
+        return
+    await cq.answer()
     result = await get_user(
         None, "flex", user=auth_user_id, display_user=display_user_str
     )

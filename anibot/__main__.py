@@ -16,6 +16,7 @@ logger = logging.getLogger(__name__)
 
 
 async def _oauth_home(_request: web.Request) -> web.Response:
+    """Health-check endpoint for the built-in OAuth callback server."""
     return web.Response(text="API is working fine")
 
 

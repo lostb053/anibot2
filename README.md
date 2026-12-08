@@ -119,7 +119,7 @@ python -m anibot
 | `TRIGGERS` | Optional | Command prefixes (default: `/ !`) |
 | `PREFERRED_LANGUAGE` | Optional | Target translation language code |
 | `USER_SESSION` | Optional | Pyrogram user session string for preview cache |
-| `WEBAPP_URL` | Optional | Public HTTPS URL of the Mini App (default: the host of your own `ANILIST_REDIRECT_URL` + `/app`) |
+| `WEBAPP_URL` | Optional | Public HTTPS URL of the Mini App (default: the host of your own `ANILIST_REDIRECT_URL` + `/app`). With the PIN default there is no host to derive, so set it to your server's `https://…/app` to enable `/app` |
 | `PORT` | Optional | Built-in OAuth HTTP server port (default: `5000`) |
 
 ## Testing

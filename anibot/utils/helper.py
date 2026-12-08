@@ -394,11 +394,13 @@ def control_user(func):
         reply_msg = (
             message.reply_to_message if func.__name__ == "reverse_search_cmd" else None
         )
+        # /code carries an AniList authorization code: keep it out of error reports.
+        secret_cmd = raw_cmd == "code"
         await _execute_with_retry(
             lambda: func(client, message),
-            f"Message:\n{msg_text}",
+            "Message:\n/code [redacted]" if secret_cmd else f"Message:\n{msg_text}",
             "COMMAND",
-            msg=message,
+            msg=None if secret_cmd else message,
             replied=reply_msg,
         )
         if raw_cmd in ("disable", "enable"):

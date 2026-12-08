@@ -86,7 +86,9 @@ def _default_webapp_url() -> str:
         return configured
     redirect = os.environ.get("ANILIST_REDIRECT_URL", "").strip()
     match = re.match(r"^(https://[^/]+)", redirect)
-    return f"{match.group(1)}/app" if match else ""
+    if not match or match.group(1) == "https://anilist.co":
+        return ""  # the PIN page is AniList's host, not ours
+    return f"{match.group(1)}/app"
 
 
 WEBAPP_URL = _default_webapp_url()

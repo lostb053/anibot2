@@ -365,6 +365,17 @@ class TestCoreRuntimeConfig(unittest.TestCase):
         _, triggers, redirect = self._reload_anibot(TRIGGERS="", ANILIST_REDIRECT_URL="")
         self.assertEqual(triggers, ["/", "!"])
         self.assertEqual(redirect, "https://anilist.co/api/v2/oauth/pin")
+        self.assertEqual(self._reload_anibot(ANILIST_REDIRECT_URL="https://me.example/anilist")[2],
+                         "https://me.example/anilist")
+
+    def test_webapp_url_never_derives_from_the_pin_page(self):
+        import anibot
+
+        with mock.patch.dict(os.environ, {"WEBAPP_URL": ""}):
+            for redirect, expected in (("", ""), ("https://anilist.co/api/v2/oauth/pin", ""),
+                                       ("https://me.example/anilist", "https://me.example/app")):
+                with self.subTest(redirect=redirect), mock.patch.dict(os.environ, {"ANILIST_REDIRECT_URL": redirect}):
+                    self.assertEqual(anibot._default_webapp_url(), expected)
 
     def test_invalid_integer_env_raises_clear_error(self):
         import anibot
@@ -855,6 +866,18 @@ class TestOAuthCodeExchange(unittest.TestCase):
                     self.message.reply_text.await_args.args[0],
                     "Please /logout first to connect a different account with /auth",
                 )
+
+    @async_test
+    async def test_auth_cmd_explains_code_step_for_pin_redirect(self):
+        self.message.chat.id = 4242
+        for redirect, mentions_code in (("https://anilist.co/api/v2/oauth/pin", True), ("https://me.example/anilist", False)):
+            self.message.reset_mock()
+            with self.subTest(redirect=redirect), \
+                    mock.patch.object(self.anilist, "ANILIST_REDIRECT_URL", redirect), \
+                    mock.patch.object(self.anilist, "_is_user_authorized", mock.AsyncMock(return_value=False)), \
+                    mock.patch.object(self.anilist, "create_oauth_state", mock.AsyncMock(return_value="st")):
+                await self.anilist.auth_link_cmd.__wrapped__(None, self.message)
+                self.assertEqual("/code" in self.message.reply_text.await_args.kwargs["text"], mentions_code)
 
     @async_test
     async def test_manual_code_rejects_callback_code_of_another_user(self):

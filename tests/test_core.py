@@ -1336,6 +1336,21 @@ class TestDataParserAsync(unittest.TestCase):
         self.assertIn('<a href="https://t.me/bot?start=anime_3">[Oshi no Ko]</a>\n', text)
         self.assertNotIn("anime_2", text)
 
+    def test_get_scheduled_partial_failure_is_flagged_and_not_cached(self):
+        self.dp._SCHEDULE_CACHE.clear()
+        first = {"data": {"Page": {"pageInfo": {"hasNextPage": True}, "airingSchedules": [
+            {"airingAt": 1796912700, "episode": 2, "media": {"id": 7, "title": {"romaji": "Ok"}}},
+        ]}}}
+        down = {"errors": [{"message": "AniList API is temporarily unreachable."}]}
+        query = mock.AsyncMock(side_effect=[first, down, first, down])
+        with mock.patch.object(self.dp, "_query_anilist", query), \
+                mock.patch.object(self.dp, "_bot_username", return_value=""):
+            text, _ = _drive(self.dp.get_scheduled(4))
+            _drive(self.dp.get_scheduled(4))
+        self.assertIn('<a href="https://anilist.co/anime/7">Ok</a> · Ep 2', text)
+        self.assertIn("may be incomplete", text)
+        self.assertEqual(query.await_count, 4)  # nothing cached, so the second call refetched
+
     def test_get_scheduled_trims_whole_lines(self):
         self.dp._SCHEDULE_CACHE.clear()
         items = [

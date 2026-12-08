@@ -2483,11 +2483,15 @@ async def get_scheduled(day_index: int = 9) -> tuple[str, int]:
 
     day_start = int(datetime(day.year, day.month, day.day, tzinfo=timezone.utc).timestamp())
     schedules: list[Any] = []
+    error: str | None = None
     for page in range(1, _SCHEDULE_MAX_PAGES + 1):
         response = await _query_anilist(
             AIRING_SCHEDULE_QUERY,
             {"start": day_start - 1, "end": day_start + 86400, "page": page},
         )
+        error = _extract_error_message(response)
+        if error:
+            break  # keep what earlier pages returned, but don't cache a partial day
         page_data = (response.get("data") or {}).get("Page") or {}
         schedules.extend(page_data.get("airingSchedules") or [])
         if not (page_data.get("pageInfo") or {}).get("hasNextPage"):
@@ -2514,7 +2518,6 @@ async def get_scheduled(day_index: int = 9) -> tuple[str, int]:
         )
 
     if not lines:
-        error = _extract_error_message(response)
         if error:
             return f"{heading}Couldn't load the schedule: {html.escape(error)}\n", weekday_idx
         return f"{heading}No episodes scheduled.\n", weekday_idx
@@ -2528,12 +2531,15 @@ async def get_scheduled(day_index: int = 9) -> tuple[str, int]:
         budget -= len(line) + 1
     if len(kept) < len(lines):
         kept.append(f"…and {len(lines) - len(kept)} more")
+    if error:
+        kept.append("<i>AniList stopped responding, so this list may be incomplete.</i>")
     result_text = heading + "\n".join(kept) + "\n"
-    _SCHEDULE_CACHE[day.toordinal()] = (
-        result_text,
-        now + _SCHEDULE_CACHE_TTL_SECONDS,
-        _query_anilist,
-    )
+    if not error:
+        _SCHEDULE_CACHE[day.toordinal()] = (
+            result_text,
+            now + _SCHEDULE_CACHE_TTL_SECONDS,
+            _query_anilist,
+        )
     return result_text, weekday_idx
 
 

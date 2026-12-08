@@ -1,0 +1,79 @@
+{
+    "name": "Ani-Info",
+    "description": "Telegram anime and manga info provider bot",
+    "keywords": [
+        "Kurigram",
+        "Telegram",
+        "Bot",
+        "Anime"
+    ],
+    "repository": "https://github.com/lostb053/anibot",
+    "website": "https://github.com/lostb053/anibot",
+    "success_url": "https://t.me/lostb053",
+    "env": {
+        "API_ID": {
+            "description": "Telegram API ID from https://my.telegram.org"
+        },
+        "API_HASH": {
+            "description": "Telegram API Hash from https://my.telegram.org"
+        },
+        "BOT_TOKEN": {
+            "description": "Bot token from https://t.me/BotFather (enable Inline Mode if needed)"
+        },
+        "DATABASE_URL": {
+            "description": "MongoDB connection URI from https://cloud.mongodb.com/ (guide: https://www.mongodb.com/docs/atlas/getting-started/)"
+        },
+        "LOG_CHANNEL_ID": {
+            "description": "Private Telegram log channel ID (e.g. -1001234567890); add your bot as admin to this channel"
+        },
+        "OWNER_ID": {
+            "description": "Owner Telegram user ID(s), space-separated (e.g. 123456789)"
+        },
+        "BOT_NAME": {
+            "description": "Your bot username with @ (e.g. @hanabi_robot), recommended for deep links and group commands",
+            "required": false
+        },
+        "ANILIST_CLIENT": {
+            "description": "Optional AniList OAuth client ID from https://anilist.co/settings/developer",
+            "required": false
+        },
+        "ANILIST_SECRET": {
+            "description": "Optional AniList OAuth client secret from https://anilist.co/settings/developer",
+            "required": false
+        },
+        "ANILIST_REDIRECT_URL": {
+            "description": "Optional AniList OAuth redirect URL (defaults to https://hanabi.invalid.gq/auth)",
+            "required": false
+        },
+        "SAUCENAO_API_KEY": {
+            "description": "Optional API key from https://saucenao.com/ for /sauce reverse image search",
+            "required": false
+        },
+        "TRIGGERS": {
+            "description": "Space-separated command prefixes (defaults to '/ !')",
+            "required": false
+        },
+        "PREFERRED_LANGUAGE": {
+            "description": "Optional ISO language code for translated descriptions (e.g. 'es' or 'ja')",
+            "required": false
+        },
+        "USER_SESSION": {
+            "description": "Optional Kurigram/Pyrogram user session string for refreshing @webpagebot image previews",
+            "required": false
+        }
+    },
+    "buildpacks": [
+        {
+            "url": "https://github.com/jonathanong/heroku-buildpack-ffmpeg-latest.git"
+        },
+        {
+            "url": "heroku/python"
+        }
+    ],
+    "formation": {
+        "worker": {
+            "quantity": 1,
+            "size": "eco"
+        }
+    }
+}

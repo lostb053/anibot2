@@ -1,0 +1,443 @@
+"""Reverse anime scene search plugin powered by trace.moe."""
+
+# Originally adapted from @DeletedUser420's Userge-Plugins repo
+# (originally authored by Phyco-Ninja, https://github.com/Phyco-Ninja).
+
+import asyncio
+from contextlib import suppress
+import os
+import random
+from traceback import format_exc
+
+import aiohttp
+from pyrogram import Client, filters
+from pyrogram.errors import (
+    MessageNotModified,
+    RPCError,
+    WebpageCurlFailed,
+    WebpageMediaEmpty,
+)
+from pyrogram.types import (
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    InputMediaPhoto,
+    InputMediaVideo,
+    Message,
+)
+import tracemoepy
+from tracemoepy.errors import ServerError
+
+from .. import BOT_NAME, DOWN_PATH, TRIGGERS as trg, anibot, get_session
+from ..utils.data_parser import check_if_adult
+from ..utils.db import get_collection
+from ..utils.helper import (
+    BoundedDict,
+    cache_get,
+    cache_set,
+    check_user,
+    clog,
+    control_user,
+    extract_user_id,
+    media_to_image,
+    rand_key,
+    take_screen_shot,
+)
+from .anilist import failed_pic, no_pic
+
+SFW_GRPS = get_collection("SFW_GROUPS")
+DC = get_collection("DISABLED_CMDS")
+
+TRACE_MOE: BoundedDict = BoundedDict(maxsize=300)
+
+_REVERSE_FILTER = filters.command(["reverse", f"reverse{BOT_NAME}"], prefixes=trg)
+
+
+def _extract_entry_details(entry: dict) -> tuple[str, int | None, str | None, bool | None]:
+    """Return (caption, anilist_id, preview_video_url, inline_is_adult) from a trace.moe result."""
+    anilist_info = entry.get("anilist")
+    anilist_id: int | None = None
+    inline_adult: bool | None = None
+
+    if isinstance(anilist_info, dict):
+        anilist_id = anilist_info.get("id")
+        titles = anilist_info.get("title") or {}
+        primary_title = (
+            titles.get("english")
+            or titles.get("romaji")
+            or titles.get("native")
+            or "Unknown"
+        )
+        native_title = titles.get("native")
+        title_line = (
+            f"{primary_title} (`{native_title}`)"
+            if native_title and native_title != primary_title
+            else f"{primary_title}"
+        )
+        if isinstance(anilist_info.get("isAdult"), bool):
+            inline_adult = anilist_info["isAdult"]
+    else:
+        if isinstance(anilist_info, int):
+            anilist_id = anilist_info
+        title_line = str(entry.get("filename") or "Unknown")
+
+    try:
+        similarity_str = f"{float(entry.get('similarity', 0)) * 100:.2f}"
+    except (TypeError, ValueError):
+        similarity_str = "0.00"
+
+    episode = entry.get("episode")
+    episode_str = str(episode) if episode is not None else "?"
+    id_str = str(anilist_id) if anilist_id is not None else "N/A"
+
+    caption = (
+        f"**Title**: {title_line}\n"
+        f"**Anilist ID:** `{id_str}`\n"
+        f"**Similarity**: `{similarity_str}`\n"
+        f"**Episode**: `{episode_str}`"
+    )
+    return caption, anilist_id, entry.get("video"), inline_adult
+
+
+async def _is_blocked_nsfw(
+    chat_id: int, anilist_id: int | None, inline_adult: bool | None
+) -> bool:
+    """Return True if the chat enforces SFW mode and the matched anime is 18+."""
+    if not await SFW_GRPS.find_one({"_id": int(chat_id)}):
+        return False
+    if inline_adult is not None:
+        return inline_adult
+    if anilist_id is None:
+        return False
+    try:
+        return await check_if_adult(int(anilist_id)) == "True"
+    except Exception:
+        return False
+
+
+_FRAME_ORDINALS = ("1st Frame", "2nd Frame", "3rd Frame", "4th Frame", "5th Frame", "6th Frame")
+
+
+async def _probe_duration(video_path: str) -> float:
+    """Return video duration in seconds via ffprobe, or 0.0 on failure."""
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "ffprobe",
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+            video_path,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, _ = await proc.communicate()
+        return max(0.0, float(stdout.decode().strip() or 0.0))
+    except (OSError, ValueError):
+        return 0.0
+
+
+async def _extract_frames(
+    client: Client, message: Message, status_msg: Message, replied: Message
+) -> list[str]:
+    """Extract 0/20/40/60/80/100% frames for videos/GIFs, or 1 image for static media."""
+    is_video_media = bool(
+        replied.video
+        or replied.animation
+        or (replied.sticker and getattr(replied.sticker, "is_video", False))
+    )
+    if not is_video_media:
+        single = await media_to_image(client, message, status_msg, replied)
+        return [single] if single else []
+
+    os.makedirs(DOWN_PATH, exist_ok=True)
+    downloaded = await client.download_media(
+        replied, file_name=os.path.join(DOWN_PATH, f"{rand_key()}_{replied.id}")
+    )
+    if not downloaded or not os.path.exists(downloaded):
+        return []
+
+    frames: list[str] = []
+    try:
+        dur = await _probe_duration(downloaded)
+        if dur > 1.0:
+            raw_stamps = [0.0, 0.2 * dur, 0.4 * dur, 0.6 * dur, 0.8 * dur, max(0.0, dur - 0.1)]
+            timestamps = list(dict.fromkeys(round(t, 2) for t in raw_stamps))
+        else:
+            timestamps = [0.0]
+
+        for ts in timestamps:
+            out_jpg = os.path.join(DOWN_PATH, f"{rand_key()}.jpg")
+            await take_screen_shot(downloaded, ts, out_jpg)
+            if os.path.exists(out_jpg) and os.path.getsize(out_jpg) > 0:
+                frames.append(out_jpg)
+            elif os.path.exists(out_jpg):
+                with suppress(OSError):
+                    os.remove(out_jpg)
+    finally:
+        if os.path.exists(downloaded):
+            with suppress(OSError):
+                os.remove(downloaded)
+    return frames
+
+
+def _build_trace_buttons(
+    anilist_id: int | None,
+    is_nsfw_blocked: bool,
+    page_idx: int,
+    total_results: int,
+    cache_key: str,
+    user_id: int | str,
+    frame_idx: int = 0,
+    total_frames: int = 1,
+) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = []
+    if not is_nsfw_blocked and anilist_id is not None:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    "More Info",
+                    url=f"https://anilist.co/anime/{anilist_id}",
+                )
+            ]
+        )
+
+    nav_row: list[InlineKeyboardButton] = []
+    if page_idx > 0:
+        nav_row.append(
+            InlineKeyboardButton(
+                "Back",
+                callback_data=f"tracech_{page_idx - 1}_{frame_idx}_{cache_key}_{user_id}",
+            )
+        )
+    if page_idx + 1 < total_results:
+        nav_row.append(
+            InlineKeyboardButton(
+                "Next",
+                callback_data=f"tracech_{page_idx + 1}_{frame_idx}_{cache_key}_{user_id}",
+            )
+        )
+    if nav_row:
+        rows.append(nav_row)
+
+    if total_frames > 1:
+        frame_row: list[InlineKeyboardButton] = []
+        if frame_idx > 0:
+            frame_row.append(
+                InlineKeyboardButton(
+                    "Prev Frame",
+                    callback_data=f"tracech_0_{frame_idx - 1}_{cache_key}_{user_id}",
+                )
+            )
+        if frame_idx + 1 < total_frames:
+            frame_row.append(
+                InlineKeyboardButton(
+                    "Next Frame",
+                    callback_data=f"tracech_0_{frame_idx + 1}_{cache_key}_{user_id}",
+                )
+            )
+        if frame_row:
+            rows.append(frame_row)
+    return InlineKeyboardMarkup(rows)
+
+
+@anibot.on_message(_REVERSE_FILTER)
+@anibot.on_edited_message(_REVERSE_FILTER)
+@control_user
+async def trace_bek(client: Client, message: Message):
+    """Reverse search anime clips, GIFs, stickers, or screenshots via trace.moe."""
+    chat_id = message.chat.id
+    user_id = extract_user_id(message)
+    disabled_doc = await DC.find_one({"_id": chat_id})
+    if disabled_doc is not None and "reverse" in disabled_doc.get("cmd_list", "").split():
+        return
+
+    status_msg = await message.reply_text("Reverse searching the given media")
+    replied = message.reply_to_message
+    if not replied:
+        await status_msg.edit_text("Reply to some media !")
+        await asyncio.sleep(5)
+        with suppress(RPCError):
+            await status_msg.delete()
+        return
+
+    frame_paths: list[str] = []
+    frames_results: list[list[dict]] = []
+    try:
+        frame_paths = await _extract_frames(client, message, status_msg, replied)
+        if not frame_paths:
+            return
+
+        session = await get_session()
+        tracemoe = tracemoepy.AsyncTrace(session=session)
+        try:
+            for frame_path in frame_paths:
+                try:
+                    search_data = await tracemoe.search(frame_path, upload_file=True)
+                except ServerError:
+                    search_data = await tracemoe.search(frame_path, upload_file=True)
+                res = (search_data or {}).get("result") or []
+                if res:
+                    frames_results.append(res)
+        except ServerError:
+            await status_msg.edit_text("Couldn't parse results!!!")
+            return
+        except (aiohttp.ClientError, asyncio.TimeoutError):
+            await status_msg.edit_text(
+                "Request to trace.moe timed out.\n\n"
+                "Trying again in 2-3 minutes might just fix this."
+            )
+            return
+        except Exception:
+            trace_str = format_exc()
+            err_lines = [ln for ln in trace_str.splitlines() if ln.strip()]
+            summary_line = err_lines[-1] if err_lines else "Reverse search failed"
+            await status_msg.edit_text(
+                f"{summary_line}\n\nTrying again in 2-3 minutes might just fix this"
+            )
+            await clog("ANIBOT", trace_str, "TRACEMOE", replied=replied)
+            return
+    finally:
+        for fp in frame_paths:
+            if fp and os.path.exists(fp):
+                with suppress(OSError):
+                    os.remove(fp)
+
+    if not frames_results:
+        await status_msg.edit_text("No matching anime scene found!!!")
+        return
+
+    results = frames_results[0]
+    first_entry = results[0]
+    caption, anilist_id, preview_url, inline_adult = _extract_entry_details(first_entry)
+    if len(frames_results) > 1:
+        caption = f"**{_FRAME_ORDINALS[0]}**\n\n{caption}"
+    is_nsfw_blocked = await _is_blocked_nsfw(chat_id, anilist_id, inline_adult)
+
+    cache_key = rand_key()
+    TRACE_MOE[cache_key] = frames_results
+    await cache_set(f"tracemoe:{cache_key}", frames_results)
+
+    markup = _build_trace_buttons(
+        anilist_id=anilist_id,
+        is_nsfw_blocked=is_nsfw_blocked,
+        page_idx=0,
+        total_results=len(results),
+        cache_key=cache_key,
+        user_id=user_id,
+        frame_idx=0,
+        total_frames=len(frames_results),
+    )
+
+    try:
+        if is_nsfw_blocked:
+            await message.reply_photo(
+                random.choice(no_pic),
+                caption="The results seems to be 18+ and not allowed in this group",
+                reply_markup=markup,
+            )
+        elif preview_url:
+            try:
+                await message.reply_video(
+                    preview_url, caption=caption, reply_markup=markup
+                )
+            except (WebpageMediaEmpty, WebpageCurlFailed):
+                await message.reply_photo(
+                    failed_pic, caption=caption, reply_markup=markup
+                )
+        else:
+            await message.reply_text(caption, reply_markup=markup)
+    except Exception:
+        trace_str = format_exc()
+        err_lines = [ln for ln in trace_str.splitlines() if ln.strip()]
+        summary_line = err_lines[-1] if err_lines else "Failed to send result"
+        await status_msg.edit_text(
+            f"{summary_line}\n\nTrying again in 2-3 minutes might just fix this"
+        )
+        await clog("ANIBOT", trace_str, "TRACEMOE", replied=replied)
+        return
+
+    with suppress(RPCError):
+        await status_msg.delete()
+
+
+@anibot.on_callback_query(filters.regex(pattern=r"^tracech_(.*)"))
+@check_user
+async def tracemoe_btn(client: Client, cq: CallbackQuery):
+    """Paginate through cached trace.moe search matches."""
+    parts = (cq.data or "").split("_")
+    if len(parts) < 4:
+        return await cq.answer("Invalid callback data.", show_alert=True)
+
+    if len(parts) >= 5:
+        _, page_str, frame_str, cache_key, user_id = parts[0], parts[1], parts[2], parts[3], parts[-1]
+    else:
+        _, page_str, cache_key, user_id = parts[0], parts[1], parts[2], parts[-1]
+        frame_str = "0"
+
+    cached = TRACE_MOE.get(cache_key)
+    if not cached:
+        cached = await cache_get(f"tracemoe:{cache_key}")
+        if cached:
+            TRACE_MOE[cache_key] = cached
+    if not cached:
+        return await cq.answer(
+            "Query Expired!!!\nCreate new one", show_alert=True
+        )
+
+    frames_results = cached if isinstance(cached, list) else [(cached.get("result") or [])]
+    try:
+        page_idx = int(page_str)
+        frame_idx = int(frame_str)
+    except ValueError:
+        return await cq.answer("Invalid page.", show_alert=True)
+
+    if not (0 <= frame_idx < len(frames_results)):
+        return await cq.answer("No more frames available.", show_alert=True)
+    results = frames_results[frame_idx]
+    if not (0 <= page_idx < len(results)):
+        return await cq.answer("No more results available.", show_alert=True)
+
+    entry = results[page_idx]
+    caption, anilist_id, preview_url, inline_adult = _extract_entry_details(entry)
+    if len(frames_results) > 1:
+        label = _FRAME_ORDINALS[frame_idx] if frame_idx < len(_FRAME_ORDINALS) else f"Frame {frame_idx + 1}"
+        caption = f"**{label}**\n\n{caption}"
+    chat_id = cq.message.chat.id if cq.message and cq.message.chat else 0
+    is_nsfw_blocked = await _is_blocked_nsfw(chat_id, anilist_id, inline_adult)
+
+    markup = _build_trace_buttons(
+        anilist_id=anilist_id,
+        is_nsfw_blocked=is_nsfw_blocked,
+        page_idx=page_idx,
+        total_results=len(results),
+        cache_key=cache_key,
+        user_id=user_id,
+        frame_idx=frame_idx,
+        total_frames=len(frames_results),
+    )
+
+    if is_nsfw_blocked:
+        media_item = InputMediaPhoto(
+            random.choice(no_pic),
+            caption="The results seems to be 18+ and not allowed in this group",
+        )
+    elif preview_url:
+        media_item = InputMediaVideo(preview_url, caption=caption)
+    else:
+        media_item = InputMediaPhoto(failed_pic, caption=caption)
+
+    try:
+        await cq.edit_message_media(media_item, reply_markup=markup)
+    except (WebpageMediaEmpty, WebpageCurlFailed):
+        with suppress(MessageNotModified):
+            await cq.edit_message_media(
+                InputMediaPhoto(failed_pic, caption=caption),
+                reply_markup=markup,
+            )
+    except MessageNotModified:
+        pass
+
+    await cq.answer()

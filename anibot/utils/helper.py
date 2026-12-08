@@ -1,0 +1,1173 @@
+import asyncio
+import json
+import logging
+import os
+import shlex
+from collections import OrderedDict, deque
+from datetime import datetime, timezone
+from functools import wraps
+from io import BytesIO
+from os.path import basename
+from time import monotonic, time
+from traceback import format_exc
+from typing import Any, Callable, Optional, Tuple
+from uuid import uuid4
+
+from aiohttp import ContentTypeError
+from apscheduler.schedulers.asyncio import AsyncIOScheduler
+from pyrogram.enums import ChatType
+from pyrogram.errors import FloodWait, MessageNotModified
+from pyrogram.types import (
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+)
+
+from .. import (
+    DOWN_PATH,
+    LOG_CHANNEL_ID,
+    OWNER,
+    TRIGGERS,
+    anibot,
+    get_session,
+    has_user,
+    user,
+)
+from ..utils.db import get_collection
+
+logger = logging.getLogger(__name__)
+_user_client = user
+
+AUTH_USERS = get_collection("AUTH_USERS")
+IGNORE = get_collection("IGNORED_USERS")
+DISABLED_CMDS = get_collection("DISABLED_CMDS")
+PIC_DB = get_collection("PIC_DB")
+GROUPS = get_collection("GROUPS")
+CC = get_collection("CONNECTED_CHANNELS")
+QUERY_CACHE = get_collection("QUERY_CACHE")
+
+_MAX_TG_TEXT_LEN = 4096
+_MAX_CALLBACK_BYTES = 64
+_GUARD_CACHE_TTL = 60.0
+
+
+async def cache_set(key: str, value: Any) -> None:
+    """Persist callback query state to MongoDB (24h TTL) so buttons survive restarts."""
+    await QUERY_CACHE.update_one(
+        {"_id": key},
+        {"$set": {"value": value, "created_at": datetime.now(timezone.utc)}},
+        upsert=True,
+    )
+
+
+async def cache_get(key: str) -> Any:
+    """Fetch persisted callback query state from MongoDB if evicted from RAM."""
+    doc = await QUERY_CACHE.find_one({"_id": key})
+    return doc.get("value") if doc else None
+
+
+class BoundedDict(OrderedDict):
+    """In-memory LRU-bounded dict to prevent unbounded RAM growth."""
+
+    def __init__(self, maxsize: int = 500):
+        if maxsize <= 0:
+            raise ValueError("maxsize must be positive")
+        super().__init__()
+        self.maxsize = maxsize
+
+    def __getitem__(self, key):
+        value = super().__getitem__(key)
+        self.move_to_end(key)
+        return value
+
+    def get(self, key, default=None):
+        if key in self:
+            return self[key]
+        return default
+
+    def __setitem__(self, key, value):
+        if key in self:
+            self.move_to_end(key)
+        super().__setitem__(key, value)
+        while len(self) > self.maxsize:
+            self.popitem(last=False)
+
+
+USER_JSON: BoundedDict = BoundedDict(maxsize=2000)
+USER_WC: BoundedDict = BoundedDict(maxsize=2000)
+_IGNORED_TTL_CACHE: BoundedDict = BoundedDict(maxsize=2000)
+_DISABLED_CMDS_TTL_CACHE: BoundedDict = BoundedDict(maxsize=2000)
+
+
+async def is_user_ignored(user_id: int) -> bool:
+    """Check whether user_id is in IGNORED_USERS with a 60s in-memory TTL cache."""
+    now = monotonic()
+    cached = _IGNORED_TTL_CACHE.get(user_id)
+    if cached is not None and now < cached[1]:
+        return cached[0]
+    ignored = (await IGNORE.find_one({"_id": user_id})) is not None
+    _IGNORED_TTL_CACHE[user_id] = (ignored, now + _GUARD_CACHE_TTL)
+    return ignored
+
+
+def invalidate_ignored_user_cache(user_id: Optional[int] = None) -> None:
+    """Invalidate cached IGNORED_USERS state for one user (or all users if None)."""
+    if user_id is None:
+        _IGNORED_TTL_CACHE.clear()
+    else:
+        _IGNORED_TTL_CACHE.pop(user_id, None)
+
+
+async def get_disabled_cmds(chat_id: int) -> frozenset[str]:
+    """Fetch disabled commands for chat_id with a 60s in-memory TTL cache."""
+    now = monotonic()
+    cached = _DISABLED_CMDS_TTL_CACHE.get(chat_id)
+    if cached is not None and now < cached[1]:
+        return cached[0]
+    doc = await DISABLED_CMDS.find_one({"_id": chat_id})
+    raw_list = (doc.get("cmd_list") or "") if doc else ""
+    cmds = frozenset(raw_list.split())
+    _DISABLED_CMDS_TTL_CACHE[chat_id] = (cmds, now + _GUARD_CACHE_TTL)
+    return cmds
+
+
+async def is_cmd_disabled(chat_id: int, cmd_name: str) -> bool:
+    """Return True if cmd_name is disabled in chat_id (60s TTL cached)."""
+    if not cmd_name:
+        return False
+    return cmd_name.lower() in await get_disabled_cmds(chat_id)
+
+
+def invalidate_disabled_cmds_cache(chat_id: Optional[int] = None) -> None:
+    """Invalidate cached DISABLED_CMDS set for one chat (or all chats if None)."""
+    if chat_id is None:
+        _DISABLED_CMDS_TTL_CACHE.clear()
+    else:
+        _DISABLED_CMDS_TTL_CACHE.pop(chat_id, None)
+
+
+def _extract_raw_cmd(text: str) -> str:
+    """Extract lowercase command name from message text if prefixed by TRIGGERS."""
+    stripped = text.lstrip()
+    if not stripped:
+        return ""
+    for prefix in sorted(TRIGGERS, key=len, reverse=True):
+        if stripped.startswith(prefix):
+            remainder = stripped[len(prefix):]
+            if not remainder or remainder[0].isspace():
+                return ""
+            token = remainder.split(None, 1)[0]
+            return token.split("@", 1)[0].lower()
+    return ""
+
+
+def get_thread_id(message: Optional[Message]) -> Optional[int]:
+    """Return forum topic thread ID only if the message belongs to a forum topic."""
+    if message is None:
+        return None
+    if getattr(message, "is_topic_message", False):
+        return getattr(message, "message_thread_id", None)
+    return None
+
+
+###### credits to @deleteduser420 on tg, code from USERGE-X ######
+
+
+def rand_key() -> str:
+    """Return a short collision-resistant hex key safe for 64-byte callback_data."""
+    return uuid4().hex[:6]
+
+
+def _flood_wait_seconds(exc: FloodWait) -> int:
+    return int(getattr(exc, "value", getattr(exc, "x", 5))) + 1
+
+
+def _checked_cb(callback_data: str) -> str:
+    """Warn if callback_data exceeds Telegram's 64-byte limit."""
+    byte_len = len(callback_data.encode("utf-8"))
+    if byte_len > _MAX_CALLBACK_BYTES:
+        logger.warning(
+            "callback_data exceeds %d bytes (%d bytes): %s",
+            _MAX_CALLBACK_BYTES,
+            byte_len,
+            callback_data,
+        )
+    return callback_data
+
+
+async def _record_spam_and_check_ban(user_id: int) -> Optional[str]:
+    """Track timestamps in a 10s sliding window; return 'ban' at >=10 events or 'warn' at 7."""
+    now = time()
+    history = USER_JSON.get(user_id)
+    if not isinstance(history, deque):
+        history = deque()
+    while history and now - history[0] > 10.0:
+        history.popleft()
+    history.append(now)
+    USER_JSON[user_id] = history
+    count = len(history)
+    if count >= 10:
+        await IGNORE.update_one(
+            {"_id": user_id},
+            {"$setOnInsert": {"_id": user_id}},
+            upsert=True,
+        )
+        _IGNORED_TTL_CACHE[user_id] = (True, monotonic() + _GUARD_CACHE_TTL)
+        await clog("ANIBOT", f"UserID: {user_id}", "BAN")
+        return "ban"
+    if count == 7:
+        await clog("ANIBOT", f"UserID: {user_id}", "SPAM")
+        return "warn"
+    return None
+
+
+async def _safe_delete(message: Optional[Message]) -> None:
+    if message is None:
+        return
+    try:
+        await message.delete()
+    except Exception:
+        pass
+
+
+async def _execute_with_retry(
+    call: Callable[[], Any],
+    error_header: str,
+    log_tag: str,
+    msg: Optional[Message] = None,
+    cq: Optional[CallbackQuery] = None,
+    replied: Optional[Message] = None,
+) -> None:
+    """Execute a message or callback handler with FloodWait retry and safe error logging."""
+    for attempt in range(2):
+        try:
+            await call()
+            return
+        except FloodWait as exc:
+            if attempt == 0:
+                await asyncio.sleep(_flood_wait_seconds(exc))
+            else:
+                return
+        except MessageNotModified:
+            return
+        except Exception:
+            tb = format_exc()
+            try:
+                await clog(
+                    "ANIBOT",
+                    f"{error_header}\n\n```{tb}```",
+                    log_tag,
+                    msg=msg,
+                    cq=cq,
+                    replied=replied,
+                )
+            except Exception:
+                try:
+                    await clog("ANIBOT", tb, "FAILURE", msg=msg, cq=cq)
+                except Exception:
+                    logger.exception("Failed to send error report to LOG_CHANNEL_ID")
+            return
+
+
+def control_user(func):
+    @wraps(func)
+    async def wrapper(client, message: Message):
+        if getattr(message, "chat", None) is None:
+            return
+        chat_id = message.chat.id
+        chat_type = message.chat.type
+        if chat_type in (ChatType.SUPERGROUP, ChatType.GROUP) and not (
+            await GROUPS.find_one({"_id": chat_id})
+        ):
+            chat_title = getattr(message.chat, "username", None) or getattr(
+                message.chat, "title", None
+            )
+            upsert_res = await GROUPS.update_one(
+                {"_id": chat_id},
+                {"$setOnInsert": {"grp": chat_title}},
+                upsert=True,
+            )
+            if upsert_res.upserted_id is not None:
+                await clog(
+                    "ANIBOT",
+                    f"Bot added to a new group\n\n{chat_title}\nID: `{chat_id}`",
+                    "NEW_GROUP",
+                )
+        user_id = extract_user_id(message)
+        if await is_user_ignored(user_id):
+            return
+        msg_text = message.text or message.caption or ""
+        raw_cmd = _extract_raw_cmd(msg_text)
+        check_cmd = "connect" if raw_cmd == "disconnect" else raw_cmd
+        if (
+            check_cmd
+            and chat_type != ChatType.PRIVATE
+            and await is_cmd_disabled(chat_id, check_cmd)
+        ):
+            return
+        if user_id not in OWNER:
+            spam_state = await _record_spam_and_check_ban(user_id)
+            if spam_state == "warn":
+                try:
+                    await message.reply_text(
+                        "Stop spamming bot!!!\nElse you will be blacklisted"
+                    )
+                except Exception:
+                    pass
+            elif spam_state == "ban":
+                try:
+                    await message.reply_text(
+                        "You have been exempted from using this bot "
+                        "now due to spamming (10+ actions in 10s)!!!"
+                        "\nTo remove restriction plead to "
+                        "@hanabi_support"
+                    )
+                except Exception:
+                    pass
+                return
+        reply_msg = message.reply_to_message if func.__name__ == "trace_bek" else None
+        await _execute_with_retry(
+            lambda: func(client, message),
+            f"Message:\n{msg_text}",
+            "COMMAND",
+            msg=message,
+            replied=reply_msg,
+        )
+        if raw_cmd in ("disable", "enable"):
+            invalidate_disabled_cmds_cache(chat_id)
+        elif raw_cmd == "dbcleanup":
+            invalidate_disabled_cmds_cache(None)
+        elif raw_cmd in ("mute", "unmute"):
+            invalidate_ignored_user_cache(None)
+
+    return wrapper
+
+
+async def _run_callback(
+    func, c_q: CallbackQuery, log_tag: str, client=None
+) -> None:
+    active_client = client if client is not None else anibot
+    reply_msg = (
+        c_q.message.reply_to_message
+        if func.__name__ == "tracemoe_btn" and c_q.message
+        else None
+    )
+    await _execute_with_retry(
+        lambda: func(active_client, c_q),
+        f"Callback:\n{c_q.data or ''}",
+        log_tag,
+        cq=c_q,
+        replied=reply_msg,
+    )
+
+
+def check_user(func):
+    @wraps(func)
+    async def wrapper(client, c_q: CallbackQuery):
+        if not c_q.from_user:
+            return
+        user_id = c_q.from_user.id
+        if await is_user_ignored(user_id):
+            return
+        owner_token = (c_q.data or "").rsplit("_", 1)[-1]
+        is_channel_query = owner_token.startswith("-100")
+        is_numeric_token = bool(owner_token) and owner_token.removeprefix("-").isdigit()
+        is_owner = user_id in OWNER or (is_numeric_token and user_id == int(owner_token))
+        if not is_owner:
+            if not is_channel_query:
+                try:
+                    await c_q.answer("Not your query!!!", show_alert=True)
+                except Exception:
+                    pass
+                return
+            channel_doc = await CC.find_one({"_id": owner_token})
+            if not (channel_doc and channel_doc.get("usr") == user_id):
+                try:
+                    await c_q.answer(
+                        "No one can click buttons on queries made by "
+                        "channels unless connected with /connect!!!",
+                        show_alert=True,
+                    )
+                except Exception:
+                    pass
+                return
+        if user_id not in OWNER:
+            spam_state = await _record_spam_and_check_ban(user_id)
+            if spam_state == "warn":
+                try:
+                    await c_q.answer(
+                        "Stop spamming bot!!!\nElse you will be blacklisted",
+                        show_alert=False,
+                    )
+                except Exception:
+                    pass
+            elif spam_state == "ban":
+                try:
+                    await c_q.answer(
+                        "You have been blacklisted for spamming!",
+                        show_alert=True,
+                    )
+                except Exception:
+                    pass
+                return
+        await _run_callback(
+            func,
+            c_q,
+            "CALLBACK" if is_owner else "CALLBACK_ANON",
+            client=client,
+        )
+
+    return wrapper
+
+
+async def _exec_args(*args: str) -> Tuple[str, str, int, int]:
+    """Execute a subprocess without a shell, returning (stdout, stderr, returncode, pid)."""
+    if not args:
+        return ("", "Empty command", 1, 0)
+    try:
+        process = await asyncio.create_subprocess_exec(
+            *args,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+    except FileNotFoundError:
+        return ("", f"Executable not found: {args[0]}", 127, 0)
+    stdout, stderr = await process.communicate()
+    return (
+        stdout.decode("utf-8", "replace").strip(),
+        stderr.decode("utf-8", "replace").strip(),
+        process.returncode or 0,
+        process.pid,
+    )
+
+
+async def media_to_image(
+    client, message: Message, x: Message, replied: Message
+) -> Optional[str]:
+    media = (
+        replied.photo
+        or replied.sticker
+        or replied.animation
+        or replied.video
+    )
+    if not media:
+        await x.edit_text("Media Type Is Invalid !")
+        await asyncio.sleep(5)
+        await _safe_delete(x)
+        return None
+
+    os.makedirs(DOWN_PATH, exist_ok=True)
+    downloaded = await client.download_media(
+        media,
+        file_name=os.path.join(DOWN_PATH, rand_key()),
+    )
+    if not downloaded or not os.path.exists(downloaded):
+        await x.edit_text("Failed to download media.")
+        await asyncio.sleep(5)
+        await _safe_delete(x)
+        return None
+
+    out_dir = os.path.dirname(downloaded) or DOWN_PATH
+    sticker = replied.sticker
+    sticker_name = ((sticker.file_name or "") if sticker else "").lower()
+    lower_path = downloaded.lower()
+
+    is_tgs = bool(
+        sticker
+        and (
+            getattr(sticker, "is_animated", False)
+            or sticker_name.endswith(".tgs")
+            or lower_path.endswith(".tgs")
+        )
+    )
+    is_video_sticker = bool(
+        sticker
+        and (
+            getattr(sticker, "is_video", False)
+            or sticker_name.endswith(".webm")
+            or lower_path.endswith(".webm")
+        )
+    )
+    is_webp = bool(
+        sticker
+        and (sticker_name.endswith(".webp") or lower_path.endswith(".webp"))
+    )
+
+    if is_tgs:
+        png_file = os.path.join(out_dir, f"{rand_key()}.png")
+        try:
+            await _exec_args(
+                "lottie_convert.py",
+                "--frame",
+                "0",
+                "-if",
+                "lottie",
+                "-of",
+                "png",
+                downloaded,
+                png_file,
+            )
+        finally:
+            if os.path.exists(downloaded):
+                os.remove(downloaded)
+        if not os.path.exists(png_file) or os.path.getsize(png_file) == 0:
+            if os.path.exists(png_file):
+                os.remove(png_file)
+            await x.edit_text("Failed to convert animated sticker to image.")
+            await asyncio.sleep(5)
+            await _safe_delete(x)
+            return None
+        return png_file
+
+    if is_video_sticker or replied.animation or replied.video:
+        await x.edit_text("`Converting Media To Image ...`")
+        jpg_file = os.path.join(out_dir, f"{rand_key()}.jpg")
+        try:
+            await take_screen_shot(downloaded, 0, jpg_file)
+        finally:
+            if os.path.exists(downloaded):
+                os.remove(downloaded)
+        if not os.path.exists(jpg_file) or os.path.getsize(jpg_file) == 0:
+            if os.path.exists(jpg_file):
+                os.remove(jpg_file)
+            await x.edit_text("Failed to extract image frame from media.")
+            await asyncio.sleep(5)
+            await _safe_delete(x)
+            return None
+        return jpg_file
+
+    if is_webp:
+        png_file = os.path.join(out_dir, f"{rand_key()}.png")
+        try:
+            os.replace(downloaded, png_file)
+        except OSError:
+            if os.path.exists(downloaded):
+                os.remove(downloaded)
+            await x.edit_text("```Sticker not found...```")
+            await asyncio.sleep(5)
+            await _safe_delete(x)
+            return None
+        return png_file
+
+    return downloaded
+
+
+async def runcmd(cmd: str) -> Tuple[str, str, int, int]:
+    """Split and execute a command without invoking a shell."""
+    if os.name == "nt":
+        args = [
+            tok[1:-1] if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ('"', "'") else tok
+            for tok in shlex.split(cmd, posix=False)
+        ]
+    else:
+        args = shlex.split(cmd, posix=True)
+    return await _exec_args(*args)
+
+
+async def take_screen_shot(
+    video_file: str, duration: int, path: str = ""
+) -> Optional[str]:
+    """Extract a single frame from a video/animation using ffmpeg."""
+    logger.debug(
+        "Extracting frame from %s at duration=%s",
+        video_file,
+        duration,
+    )
+    os.makedirs(DOWN_PATH, exist_ok=True)
+    thumb_image_path = path or os.path.join(
+        DOWN_PATH, f"{basename(video_file)}.jpg"
+    )
+    _, stderr, returncode, _ = await _exec_args(
+        "ffmpeg",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-ss",
+        str(duration),
+        "-i",
+        video_file,
+        "-vframes",
+        "1",
+        thumb_image_path,
+    )
+    if returncode != 0 and stderr:
+        logger.warning("ffmpeg screenshot error: %s", stderr)
+    if os.path.exists(thumb_image_path) and os.path.getsize(thumb_image_path) > 0:
+        return thumb_image_path
+    if os.path.exists(thumb_image_path):
+        os.remove(thumb_image_path)
+    return None
+
+
+##################################################################
+
+
+def extract_user_id(message: Message) -> int:
+    """Return user ID from message, falling back to sender_chat or chat ID."""
+    if getattr(message, "from_user", None):
+        return message.from_user.id
+    if getattr(message, "sender_chat", None):
+        return message.sender_chat.id
+    return message.chat.id
+
+
+async def resolve_users(message: Message) -> tuple[int, int]:
+    """Return (display_user_id, auth_user_id) resolving connected channels."""
+    if getattr(message, "from_user", None):
+        uid = message.from_user.id
+        return uid, uid
+    uid = extract_user_id(message)
+    ufc = await get_user_from_channel(uid)
+    return uid, (ufc if ufc is not None else uid)
+
+
+async def get_user_from_channel(cid) -> Optional[int]:
+    if cid is None:
+        return None
+    doc = await CC.find_one({"_id": str(cid)})
+    return doc.get("usr") if doc else None
+
+
+async def return_json_senpai(
+    query: str,
+    vars_: dict,
+    auth: bool = False,
+    user: Optional[int] = None,
+) -> dict:
+    url = "https://graphql.anilist.co"
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+    }
+    if auth and user is not None:
+        auth_doc = await AUTH_USERS.find_one({"id": int(user)})
+        if auth_doc and auth_doc.get("token"):
+            headers["Authorization"] = f"Bearer {auth_doc['token']}"
+    session = await get_session()
+    payload = {"query": query, "variables": vars_}
+    for attempt in range(2):
+        async with session.post(url, json=payload, headers=headers) as resp:
+            if resp.status in (429, 502, 503, 504) and attempt == 0:
+                retry_header = resp.headers.get("Retry-After", "2")
+                delay = min(max(int(retry_header) if retry_header.isdigit() else 2, 1), 5)
+                await asyncio.sleep(delay)
+                continue
+            try:
+                data = await resp.json(content_type=None)
+            except (ContentTypeError, json.JSONDecodeError, ValueError):
+                return {
+                    "errors": [
+                        {"message": f"AniList API error (HTTP {resp.status})"}
+                    ],
+                    "data": {},
+                }
+            if isinstance(data, dict):
+                return data
+            return {
+                "errors": [{"message": "Unexpected AniList API response"}],
+                "data": {},
+            }
+    return {"errors": [{"message": "AniList API unavailable"}], "data": {}}
+
+
+_COUNTRY_FLAGS = {
+    "JP": "\U0001F1EF\U0001F1F5",
+    "CN": "\U0001F1E8\U0001F1F3",
+    "KR": "\U0001F1F0\U0001F1F7",
+    "TW": "\U0001F1F9\U0001F1FC",
+}
+
+
+def cflag(country) -> str:
+    return _COUNTRY_FLAGS.get(country, "")
+
+
+def pos_no(no) -> str:
+    s = str(no).strip()
+    if not s:
+        return "th"
+    if len(s) >= 2 and s[-2] == "1":
+        return "th"
+    return {"1": "st", "2": "nd", "3": "rd"}.get(s[-1], "th")
+
+
+def make_it_rw(time_stamp) -> str:
+    """Convert a millisecond duration into a human-readable string."""
+    total_ms = max(0, int(time_stamp))
+    if total_ms == 0:
+        return "0 Seconds"
+    seconds, milliseconds = divmod(total_ms, 1000)
+    minutes, seconds = divmod(seconds, 60)
+    hours, minutes = divmod(minutes, 60)
+    days, hours = divmod(hours, 24)
+    parts = []
+    if days:
+        parts.append(f"{days} Days")
+    if hours:
+        parts.append(f"{hours} Hours")
+    if minutes:
+        parts.append(f"{minutes} Minutes")
+    if seconds:
+        parts.append(f"{seconds} Seconds")
+    if milliseconds:
+        parts.append(f"{milliseconds} ms")
+    return ", ".join(parts)
+
+
+async def _send_log_with_retry(coro_factory: Callable[[], Any]) -> None:
+    try:
+        await coro_factory()
+    except FloodWait as exc:
+        await asyncio.sleep(_flood_wait_seconds(exc))
+        await coro_factory()
+
+
+async def clog(
+    name: str,
+    text: str,
+    tag: str,
+    msg: Optional[Message] = None,
+    cq: Optional[CallbackQuery] = None,
+    replied: Optional[Message] = None,
+    file: Optional[str] = None,
+    send_as_file: Optional[str] = None,
+) -> None:
+    log = f"#{name.upper()}  #{tag.upper()}\n\n{text}"
+    overflow_text: Optional[str] = None
+    if len(log) > _MAX_TG_TEXT_LEN:
+        overflow_text = log
+        log = log[: _MAX_TG_TEXT_LEN - 32] + "\n...[truncated]"
+
+    await _send_log_with_retry(
+        lambda: anibot.send_message(chat_id=LOG_CHANNEL_ID, text=log)
+    )
+
+    if overflow_text is not None:
+        def _send_overflow():
+            buf = BytesIO(overflow_text.encode("utf-8"))
+            buf.name = "full_log.txt"
+            return anibot.send_document(LOG_CHANNEL_ID, buf)
+
+        await _send_log_with_retry(_send_overflow)
+
+    if msg or cq:
+        chunks = []
+        if msg:
+            chunks.append(str(msg))
+        if cq:
+            chunks.append(str(cq))
+        query_dump = "\n\n\n\n".join(chunks) + "\n\n\n\n"
+
+        def _send_query_dump():
+            buf = BytesIO(query_dump.encode("utf-8"))
+            buf.name = "query_data.txt"
+            return anibot.send_document(LOG_CHANNEL_ID, buf)
+
+        await _send_log_with_retry(_send_query_dump)
+
+    if replied:
+        media = (
+            replied.photo
+            or replied.sticker
+            or replied.animation
+            or replied.video
+        )
+        if media:
+            media_path = None
+            try:
+                media_path = await anibot.download_media(media)
+                if media_path:
+                    await _send_log_with_retry(
+                        lambda: anibot.send_document(LOG_CHANNEL_ID, media_path)
+                    )
+            finally:
+                if media_path and os.path.exists(media_path):
+                    os.remove(media_path)
+
+    if file:
+        await _send_log_with_retry(
+            lambda: anibot.send_document(LOG_CHANNEL_ID, file)
+        )
+
+    if send_as_file:
+        def _send_extra_file():
+            buf = BytesIO(str(send_as_file).encode("utf-8"))
+            buf.name = "dataInQuestion.txt"
+            return anibot.send_document(LOG_CHANNEL_ID, buf)
+
+        await _send_log_with_retry(_send_extra_file)
+
+
+def _scheduled_buttons(day_idx: int, user: int) -> list:
+    row = []
+    if day_idx > 0:
+        row.append(
+            InlineKeyboardButton(
+                str(day_(day_idx - 1)),
+                callback_data=_checked_cb(f"sched_{day_idx - 1}_{user}"),
+            )
+        )
+    if day_idx < 6:
+        row.append(
+            InlineKeyboardButton(
+                str(day_(day_idx + 1)),
+                callback_data=_checked_cb(f"sched_{day_idx + 1}_{user}"),
+            )
+        )
+    return [row] if row else []
+
+
+def _relation_buttons(result: list, auth: bool, user: int) -> list:
+    row = []
+    if len(result) > 3 and result[3] not in (None, "None"):
+        row.append(
+            InlineKeyboardButton(
+                text="Prequel",
+                callback_data=_checked_cb(f"btn_{result[3]}_{auth}_{user}"),
+            )
+        )
+    if len(result) > 4 and result[4] not in (None, "None"):
+        row.append(
+            InlineKeyboardButton(
+                text="Sequel",
+                callback_data=_checked_cb(f"btn_{result[4]}_{auth}_{user}"),
+            )
+        )
+    return [row] if row else []
+
+
+def _pagination_buttons(
+    media: str, qry: str, lspage: int, has_next: bool, auth: bool, user: int
+) -> list:
+    row = []
+    if lspage > 1:
+        row.append(
+            InlineKeyboardButton(
+                text="Prev",
+                callback_data=_checked_cb(
+                    f"page_{media}{qry}_{lspage - 1}_{auth}_{user}"
+                ),
+            )
+        )
+    if has_next:
+        row.append(
+            InlineKeyboardButton(
+                text="Next",
+                callback_data=_checked_cb(
+                    f"page_{media}{qry}_{lspage + 1}_{auth}_{user}"
+                ),
+            )
+        )
+    return [row] if row else []
+
+
+def get_btns(
+    media: str,
+    user: int,
+    result: list,
+    lsqry: Optional[str] = None,
+    lspage: Optional[int] = None,
+    auth: bool = False,
+    sfw: str = "False",
+) -> InlineKeyboardMarkup:
+    buttons = []
+    qry = f"_{lsqry}" if lsqry is not None else ""
+    pg = f"_{lspage}" if lspage is not None else ""
+    if media == "ANIME" and sfw == "False":
+        buttons.append([
+            InlineKeyboardButton(
+                "Characters",
+                callback_data=_checked_cb(
+                    f"char_{result[2][0]}_ANI{qry}{pg}_{auth}_1_{user}"
+                ),
+            ),
+            InlineKeyboardButton(
+                "Description",
+                callback_data=_checked_cb(
+                    f"desc_{result[2][0]}_ANI{qry}{pg}_{auth}_{user}"
+                ),
+            ),
+            InlineKeyboardButton(
+                "List Series",
+                callback_data=_checked_cb(
+                    f"ls_{result[2][0]}_ANI{qry}{pg}_{auth}_{user}"
+                ),
+            ),
+        ])
+    elif media == "CHARACTER":
+        buttons.append([
+            InlineKeyboardButton(
+                "Description",
+                callback_data=_checked_cb(
+                    f"desc_{result[2][0]}_CHAR{qry}{pg}_{auth}_{user}"
+                ),
+            )
+        ])
+        buttons.append([
+            InlineKeyboardButton(
+                "List Series",
+                callback_data=_checked_cb(
+                    f"lsc_{result[2][0]}{qry}{pg}_{auth}_{user}"
+                ),
+            )
+        ])
+    elif media == "SCHEDULED":
+        buttons.extend(_scheduled_buttons(result[0], user))
+    elif media == "MANGA" and sfw == "False":
+        buttons.append([InlineKeyboardButton("More Info", url=result[1][2])])
+    elif media == "AIRING" and sfw == "False":
+        buttons.append([InlineKeyboardButton("More Info", url=result[1][0])])
+
+    if auth is True and media != "SCHEDULED" and sfw == "False":
+        buttons.append(
+            get_auth_btns(media, user, result[2], lspage=lspage, lsqry=lsqry)
+        )
+    buttons.extend(_relation_buttons(result, auth, user))
+    if lsqry is not None and lspage is not None and len(result) > 1:
+        buttons.extend(
+            _pagination_buttons(
+                media, qry, int(lspage), bool(result[1][1]), auth, user
+            )
+        )
+    return InlineKeyboardMarkup(buttons)
+
+
+def get_auth_btns(
+    media: str,
+    user: int,
+    data: list,
+    lsqry: Optional[str] = None,
+    lspage: Optional[int] = None,
+) -> list:
+    btn = []
+    qry = f"_{lsqry}" if lsqry is not None else ""
+    pg = f"_{lspage}" if lspage is not None else ""
+    if media == "CHARACTER":
+        btn.append(
+            InlineKeyboardButton(
+                text="Add to Favs" if data[1] is not True else "Remove from Favs",
+                callback_data=_checked_cb(f"fav_{media}_{data[0]}{qry}{pg}_{user}"),
+            )
+        )
+    else:
+        btn.append(
+            InlineKeyboardButton(
+                text="Add to Favs" if data[3] is not True else "Remove from Favs",
+                callback_data=_checked_cb(f"fav_{media}_{data[0]}{qry}{pg}_{user}"),
+            )
+        )
+        btn.append(
+            InlineKeyboardButton(
+                text="Add to List" if data[1] is False else "Update in List",
+                callback_data=_checked_cb(
+                    f"lsadd_{media}_{data[0]}{qry}{pg}_{user}"
+                    if data[1] is False
+                    else f"lsupdt_{media}_{data[0]}_{data[2]}{qry}{pg}_{user}"
+                ),
+            )
+        )
+        if media in ("ANIME", "MANGA"):
+            btn.append(
+                InlineKeyboardButton(
+                    text="Progress",
+                    callback_data=_checked_cb(f"progmenu_{media}_{data[0]}_{user}"),
+                )
+            )
+    return btn
+
+
+def get_progress_buttons(
+    media: str, media_id: int, current: int, total: Optional[int], user: int
+) -> InlineKeyboardMarkup:
+    """Build +/- progress buttons scaled to total episodes/chapters."""
+    effective_total = total if (total is not None and total > 0) else None
+    steps = [1]
+    for step in (10, 100, 1000):
+        if effective_total is None or effective_total >= step:
+            steps.append(step)
+
+    def _clamp(val: int) -> int:
+        val = max(0, val)
+        return min(effective_total, val) if effective_total is not None else val
+
+    pos_row = [
+        InlineKeyboardButton(
+            f"+{step}",
+            callback_data=_checked_cb(
+                f"prog_{media}_{media_id}_{_clamp(current + step)}_{user}"
+            ),
+        )
+        for step in steps
+    ]
+    neg_row = [
+        InlineKeyboardButton(
+            f"-{step}",
+            callback_data=_checked_cb(
+                f"prog_{media}_{media_id}_{_clamp(current - step)}_{user}"
+            ),
+        )
+        for step in steps
+    ]
+    action_row = [
+        InlineKeyboardButton(
+            "Set 0",
+            callback_data=_checked_cb(f"prog_{media}_{media_id}_0_{user}"),
+        ),
+        InlineKeyboardButton(
+            "Apply",
+            callback_data=_checked_cb(f"progapply_{media}_{media_id}_{current}_{user}"),
+        ),
+        InlineKeyboardButton(
+            "Close",
+            callback_data=_checked_cb(f"progclose_{user}"),
+        ),
+    ]
+    return InlineKeyboardMarkup([pos_row, neg_row, action_row])
+
+
+_DAYS = (
+    "Monday",
+    "Tuesday",
+    "Wednesday",
+    "Thursday",
+    "Friday",
+    "Saturday",
+    "Sunday",
+)
+_SEASONS = ("WINTER", "SPRING", "SUMMER", "FALL")
+
+
+def day_(x: int) -> str:
+    return _DAYS[x]
+
+
+def season_(future: bool = False) -> tuple[str, int]:
+    now = datetime.now()
+    month = now.month + (3 if future else 0)
+    year = now.year + (1 if month > 12 else 0)
+    month = ((month - 1) % 12) + 1
+    return _SEASONS[(month - 1) // 3], year
+
+
+#### Update Pics cache using @webpagebot ####
+_init_now = datetime.now()
+m = _init_now.month
+y = _init_now.year
+ts = datetime(y, m, 1, 0, 0, 0, 0).timestamp()
+PIC_LS: list[str] = []
+
+
+async def _user_call(coro_factory: Callable[[], Any]):
+    """Run a user-client Telegram call with ConnectionError and FloodWait retry."""
+    for attempt in range(2):
+        try:
+            return await coro_factory()
+        except FloodWait as exc:
+            if attempt == 0:
+                await asyncio.sleep(_flood_wait_seconds(exc))
+            else:
+                raise
+        except ConnectionError:
+            if attempt == 0:
+                await asyncio.sleep(5)
+            else:
+                raise
+
+
+async def update_pics_cache() -> None:
+    if not has_user or _user_client is None:
+        return
+    now = datetime.now()
+    cur_month = now.month
+    cur_ts = datetime(now.year, cur_month, 1).timestamp()
+    os.makedirs(DOWN_PATH, exist_ok=True)
+
+    month_doc = await PIC_DB.find_one({"_id": "month"})
+    if month_doc is None:
+        await PIC_DB.insert_one({"_id": "month", "m": cur_month})
+    elif cur_month != month_doc.get("m"):
+        await PIC_DB.drop()
+        await PIC_DB.insert_one({"_id": "month", "m": cur_month})
+
+    for link in list(PIC_LS):
+        if (await PIC_DB.find_one({"_id": link})) is not None:
+            continue
+        await PIC_DB.update_one(
+            {"_id": link},
+            {"$setOnInsert": {"_id": link}},
+            upsert=True,
+        )
+        me_msg = None
+        orig_msg = None
+        dls1 = None
+        dls2 = None
+        try:
+            sep = "&" if "?" in link else "?"
+            me_msg = await _user_call(
+                lambda: _user_client.send_photo("me", f"{link}{sep}a={cur_ts}")
+            )
+            orig_msg = await _user_call(
+                lambda: _user_client.send_photo("me", link)
+            )
+            await asyncio.sleep(7)
+            dls1 = await _user_client.download_media(
+                orig_msg.photo,
+                file_name=os.path.join(DOWN_PATH, f"{rand_key()}_1.png"),
+            )
+            dls2 = await _user_client.download_media(
+                me_msg.photo,
+                file_name=os.path.join(DOWN_PATH, f"{rand_key()}_2.png"),
+            )
+            if dls1 and dls2 and os.path.exists(dls1) and os.path.exists(dls2):
+                with open(dls1, "rb") as p1:
+                    b1 = p1.read()
+                with open(dls2, "rb") as p2:
+                    b2 = p2.read()
+                if b1 != b2:
+                    await _user_call(
+                        lambda: _user_client.send_message("webpagebot", link)
+                    )
+        except Exception:
+            logger.warning("Failed to refresh webpage preview cache for %s", link, exc_info=True)
+        finally:
+            for path in (dls1, dls2):
+                if path and os.path.exists(path):
+                    try:
+                        os.remove(path)
+                    except OSError:
+                        pass
+            msg_ids = [msg.id for msg in (me_msg, orig_msg) if msg is not None]
+            if msg_ids:
+                try:
+                    await _user_client.delete_messages("me", msg_ids)
+                except Exception:
+                    pass
+
+
+async def remove_useless_elements() -> None:
+    to_remove = []
+    for link in list(PIC_LS):
+        if (await PIC_DB.find_one({"_id": link})) is not None:
+            to_remove.append(link)
+    for link in to_remove:
+        try:
+            PIC_LS.remove(link)
+        except ValueError:
+            continue
+
+
+helper_scheduler = AsyncIOScheduler()
+helper_scheduler.add_job(update_pics_cache, "interval", minutes=60)
+helper_scheduler.add_job(remove_useless_elements, "interval", minutes=3)
+
+
+def start_helper_scheduler() -> None:
+    if has_user and not helper_scheduler.running:
+        helper_scheduler.start()
+
+
+def stop_helper_scheduler() -> None:
+    if helper_scheduler.running:
+        helper_scheduler.shutdown(wait=False)

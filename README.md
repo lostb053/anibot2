@@ -1,0 +1,64 @@
+# Anibot2
+
+Modern Telegram bot for anime, manga, characters, staff, seasonal archives, reverse scene/artwork search, and AniList account management.
+
+Built on **Python 3.15+**, **Kurigram** (MTProto), **MongoDB** (`motor`), and **aiohttp** (with a built-in AniList OAuth callback server).
+
+## Features
+
+- **AniList Search & Info**: `/anime`, `/anilist`, `/manga`, `/character`, `/staff`, `/archive`, `/airing`, `/top`, `/browse`, `/user`, `/studio`, `/getgenres`, `/gettags`
+- **AniList Account & Tracking**: `/auth`, `/logout`, `/progress`, `/flex`, `/me`, `/activity`, `/favourites`, plus inline `Add to Favs`, `Add to List` / `Update in List`, and `Progress` buttons
+- **Telegram Inline Mode**: `@your_bot anime|manga|character|staff|flex|user <query>`
+- **Reverse Search**: `/reverse` (multi-frame `trace.moe` scene search for videos, GIFs, stickers, and images) and `/sauce` (SauceNAO artwork/manga search)
+- **Schedules, Watch Order & Fillers**: `/schedule`, `/watch`, `/fillers`, `/quote`
+- **Group & Forum Topics**: `/settings`, `/settopic`, `/disable`, `/enable`, `/disabled`
+- **Built-in OAuth Callback Server**: Serves `/` and `/anilist` on `0.0.0.0:${PORT:-5000}` inside the same process
+
+## Quick Start (Docker)
+
+1. Copy `.env.example` to `.env` and fill in your credentials:
+   ```bash
+   cp .env.example .env
+   ```
+2. Build and run:
+   ```bash
+   docker build -t anibot2 .
+   docker run -d --name anibot2 --restart unless-stopped --env-file .env -p 5000:5000 anibot2
+   ```
+
+## Local Setup
+
+```bash
+python -m venv .venv
+source .venv/bin/activate  # Windows: .venv\Scripts\activate
+pip install -r requirements.txt
+cp .env.example .env
+python -m anibot
+```
+
+## Environment Variables
+
+| Variable | Required | Description |
+| --- | --- | --- |
+| `API_ID` | Yes | Telegram API ID from `my.telegram.org` |
+| `API_HASH` | Yes | Telegram API Hash from `my.telegram.org` |
+| `BOT_TOKEN` | Yes | Bot token from `@BotFather` |
+| `DATABASE_URL` | Yes | MongoDB connection URI |
+| `LOG_CHANNEL_ID` | Yes | Private log channel/group ID |
+| `OWNER_ID` | Yes | Space-separated owner Telegram user IDs |
+| `BOT_NAME` | Recommended | Bot `@username` for deep links and group commands |
+| `ANILIST_CLIENT` | Optional | AniList OAuth client ID |
+| `ANILIST_SECRET` | Optional | AniList OAuth client secret |
+| `ANILIST_REDIRECT_URL` | Optional | OAuth redirect URL (e.g. `https://your-domain/anilist`) |
+| `SAUCENAO_API_KEY` | Optional | SauceNAO API key for `/sauce` |
+| `TRIGGERS` | Optional | Command prefixes (default: `/ !`) |
+| `PREFERRED_LANGUAGE` | Optional | Target translation language code |
+| `USER_SESSION` | Optional | Pyrogram user session string for preview cache |
+| `PORT` | Optional | Built-in OAuth HTTP server port (default: `5000`) |
+
+## Testing
+
+```bash
+python -W error -m compileall -q anibot tests
+python -W error -m unittest discover -s tests -v
+```

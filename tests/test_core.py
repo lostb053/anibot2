@@ -1,0 +1,1236 @@
+"""Offline unit tests for Ani-Info helpers, parsers, plugins, and source hygiene.
+
+Runs with only the Python standard library plus whatever third-party packages are
+installed: missing runtime deps (pyrogram/kurigram, motor, pymongo, bson, dotenv,
+natsort, tracemoepy) are replaced by lightweight in-memory stubs so the suite works
+in a sandbox without network access, MongoDB, or Telegram credentials.
+
+    python -W error -m unittest discover -s tests -v
+"""
+
+from types import SimpleNamespace
+import ast
+import enum
+import functools
+import importlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import sys
+import types
+import unittest
+from unittest import mock
+import warnings
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+PACKAGE_ROOT = PROJECT_ROOT / "anibot"
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+# Provide dummy env vars so importing anibot does not fail without a .env file.
+os.environ.setdefault("API_ID", "12345")
+os.environ.setdefault("API_HASH", "dummy_hash")
+os.environ.setdefault("BOT_TOKEN", "12345:dummy_token")
+os.environ.setdefault("DATABASE_URL", "mongodb://localhost:27017")
+os.environ.setdefault("LOG_CHANNEL_ID", "-1001234567890")
+os.environ.setdefault("OWNER_ID", "12345")
+
+CHANNEL_ID = -1002147483647  # worst-case realistic owner token in callback_data
+MAX_CALLBACK_BYTES = 64
+
+
+# ---------------------------------------------------------------------------
+# Offline stubs for optional runtime dependencies
+# ---------------------------------------------------------------------------
+
+
+def _missing(name: str) -> bool:
+    try:
+        return importlib.util.find_spec(name) is None
+    except (ImportError, ValueError):
+        return True
+
+
+def _register(name: str, module: types.ModuleType) -> types.ModuleType:
+    sys.modules[name] = module
+    parent, _, child = name.rpartition(".")
+    if parent and parent in sys.modules:
+        setattr(sys.modules[parent], child, module)
+    return module
+
+
+class _Filter:
+    """Composable stand-in for pyrogram filters (supports &, |, ~ and calling)."""
+
+    def __init__(self, *args, **kwargs):
+        self.args = args
+        self.kwargs = kwargs
+
+    def __call__(self, *args, **kwargs):
+        return _Filter(*args, **kwargs)
+
+    def __and__(self, other):
+        return _Filter(self, other)
+
+    __rand__ = __or__ = __ror__ = __and__
+
+    def __invert__(self):
+        return _Filter(self)
+
+
+def _install_pyrogram_stub() -> None:
+    pyrogram = _register("pyrogram", types.ModuleType("pyrogram"))
+
+    class Client:
+        def __init__(self, name="client", *args, **kwargs):
+            self.name = name
+            self.me = None
+
+        def _decorator(self, *args, **kwargs):
+            def wrap(func):
+                return func
+
+            return wrap
+
+        on_message = on_edited_message = on_callback_query = on_inline_query = _decorator
+
+        async def start(self, *args, **kwargs):
+            return self
+
+        async def stop(self, *args, **kwargs):
+            return self
+
+    async def idle():
+        return None
+
+    pyrogram.Client = Client
+    pyrogram.idle = idle
+
+    filters_mod = _register("pyrogram.filters", types.ModuleType("pyrogram.filters"))
+    for attr in ("command", "regex", "user", "private", "group", "text", "chat", "create"):
+        setattr(filters_mod, attr, _Filter())
+    filters_mod.__getattr__ = lambda attr: _Filter()
+
+    enums_mod = _register("pyrogram.enums", types.ModuleType("pyrogram.enums"))
+    enums_mod.ChatType = enum.Enum(
+        "ChatType", "PRIVATE BOT GROUP SUPERGROUP CHANNEL"
+    )
+    enums_mod.ChatMemberStatus = enum.Enum(
+        "ChatMemberStatus", "OWNER ADMINISTRATOR MEMBER RESTRICTED LEFT BANNED"
+    )
+    enums_mod.ParseMode = enum.Enum("ParseMode", "DEFAULT MARKDOWN HTML DISABLED")
+    _register("pyrogram.enums.parse_mode", types.ModuleType("pyrogram.enums.parse_mode"))
+    sys.modules["pyrogram.enums.parse_mode"].ParseMode = enums_mod.ParseMode
+
+    errors_mod = _register("pyrogram.errors", types.ModuleType("pyrogram.errors"))
+
+    class RPCError(Exception):
+        pass
+
+    class FloodWait(RPCError):
+        def __init__(self, value: int = 0, *args):
+            super().__init__(value, *args)
+            self.value = value
+
+    errors_mod.RPCError = RPCError
+    errors_mod.FloodWait = FloodWait
+    _error_cache: dict = {}
+
+    def _errors_getattr(attr: str):
+        if attr.startswith("__"):
+            raise AttributeError(attr)
+        if attr not in _error_cache:
+            _error_cache[attr] = type(attr, (RPCError,), {})
+        return _error_cache[attr]
+
+    errors_mod.__getattr__ = _errors_getattr
+
+    types_mod = _register("pyrogram.types", types.ModuleType("pyrogram.types"))
+
+    class InlineKeyboardButton:
+        def __init__(self, text, callback_data=None, url=None, **kwargs):
+            self.text = text
+            self.callback_data = callback_data
+            self.url = url
+
+    class InlineKeyboardMarkup:
+        def __init__(self, inline_keyboard):
+            self.inline_keyboard = inline_keyboard
+
+    class _InputMedia:
+        def __init__(self, media, caption=None, **kwargs):
+            self.media = media
+            self.caption = caption
+
+    types_mod.InlineKeyboardButton = InlineKeyboardButton
+    types_mod.InlineKeyboardMarkup = InlineKeyboardMarkup
+    types_mod.InputMediaPhoto = type("InputMediaPhoto", (_InputMedia,), {})
+    types_mod.InputMediaVideo = type("InputMediaVideo", (_InputMedia,), {})
+    _type_cache: dict = {}
+
+    def _types_getattr(attr: str):
+        if attr.startswith("__"):
+            raise AttributeError(attr)
+        if attr not in _type_cache:
+            _type_cache[attr] = type(attr, (), {})
+        return _type_cache[attr]
+
+    types_mod.__getattr__ = _types_getattr
+
+
+def _install_motor_stub() -> None:
+    _register("motor", types.ModuleType("motor"))
+    motor_asyncio = _register("motor.motor_asyncio", types.ModuleType("motor.motor_asyncio"))
+    motor_core = _register("motor.core", types.ModuleType("motor.core"))
+    motor_asyncio.AsyncIOMotorClient = lambda *args, **kwargs: mock.MagicMock(name="MotorClient")
+    for name in ("AgnosticClient", "AgnosticDatabase", "AgnosticCollection"):
+        setattr(motor_core, name, type(name, (), {}))
+
+
+def _install_pymongo_stub() -> None:
+    _register("pymongo", types.ModuleType("pymongo"))
+    errors_mod = _register("pymongo.errors", types.ModuleType("pymongo.errors"))
+    errors_mod.PyMongoError = type("PyMongoError", (Exception,), {})
+    errors_mod.OperationFailure = type("OperationFailure", (errors_mod.PyMongoError,), {})
+    errors_mod.DuplicateKeyError = type("DuplicateKeyError", (errors_mod.PyMongoError,), {})
+
+
+def _install_bson_stub() -> None:
+    _register("bson", types.ModuleType("bson"))
+    errors_mod = _register("bson.errors", types.ModuleType("bson.errors"))
+    objectid_mod = _register("bson.objectid", types.ModuleType("bson.objectid"))
+
+    class InvalidId(ValueError):
+        pass
+
+    class ObjectId(str):
+        def __new__(cls, value=""):
+            if not re.fullmatch(r"[0-9a-fA-F]{24}", str(value)):
+                raise InvalidId(value)
+            return super().__new__(cls, value)
+
+    errors_mod.InvalidId = InvalidId
+    objectid_mod.ObjectId = ObjectId
+
+
+def _install_simple_stubs() -> None:
+    if _missing("dotenv"):
+        dotenv = _register("dotenv", types.ModuleType("dotenv"))
+        dotenv.load_dotenv = lambda *args, **kwargs: False
+    if _missing("natsort"):
+        natsort = _register("natsort", types.ModuleType("natsort"))
+        natsort.natsorted = lambda iterable, *args, **kwargs: sorted(iterable)
+    if _missing("tracemoepy"):
+        tracemoepy = _register("tracemoepy", types.ModuleType("tracemoepy"))
+        tracemoepy.AsyncTrace = mock.MagicMock(name="AsyncTrace")
+        errors_mod = _register("tracemoepy.errors", types.ModuleType("tracemoepy.errors"))
+        errors_mod.ServerError = type("ServerError", (Exception,), {})
+
+
+if _missing("pyrogram"):
+    _install_pyrogram_stub()
+if _missing("motor"):
+    _install_motor_stub()
+if _missing("pymongo"):
+    _install_pymongo_stub()
+if _missing("bson"):
+    _install_bson_stub()
+_install_simple_stubs()
+
+
+def _all_callback_data(markup) -> list[str]:
+    return [
+        btn.callback_data
+        for row in markup.inline_keyboard
+        for btn in row
+        if getattr(btn, "callback_data", None)
+    ]
+
+
+def _iter_package_sources():
+    for py_file in sorted(PACKAGE_ROOT.rglob("*.py")):
+        yield py_file, py_file.read_text(encoding="utf-8")
+
+
+def _drive(coro):
+    """Run a coroutine to completion without an event loop.
+
+    Sandboxed Windows hosts cannot create asyncio loops (the self-pipe needs a
+    localhost socketpair), and every awaited I/O call in these tests is mocked, so
+    the coroutine must finish without ever suspending.
+    """
+    try:
+        coro.send(None)
+    except StopIteration as stop:
+        return stop.value
+    coro.close()
+    raise AssertionError("coroutine suspended on real I/O; mock the awaited call")
+
+
+def async_test(func):
+    @functools.wraps(func)
+    def wrapper(self, *args, **kwargs):
+        return _drive(func(self, *args, **kwargs))
+
+    return wrapper
+
+
+async def _inline_to_thread(func, /, *args, **kwargs):
+    return func(*args, **kwargs)
+
+
+# ---------------------------------------------------------------------------
+# Core runtime (anibot/__init__.py)
+# ---------------------------------------------------------------------------
+
+
+class TestCoreRuntimeConfig(unittest.TestCase):
+    def test_parse_owner_ids_dedupes_and_supports_commas(self):
+        import anibot
+
+        self.assertEqual(anibot._parse_owner_ids("11, 22 22,33"), [11, 22, 33])
+
+    def test_parse_owner_ids_rejects_invalid_or_empty(self):
+        import anibot
+
+        with self.assertRaises(RuntimeError):
+            anibot._parse_owner_ids("11 abc")
+        with self.assertRaises(RuntimeError):
+            anibot._parse_owner_ids("0")
+        with self.assertRaises(RuntimeError):
+            anibot._parse_owner_ids("   ")
+
+    def _reload_anibot(self, **env):
+        import anibot
+
+        try:
+            with mock.patch.dict(os.environ, env):
+                importlib.reload(anibot)
+                return anibot.BOT_NAME, list(anibot.TRIGGERS), anibot.ANILIST_REDIRECT_URL
+        finally:
+            importlib.reload(anibot)
+
+    def test_bot_name_normalized_to_single_leading_at(self):
+        self.assertEqual(self._reload_anibot(BOT_NAME="my_bot")[0], "@my_bot")
+        self.assertEqual(self._reload_anibot(BOT_NAME="@my_bot")[0], "@my_bot")
+        self.assertEqual(self._reload_anibot(BOT_NAME="  @my_bot  ")[0], "@my_bot")
+        self.assertEqual(self._reload_anibot(BOT_NAME="")[0], "")
+
+    def test_empty_env_overrides_fall_back_to_defaults(self):
+        _, triggers, redirect = self._reload_anibot(TRIGGERS="", ANILIST_REDIRECT_URL="")
+        self.assertEqual(triggers, ["/", "!"])
+        self.assertTrue(redirect.startswith("https://"))
+
+    def test_invalid_integer_env_raises_clear_error(self):
+        import anibot
+
+        try:
+            with mock.patch.dict(os.environ, {"API_ID": "not-a-number"}):
+                with self.assertRaisesRegex(RuntimeError, "API_ID"):
+                    importlib.reload(anibot)
+        finally:
+            importlib.reload(anibot)
+
+    def test_bot_name_command_variants_never_double_at(self):
+        """Every `f"cmd{BOT_NAME}"` caller must rely on BOT_NAME's own leading '@'."""
+        offenders = []
+        for py_file, src in _iter_package_sources():
+            if "@{BOT_NAME}" in src or "@{bot_handle}" in src and "_bot_username" not in src:
+                offenders.append(py_file.name)
+        self.assertEqual(offenders, [])
+
+        from anibot.plugins.anilist import _bot_username, _extract_command_name
+        from anibot.utils.data_parser import _bot_username as parser_bot_username
+
+        self.assertNotIn("@", _bot_username())
+        self.assertNotIn("@", parser_bot_username())
+        self.assertEqual(_extract_command_name("/flex@Some_User_Bot extra"), "flex")
+        self.assertEqual(_extract_command_name("!ME"), "me")
+        self.assertEqual(_extract_command_name(""), "")
+
+
+# ---------------------------------------------------------------------------
+# anibot/utils/helper.py
+# ---------------------------------------------------------------------------
+
+
+class TestBoundedDict(unittest.TestCase):
+    def test_evicts_oldest(self):
+        from anibot.utils.helper import BoundedDict
+
+        cache = BoundedDict(maxsize=2)
+        cache["a"] = 1
+        cache["b"] = 2
+        cache["c"] = 3
+        self.assertNotIn("a", cache)
+        self.assertEqual(list(cache.keys()), ["b", "c"])
+
+    def test_getitem_refreshes_recency(self):
+        from anibot.utils.helper import BoundedDict
+
+        cache = BoundedDict(maxsize=2)
+        cache["a"] = 1
+        cache["b"] = 2
+        self.assertEqual(cache["a"], 1)
+        cache["c"] = 3
+        self.assertIn("a", cache)
+        self.assertNotIn("b", cache)
+        self.assertEqual(list(cache.keys()), ["a", "c"])
+
+    def test_get_refreshes_recency_and_defaults(self):
+        from anibot.utils.helper import BoundedDict
+
+        cache = BoundedDict(maxsize=2)
+        cache["a"] = 1
+        cache["b"] = 2
+        self.assertEqual(cache.get("a"), 1)
+        self.assertEqual(cache.get("missing", "dflt"), "dflt")
+        self.assertIsNone(cache.get("missing"))
+        cache["c"] = 3
+        self.assertEqual(list(cache.keys()), ["a", "c"])
+
+    def test_overwrite_refreshes_recency_without_growth(self):
+        from anibot.utils.helper import BoundedDict
+
+        cache = BoundedDict(maxsize=2)
+        cache["a"] = 1
+        cache["b"] = 2
+        cache["a"] = 10
+        cache["c"] = 3
+        self.assertEqual(dict(cache), {"a": 10, "c": 3})
+        self.assertLessEqual(len(cache), 2)
+
+    def test_rejects_non_positive_maxsize(self):
+        from anibot.utils.helper import BoundedDict
+
+        with self.assertRaises(ValueError):
+            BoundedDict(maxsize=0)
+        with self.assertRaises(ValueError):
+            BoundedDict(maxsize=-5)
+
+
+class TestProgressButtons(unittest.TestCase):
+    @staticmethod
+    def _labels(markup, row: int) -> list[str]:
+        return [btn.text for btn in markup.inline_keyboard[row]]
+
+    def test_progress_buttons_scale_with_total(self):
+        from anibot.utils.helper import get_progress_buttons
+
+        kb_8 = get_progress_buttons("ANIME", 1, 2, 8, 99)
+        self.assertEqual(self._labels(kb_8, 0), ["+1"])
+
+        kb_25 = get_progress_buttons("ANIME", 1, 20, 25, 99)
+        self.assertEqual(self._labels(kb_25, 0), ["+1", "+10"])
+        # +10 from 20 with total 25 should clamp to 25
+        self.assertEqual(kb_25.inline_keyboard[0][1].callback_data, "prog_ANIME_1_25_99")
+
+        kb_1200 = get_progress_buttons("MANGA", 2, 5, 1200, 99)
+        self.assertEqual(self._labels(kb_1200, 0), ["+1", "+10", "+100", "+1000"])
+        self.assertEqual(kb_1200.inline_keyboard[2][0].text, "Set 0")
+
+    def test_unknown_total_none_offers_all_steps_without_upper_clamp(self):
+        from anibot.utils.helper import get_progress_buttons
+
+        kb = get_progress_buttons("ANIME", 7, 12, None, 99)
+        self.assertEqual(self._labels(kb, 0), ["+1", "+10", "+100", "+1000"])
+        self.assertEqual(self._labels(kb, 1), ["-1", "-10", "-100", "-1000"])
+        self.assertEqual(kb.inline_keyboard[0][3].callback_data, "prog_ANIME_7_1012_99")
+
+    def test_placeholder_total_zero_behaves_like_unknown(self):
+        from anibot.utils.helper import get_progress_buttons
+
+        kb = get_progress_buttons("MANGA", 7, 3, 0, 99)
+        self.assertEqual(self._labels(kb, 0), ["+1", "+10", "+100", "+1000"])
+        # total=0 must not clamp increments down to 0
+        self.assertEqual(kb.inline_keyboard[0][0].callback_data, "prog_MANGA_7_4_99")
+
+    def test_decrements_clamp_at_zero(self):
+        from anibot.utils.helper import get_progress_buttons
+
+        kb = get_progress_buttons("ANIME", 7, 3, 24, 99)
+        neg = {btn.text: btn.callback_data for btn in kb.inline_keyboard[1]}
+        self.assertEqual(neg["-1"], "prog_ANIME_7_2_99")
+        self.assertEqual(neg["-10"], "prog_ANIME_7_0_99")
+        self.assertEqual(kb.inline_keyboard[2][0].callback_data, "prog_ANIME_7_0_99")
+
+    def test_callback_data_fits_telegram_limit(self):
+        from anibot.utils.helper import get_progress_buttons
+
+        kb = get_progress_buttons("MANGA", 999999, 5, None, CHANNEL_ID)
+        for data in _all_callback_data(kb):
+            self.assertLessEqual(len(data.encode("utf-8")), MAX_CALLBACK_BYTES, data)
+
+
+class TestHelperUtilities(unittest.TestCase):
+    def test_get_btns_worst_case_callback_lengths(self):
+        from anibot.utils.helper import get_btns
+
+        anime_result = (
+            "https://img/1",
+            ["caption", True],
+            [999999, True, 999999999, True, "False"],
+            888888,
+            777777,
+        )
+        airing_result = (
+            ["https://img/1", "caption"],
+            ["https://anilist.co/anime/1", True],
+            [999999, True, 999999999, False, "False"],
+        )
+        char_result = ("https://img/c", ["caption", True], [999999, True])
+        markups = [
+            get_btns("ANIME", CHANNEL_ID, anime_result, lsqry="abcdef", lspage=99, auth=True),
+            get_btns("AIRING", CHANNEL_ID, airing_result, lsqry="abcdef", lspage=99, auth=True),
+            get_btns("CHARACTER", CHANNEL_ID, char_result, lsqry="abcdef", lspage=99, auth=True),
+            get_btns("SCHEDULED", CHANNEL_ID, [3]),
+        ]
+        for markup in markups:
+            for data in _all_callback_data(markup):
+                self.assertLessEqual(len(data.encode("utf-8")), MAX_CALLBACK_BYTES, data)
+
+        relation_labels = [btn.text for row in markups[0].inline_keyboard for btn in row]
+        self.assertIn("Prequel", relation_labels)
+        self.assertIn("Sequel", relation_labels)
+        self.assertIn("Progress", relation_labels)
+
+    def test_scheduled_buttons_bounds(self):
+        from anibot.utils.helper import get_btns
+
+        monday = get_btns("SCHEDULED", 5, [0])
+        sunday = get_btns("SCHEDULED", 5, [6])
+        self.assertEqual([b.text for b in monday.inline_keyboard[0]], ["Tuesday"])
+        self.assertEqual([b.text for b in sunday.inline_keyboard[0]], ["Saturday"])
+
+    def test_checked_cb_warns_over_limit(self):
+        from anibot.utils.helper import _checked_cb
+
+        ok = "x" * MAX_CALLBACK_BYTES
+        self.assertEqual(_checked_cb(ok), ok)
+        with self.assertLogs("anibot.utils.helper", level="WARNING"):
+            _checked_cb("x" * (MAX_CALLBACK_BYTES + 1))
+
+    def test_rand_key_is_short_hex(self):
+        from anibot.utils.helper import rand_key
+
+        key = rand_key()
+        self.assertRegex(key, r"^[0-9a-f]{6}$")
+
+    def test_ordinals_and_durations(self):
+        from anibot.utils.helper import make_it_rw, pos_no
+
+        self.assertEqual([pos_no(n) for n in (1, 2, 3, 4, 11, 12, 13, 21, 22, 101)],
+                         ["st", "nd", "rd", "th", "th", "th", "th", "st", "nd", "st"])
+        self.assertEqual(pos_no(""), "th")
+        self.assertEqual(make_it_rw(0), "0 Seconds")
+        self.assertEqual(make_it_rw(-5), "0 Seconds")
+        self.assertEqual(
+            make_it_rw(((1 * 24 + 1) * 60 + 1) * 60 * 1000 + 1000 + 1),
+            "1 Days, 1 Hours, 1 Minutes, 1 Seconds, 1 ms",
+        )
+
+    def test_season_and_day_helpers(self):
+        from anibot.utils.helper import cflag, day_, season_
+
+        season, year = season_()
+        self.assertIn(season, ("WINTER", "SPRING", "SUMMER", "FALL"))
+        self.assertIsInstance(year, int)
+        self.assertEqual(day_(0), "Monday")
+        self.assertEqual(day_(6), "Sunday")
+        self.assertEqual(cflag("XX"), "")
+        self.assertTrue(cflag("JP"))
+
+    def test_get_thread_id_requires_topic_message(self):
+        from anibot.utils.helper import get_thread_id
+
+        self.assertIsNone(get_thread_id(None))
+        reply_chain = types.SimpleNamespace(is_topic_message=False, message_thread_id=55)
+        topic_msg = types.SimpleNamespace(is_topic_message=True, message_thread_id=77)
+        self.assertIsNone(get_thread_id(reply_chain))
+        self.assertEqual(get_thread_id(topic_msg), 77)
+
+    def test_extract_user_id_fallbacks(self):
+        from anibot.utils.helper import extract_user_id
+
+        self.assertEqual(extract_user_id(SimpleNamespace(from_user=SimpleNamespace(id=1), sender_chat=None, chat=SimpleNamespace(id=9))), 1)
+        self.assertEqual(extract_user_id(SimpleNamespace(from_user=None, sender_chat=SimpleNamespace(id=-100), chat=SimpleNamespace(id=9))), -100)
+        self.assertEqual(extract_user_id(SimpleNamespace(from_user=None, sender_chat=None, chat=SimpleNamespace(id=9))), 9)
+
+    @async_test
+    async def test_ttl_caches_hit_and_invalidate(self):
+        from anibot.utils import helper
+
+        helper.invalidate_ignored_user_cache()
+        helper.invalidate_disabled_cmds_cache()
+
+        mock_ignore = mock.MagicMock()
+        mock_ignore.find_one = mock.AsyncMock(return_value={"_id": 42})
+        with mock.patch.object(helper, "IGNORE", mock_ignore):
+            self.assertTrue(await helper.is_user_ignored(42))
+            self.assertTrue(await helper.is_user_ignored(42))
+            self.assertEqual(mock_ignore.find_one.await_count, 1)
+            helper.invalidate_ignored_user_cache(42)
+            self.assertTrue(await helper.is_user_ignored(42))
+            self.assertEqual(mock_ignore.find_one.await_count, 2)
+
+        mock_dc = mock.MagicMock()
+        mock_dc.find_one = mock.AsyncMock(return_value={"_id": -1001, "cmd_list": "anime manga"})
+        with mock.patch.object(helper, "DISABLED_CMDS", mock_dc):
+            self.assertTrue(await helper.is_cmd_disabled(-1001, "anime"))
+            self.assertFalse(await helper.is_cmd_disabled(-1001, "staff"))
+            self.assertEqual(mock_dc.find_one.await_count, 1)
+            helper.invalidate_disabled_cmds_cache(-1001)
+            self.assertTrue(await helper.is_cmd_disabled(-1001, "manga"))
+            self.assertEqual(mock_dc.find_one.await_count, 2)
+
+
+# ---------------------------------------------------------------------------
+# anibot/plugins/saucenao.py
+# ---------------------------------------------------------------------------
+
+
+class TestSauceNaoFormatting(unittest.TestCase):
+    PAYLOAD = {
+        "header": {"short_remaining": 4, "long_remaining": 95},
+        "results": [
+            {
+                "header": {"similarity": "88.50", "index_name": "Index #5: Pixiv", "thumbnail": "https://img/1.jpg"},
+                "data": {"title": "Frieren", "member_name": "Artist", "ext_urls": ["https://pixiv.net/1"]},
+            },
+            {
+                "header": {"similarity": "40.00", "index_name": "Index #9: Danbooru"},
+                "data": {"source": "Unknown"},
+            },
+        ],
+    }
+
+    def test_saucenao_formatting(self):
+        from anibot.plugins.saucenao import _format_sauce_result
+
+        caption, thumb, markup = _format_sauce_result(self.PAYLOAD, 0, "abc", 42)
+        self.assertIn("88.50%", caption)
+        self.assertNotIn("Low confidence", caption)
+        self.assertIn("**Author:** `Artist`", caption)
+        self.assertIn("`1/2`", caption)
+        self.assertIn("4/30s, 95/24h", caption)
+        self.assertEqual(thumb, "https://img/1.jpg")
+        self.assertEqual(markup.inline_keyboard[-1][0].callback_data, "sauce_1_abc_42")
+
+        low_caption, low_thumb, low_markup = _format_sauce_result(self.PAYLOAD, 1, "abc", 42)
+        self.assertIn("Low confidence", low_caption)
+        self.assertIsNone(low_thumb)
+        self.assertEqual([b.text for b in low_markup.inline_keyboard[-1]], ["Prev"])
+        self.assertEqual(low_markup.inline_keyboard[-1][0].callback_data, "sauce_0_abc_42")
+
+    def test_saucenao_handles_bad_similarity_author_lists_and_urls(self):
+        from anibot.plugins.saucenao import _format_sauce_result
+
+        payload = {
+            "results": [
+                {
+                    "header": {"similarity": "n/a"},
+                    "data": {
+                        "eng_name": "Some Doujin",
+                        "creator": ["A", "", "B"],
+                        "ext_urls": ["javascript:alert(1)", "https://a/1", "http://b/2", 123, "https://c/3"],
+                    },
+                }
+            ]
+        }
+        caption, thumb, markup = _format_sauce_result(payload, 0, "k", 1)
+        self.assertIn("Low confidence", caption)
+        self.assertIn("`0.00%`", caption)
+        self.assertIn("`Some Doujin`", caption)
+        self.assertIn("`A, B`", caption)
+        self.assertIn("Quota: `?/30s, ?/24h`", caption)
+        self.assertIsNone(thumb)
+        urls = [btn.url for row in markup.inline_keyboard for btn in row]
+        # Only the first 4 raw entries are considered; unsafe/non-string URLs are dropped.
+        self.assertEqual(urls, ["https://a/1", "http://b/2"])
+        self.assertEqual([len(row) for row in markup.inline_keyboard], [2])
+
+
+# ---------------------------------------------------------------------------
+# anibot/utils/data_parser.py (pure helpers)
+# ---------------------------------------------------------------------------
+
+
+class TestDataParserHelpers(unittest.TestCase):
+    def setUp(self):
+        from anibot.utils import data_parser
+
+        self.dp = data_parser
+
+    def test_clean_description_converts_html(self):
+        raw = "Line one<br>Line two<br/><p>Para</p><ul><li>First</li><li>Second</li></ul><i>tail</i>"
+        cleaned, truncated = self.dp._clean_description(raw)
+        self.assertFalse(truncated)
+        self.assertNotIn("<", cleaned)
+        self.assertIn("Line one\nLine two", cleaned)
+        self.assertIn("• First", cleaned)
+        self.assertIn("• Second", cleaned)
+        self.assertNotIn("\n\n\n", cleaned)
+
+    def test_clean_description_empty_inputs(self):
+        self.assertEqual(self.dp._clean_description(None), ("", False))
+        self.assertEqual(self.dp._clean_description("   "), ("", False))
+
+    def test_clean_description_code_safe_and_spoilers(self):
+        cleaned, _ = self.dp._clean_description("Use `code` here ~!hidden twist!~ end", code_safe=True)
+        self.assertNotIn("`", cleaned)
+        spoiled, _ = self.dp._clean_description("Start ~!line1\nline2!~ end", strip_spoilers=True)
+        self.assertEqual(spoiled, "Start [Spoiler] end")
+
+    def test_clean_description_truncates(self):
+        raw = " ".join(["word"] * 200)
+        cleaned, truncated = self.dp._clean_description(raw, max_length=100)
+        self.assertTrue(truncated)
+        self.assertTrue(cleaned.endswith("..."))
+        self.assertLessEqual(len(cleaned), 103)
+        code_safe, code_truncated = self.dp._clean_description(raw, max_length=50, code_safe=True)
+        self.assertTrue(code_truncated)
+        self.assertTrue(code_safe.endswith("..."))
+
+    def test_truncate_formatted_text_keeps_short_text(self):
+        self.assertEqual(self.dp._truncate_formatted_text("short", 50), "short")
+
+    def test_truncate_formatted_text_never_splits_links(self):
+        text = "Intro text " + "[Some Link Title](https://example.com/very/long/path) trailing words here"
+        out = self.dp._truncate_formatted_text(text, 30)
+        self.assertTrue(out.endswith("..."))
+        self.assertNotIn("](", out)
+        self.assertNotIn("[Some", out)
+        self.assertLessEqual(len(out), 30)
+
+    def test_truncate_formatted_text_never_leaks_spoiler(self):
+        text = "Visible part ~!this is a long hidden spoiler block!~ after"
+        out = self.dp._truncate_formatted_text(text, 30)
+        self.assertNotIn("~!", out)
+        self.assertNotIn("hidden", out)
+
+    def test_balance_markdown_markers(self):
+        self.assertEqual(self.dp._balance_markdown_markers("**bold** ok"), "**bold** ok")
+        self.assertEqual(self.dp._balance_markdown_markers("plain text **"), "plain text ")
+        self.assertEqual(self.dp._balance_markdown_markers("**unclosed bold text"), "**unclosed bold text**")
+        self.assertEqual(self.dp._balance_markdown_markers("__open italic words"), "__open italic words__")
+        self.assertEqual(self.dp._balance_markdown_markers("text ~!spoiler start"), "text")
+
+    def test_extract_relations(self):
+        labels = self.dp._UI_LABELS
+        edges = [
+            "junk",
+            {"relationType": "PREQUEL", "node": {"type": "MANGA", "id": 1, "title": {"romaji": "Source"}}},
+            {"relationType": "PREQUEL", "node": {"type": "ANIME", "id": 2, "title": {"romaji": "Season 0", "english": "S0"}}},
+            {"relationType": "PREQUEL", "node": {"type": "ANIME", "id": 3, "title": {"romaji": "Second"}}},
+            {"relationType": "SEQUEL", "node": {"type": "ANIME", "title": {"romaji": "No Id"}}},
+        ]
+        pre_line, pre_id, seq_line, seq_id = self.dp._extract_relations(edges, list(labels))
+        self.assertEqual(pre_id, 2)
+        self.assertIn("`S0`", pre_line)
+        self.assertIn(labels[10], pre_line)
+        self.assertEqual(seq_id, "None")
+        self.assertIn("No Id", seq_line)
+        self.assertEqual(self.dp._extract_relations([], list(labels)), ("", "None", "", "None"))
+
+    def test_pick_title_and_heading(self):
+        self.assertEqual(self.dp._pick_title(None), "Unknown")
+        self.assertEqual(self.dp._pick_title({"romaji": None, "english": "Eng"}), "Eng")
+        self.assertEqual(self.dp._pick_title({"romaji": "Rom", "english": "Eng"}, prefer_english=True), "Eng")
+        heading = self.dp._format_media_heading("JP", {"romaji": "Rom", "english": None, "native": None})
+        self.assertNotIn("None", heading)
+        compact = self.dp._format_media_heading("JP", {"romaji": "Rom", "native": "ネイティブ"}, compact=True)
+        self.assertEqual(compact, "[JP]**Rom** (`ネイティブ`)")
+
+    def test_page_nav_row(self):
+        self.assertEqual(self.dp._build_page_nav_row(1, False, "p", "n"), [])
+        self.assertEqual([b.text for b in self.dp._build_page_nav_row(1, True, "p", "n")], ["Next"])
+        self.assertEqual([b.text for b in self.dp._build_page_nav_row(3, True, "p", "n")], ["Prev", "Next"])
+
+    def test_small_formatters(self):
+        self.assertEqual(self.dp._format_fuzzy_date({"year": 1990, "month": 5, "day": None}), "1990-5")
+        self.assertEqual(self.dp._format_fuzzy_date({"year": None, "month": None, "day": None}), "Unknown")
+        self.assertEqual(self.dp._format_fuzzy_date(None), "Unknown")
+        self.assertEqual(self.dp._extract_error_message({"errors": [{"message": "Bad"}]}), "Bad")
+        self.assertIsNone(self.dp._extract_error_message({"data": {}}))
+        labels = list(self.dp._UI_LABELS)
+        self.assertEqual(self.dp._format_user_entry({}, False, "", "", labels), (False, "", ""))
+        in_list, entry_id, line = self.dp._format_user_entry(
+            {"mediaListEntry": {"status": "CURRENT", "score": 8, "id": 5}}, True, ", in Favourites", "• ", labels
+        )
+        self.assertTrue(in_list)
+        self.assertEqual(entry_id, 5)
+        self.assertIn("CURRENT, in Favourites and scored 8", line)
+        status = self.dp._format_airing_status({"status": "FINISHED", "episodes": 12}, "", labels)
+        self.assertIn("FINISHED", status)
+        self.assertIn("12 eps", status)
+
+
+class TestDataParserAsync(unittest.TestCase):
+    def setUp(self):
+        from anibot.utils import data_parser
+
+        self.dp = data_parser
+        env_patch = mock.patch.dict(os.environ, {}, clear=False)
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+        os.environ.pop("PREFERRED_LANGUAGE", None)
+        os.environ.pop("PREFFERED_LANGUAGE", None)
+
+    @async_test
+    async def test_check_if_adult_null_safe(self):
+        for response, expected in (
+            ({"data": None, "errors": [{"message": "x"}]}, "False"),
+            ({}, "False"),
+            ({"data": {"Media": None}}, "False"),
+            ({"data": {"Media": {"isAdult": False}}}, "False"),
+            ({"data": {"Media": {"isAdult": True}}}, "True"),
+        ):
+            with mock.patch.object(self.dp, "_query_anilist", mock.AsyncMock(return_value=response)):
+                self.assertEqual(await self.dp.check_if_adult(101), expected)
+
+    @async_test
+    async def test_get_scheduled_empty_and_error(self):
+        with mock.patch.object(self.dp, "_fetch_json", mock.AsyncMock(return_value=None)):
+            text, day_idx = await self.dp.get_scheduled(2)
+        self.assertEqual(day_idx, 2)
+        self.assertIn("Wednesday", text)
+        self.assertIn("No scheduled animes found.", text)
+
+        with mock.patch.object(self.dp, "_fetch_json", mock.AsyncMock(return_value={"data": []})):
+            text, _ = await self.dp.get_scheduled(0)
+        self.assertIn("No scheduled animes found.", text)
+
+    @async_test
+    async def test_get_scheduled_lists_titles(self):
+        payload = {"data": [{"titles": [{"title": "Frieren"}]}, {"title": "Dandadan"}, "junk", {}]}
+        with mock.patch.object(self.dp, "_fetch_json", mock.AsyncMock(return_value=payload)):
+            text, day_idx = await self.dp.get_scheduled(13)
+        self.assertEqual(day_idx, 6)
+        self.assertIn("• `Frieren`", text)
+        self.assertIn("• `Dandadan`", text)
+        self.assertIn("• `Unknown`", text)
+
+    @async_test
+    async def test_search_filler_skips_entries_without_links(self):
+        html_doc = (
+            '<div class="Group"><ul>'
+            "<li>Naruto (no link)</li>"
+            '<li><a href="/shows/naruto-shippuden">Naruto Shippuden</a></li>'
+            '<li><a href="/shows/bleach">Bleach</a></li>'
+            "</ul></div>"
+        )
+        with mock.patch.object(self.dp, "_fetch_text", mock.AsyncMock(return_value=html_doc)):
+            self.assertEqual(await self.dp.search_filler("naruto"), {"Naruto Shippuden": "naruto-shippuden"})
+            self.assertEqual(await self.dp.search_filler("   "), {})
+        with mock.patch.object(self.dp, "_fetch_text", mock.AsyncMock(return_value="")):
+            self.assertEqual(await self.dp.search_filler("naruto"), {})
+
+    @async_test
+    async def test_get_additional_info_shapes(self):
+        char_response = {
+            "data": {
+                "Media": {
+                    "characters": {
+                        "pageInfo": {"hasNextPage": True, "lastPage": 3, "total": 60},
+                        "edges": [{"node": {"name": {"full": "Frieren"}}, "role": "MAIN"}],
+                    }
+                }
+            }
+        }
+        with mock.patch.object(self.dp, "_query_anilist", mock.AsyncMock(return_value=char_response)):
+            result = await self.dp.get_additional_info(101, "ANI", "char", page=2)
+        self.assertEqual(len(result), 3)
+        self.assertIn("`Frieren` (MAIN)", result[1])
+        self.assertEqual(result[2]["lastPage"], 3)
+
+        desc_response = {"data": {"Media": {"description": "Hello<br>World"}}}
+        with mock.patch.object(self.dp, "_query_anilist", mock.AsyncMock(return_value=desc_response)):
+            pic, text = await self.dp.get_additional_info(101, "ANI", "desc")
+        self.assertEqual(pic, "https://img.anili.st/media/101")
+        self.assertEqual(text, "Hello\nWorld")
+
+        with mock.patch.object(self.dp, "_query_anilist", mock.AsyncMock(return_value={"data": None})):
+            _, empty = await self.dp.get_additional_info(101, "ANI", "desc")
+            _, relations = await self.dp.get_additional_info(101, "ANI", "ls")
+        self.assertIsNone(empty)
+        self.assertEqual(relations, "No related series found.")
+
+    @async_test
+    async def test_translate_skips_without_language(self):
+        self.assertEqual(await self.dp._translate_if_configured("text"), "text")
+        self.assertIsNone(await self.dp._translate_if_configured(None))
+
+    @async_test
+    async def test_translate_failure_falls_back_to_original(self):
+        from anibot.utils.google_trans_new import google_new_transError
+
+        os.environ["PREFERRED_LANGUAGE"] = "es"
+        with mock.patch.object(self.dp.asyncio, "to_thread", _inline_to_thread), \
+                mock.patch.object(self.dp.tr, "translate", side_effect=google_new_transError("boom")):
+            self.assertEqual(await self.dp._translate_if_configured("Original"), "Original")
+
+    @async_test
+    async def test_translate_joins_list_results(self):
+        os.environ["PREFERRED_LANGUAGE"] = "es"
+        with mock.patch.object(self.dp.asyncio, "to_thread", _inline_to_thread), \
+                mock.patch.object(self.dp.tr, "translate", return_value=["Hola", "mundo"]):
+            translated = await self.dp._translate_if_configured("Hello world")
+        self.assertNotIn("[", translated)
+        self.assertIn("Hola", translated)
+        self.assertIn("mundo", translated)
+
+    @async_test
+    async def test_sfw_passes_is_adult_false_to_graphql(self):
+        mock_query = mock.AsyncMock(return_value={"data": {"Page": {"media": []}}})
+        with mock.patch.object(self.dp, "_query_anilist", mock_query):
+            await self.dp.get_archive("WINTER", 2024, page=1, sfw=True)
+            self.assertIs(mock_query.await_args.args[1].get("isAdult"), False)
+
+            await self.dp.browse_("trending", sfw=True)
+            self.assertIs(mock_query.await_args.args[1].get("isAdult"), False)
+
+            await self.dp.get_top_animes("Action", 1, 99, sfw=True)
+            self.assertIs(mock_query.await_args.args[1].get("isAdult"), False)
+
+
+# ---------------------------------------------------------------------------
+# anibot/utils/google_trans_new.py (offline)
+# ---------------------------------------------------------------------------
+
+
+class _FakeResponse:
+    def __init__(self, lines, status_code=200):
+        self._lines = lines
+        self.status_code = status_code
+        self.reason = "OK"
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def iter_lines(self, chunk_size=1024):
+        return iter(self._lines)
+
+    def raise_for_status(self):
+        return None
+
+
+class _FakeSession:
+    def __init__(self, response):
+        self.response = response
+        self.proxies = {}
+        self.sent = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def send(self, request=None, timeout=None):
+        self.sent.append((request, timeout))
+        return self.response
+
+
+def _rpc_line(parsed_root) -> bytes:
+    outer = [["wrb.fr", "MkEWBc", json.dumps(parsed_root), None]]
+    return json.dumps(outer).encode("utf-8")
+
+
+class TestGoogleTransNew(unittest.TestCase):
+    def setUp(self):
+        from anibot.utils import google_trans_new
+
+        self.gt = google_trans_new
+
+    def test_normalize_lang(self):
+        self.assertEqual(self.gt._normalize_lang("EN"), "en")
+        self.assertEqual(self.gt._normalize_lang(" Spanish "), "es")
+        self.assertEqual(self.gt._normalize_lang("zh-CN"), "zh-cn")
+        self.assertEqual(self.gt._normalize_lang(None), "auto")
+        self.assertEqual(self.gt._normalize_lang(""), "auto")
+        self.assertEqual(self.gt._normalize_lang("klingon"), "auto")
+
+    def test_constructor_hygiene(self):
+        default = self.gt.google_translator()
+        self.assertEqual(default.url_suffix, "com")
+        self.assertEqual(default.proxies, {})
+        self.assertTrue(default.url.startswith("https://translate.google.com/"))
+        bogus = self.gt.google_translator(url_suffix="invalid-tld", proxies="not-a-dict", timeout=9)
+        self.assertEqual(bogus.url_suffix, "com")
+        self.assertEqual(bogus.proxies, {})
+        self.assertEqual(bogus.timeout, 9)
+        jp = self.gt.google_translator(url_suffix="co.jp", proxies={"https": "http://proxy"})
+        self.assertEqual(jp.url_suffix, "co.jp")
+        self.assertEqual(jp.proxies, {"https": "http://proxy"})
+        self.assertNotIn("verify", vars(default))
+
+    def test_translate_and_detect_short_circuit_offline(self):
+        tr = self.gt.google_translator()
+        with mock.patch.object(self.gt.requests, "Session", side_effect=AssertionError("no network")):
+            self.assertEqual(tr.translate(None), "")
+            self.assertEqual(tr.translate(""), "")
+            self.assertTrue(tr.translate("x" * 5000).startswith("Warning"))
+            self.assertEqual(tr.detect(None), "")
+            self.assertEqual(tr.detect(""), "")
+            self.assertIsNone(tr.detect("x" * 5000))
+
+    def test_package_rpc_payload(self):
+        from urllib.parse import unquote
+
+        payload = self.gt.google_translator()._package_rpc("  hi  ", "auto", "es")
+        self.assertTrue(payload.startswith("f.req="))
+        rpc = json.loads(unquote(payload[len("f.req="):-1]))
+        inner = json.loads(rpc[0][0][1])
+        self.assertEqual(inner[0][:3], ["hi", "auto", "es"])
+
+    def test_translate_validates_target_language(self):
+        tr = self.gt.google_translator()
+        parsed_root = [["src"], [[[None, "tgt", None, None, None, [["Hola"], ["mundo"]]]]]]
+        session = _FakeSession(_FakeResponse([b")]}'", _rpc_line(parsed_root)]))
+        with mock.patch.object(self.gt.requests, "Session", return_value=session), \
+                mock.patch.object(tr, "_package_rpc", wraps=tr._package_rpc) as spy:
+            out = tr.translate("Hello world", lang_tgt="Spanish", lang_src="ENGLISH")
+        self.assertEqual(out, "Hola mundo ")
+        spy.assert_called_once_with("Hello world", "en", "es")
+
+        session = _FakeSession(_FakeResponse([_rpc_line(parsed_root)]))
+        with mock.patch.object(self.gt.requests, "Session", return_value=session):
+            with_pron = tr.translate("Hello world", lang_tgt="es", pronounce=True)
+        self.assertEqual(with_pron, ["Hola mundo ", "src", "tgt"])
+
+    def test_translate_bad_target_falls_back_to_auto_not_source_reset(self):
+        tr = self.gt.google_translator()
+        parsed_root = [[None], [[["Bonjour"]]]]
+        session = _FakeSession(_FakeResponse([_rpc_line(parsed_root)]))
+        with mock.patch.object(self.gt.requests, "Session", return_value=session), \
+                mock.patch.object(tr, "_package_rpc", wraps=tr._package_rpc) as spy:
+            out = tr.translate("Hi", lang_tgt="klingon", lang_src="fr")
+        self.assertEqual(out, "Bonjour")
+        spy.assert_called_once_with("Hi", "fr", "auto")
+
+    def test_translate_parse_error_raises_library_error(self):
+        tr = self.gt.google_translator()
+        session = _FakeSession(_FakeResponse([b'[["wrb.fr","MkEWBc","not json",null]]']))
+        with mock.patch.object(self.gt.requests, "Session", return_value=session):
+            with self.assertRaises(self.gt.google_new_transError):
+                tr.translate("Hi", lang_tgt="es")
+
+    def test_detect_parses_language(self):
+        tr = self.gt.google_translator()
+        session = _FakeSession(_FakeResponse([_rpc_line([[None, None, "ES"], []])]))
+        with mock.patch.object(self.gt.requests, "Session", return_value=session):
+            self.assertEqual(tr.detect("Hola"), ["ES", "spanish"])
+
+    def test_error_message_inference(self):
+        err_cls = self.gt.google_new_transError
+        tts = types.SimpleNamespace(lang_check=False, lang="xx")
+        self.assertIn("timeout", err_cls(tts=tts).msg)
+        for status, cause in ((403, "Bad token"), (429, "Rate limited"), (503, "Upstream"), (200, "Unsupported")):
+            rsp = types.SimpleNamespace(status_code=status, reason="R")
+            self.assertIn(cause, err_cls(tts=tts, response=rsp).msg)
+        bare = err_cls(tts=object(), response=types.SimpleNamespace(status_code=418, reason="Teapot"))
+        self.assertIn("418", bare.msg)
+        self.assertEqual(str(err_cls("custom")), "custom")
+
+
+# ---------------------------------------------------------------------------
+# anibot/plugins/bot.py
+# ---------------------------------------------------------------------------
+
+
+class TestBotPlugin(unittest.TestCase):
+    def setUp(self):
+        from anibot.plugins import bot
+
+        self.bot = bot
+        self.client = mock.AsyncMock()
+        self.message = mock.MagicMock()
+
+    def test_disable_registry_covers_newer_commands(self):
+        for cmd in ("archive", "staff", "progress", "sauce", "studio", "reverse", "watch"):
+            self.assertIn(cmd, self.bot.CMD)
+
+    @async_test
+    async def test_des_char_deeplink_accepts_three_tuple(self):
+        info = ("https://img.anili.st/media/101", "• `Frieren` (MAIN)", {"lastPage": 1, "total": 1})
+        with mock.patch.object(self.bot, "get_additional_info", mock.AsyncMock(return_value=info)) as fetch:
+            handled = await self.bot._handle_start_deeplink(
+                self.client, self.message, 555, "des_ANI_101_char"
+            )
+        self.assertTrue(handled)
+        fetch.assert_awaited_once_with("101", "ANI", "char")
+        self.client.send_photo.assert_awaited_once_with(555, info[0])
+        self.client.send_message.assert_awaited_once_with(555, "• `Frieren` (MAIN)")
+
+    @async_test
+    async def test_des_desc_deeplink_strips_spoiler_markers(self):
+        info = ("None", "Intro ~!twist!~ end")
+        with mock.patch.object(self.bot, "get_additional_info", mock.AsyncMock(return_value=info)) as fetch:
+            await self.bot._handle_start_deeplink(self.client, self.message, 7, "des_CHAR_9")
+        fetch.assert_awaited_once_with("9", "CHAR", "desc")
+        self.client.send_photo.assert_not_awaited()
+        self.client.send_message.assert_awaited_once_with(7, "Intro twist end")
+
+    @async_test
+    async def test_des_deeplink_without_text_sends_placeholder(self):
+        with mock.patch.object(self.bot, "get_additional_info", mock.AsyncMock(return_value=(None, None))):
+            await self.bot._handle_start_deeplink(self.client, self.message, 7, "des_ANI_1_desc")
+        self.client.send_message.assert_awaited_once_with(7, "No description available!!!")
+
+    @async_test
+    async def test_invalid_code_deeplink_is_rejected(self):
+        self.message.reply_text = mock.AsyncMock()
+        handled = await self.bot._handle_start_deeplink(self.client, self.message, 7, "code_not-an-id")
+        self.assertTrue(handled)
+        self.message.reply_text.assert_awaited_once()
+        self.assertIn("Invalid", self.message.reply_text.await_args.args[0])
+
+    @async_test
+    async def test_unknown_deeplink_not_handled(self):
+        self.assertFalse(
+            await self.bot._handle_start_deeplink(self.client, self.message, 7, "something_else")
+        )
+
+
+# ---------------------------------------------------------------------------
+# Static / AST hygiene across every anibot module
+# ---------------------------------------------------------------------------
+
+
+def _module_name(py_file: Path) -> str:
+    parts = list(py_file.relative_to(PROJECT_ROOT).with_suffix("").parts)
+    if parts[-1] == "__init__":
+        parts = parts[:-1]
+    return ".".join(parts)
+
+
+def _top_level_names(tree: ast.Module) -> set[str]:
+    names: set[str] = set()
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names.add(node.name)
+        elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            for target in targets:
+                names.update(n.id for n in ast.walk(target) if isinstance(n, ast.Name))
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                names.add(alias.asname or alias.name.split(".")[0])
+    return names
+
+
+class TestSourceHygiene(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.sources = {}
+        for py_file, src in _iter_package_sources():
+            cls.sources[py_file] = (src, ast.parse(src, filename=str(py_file)))
+
+    def test_every_module_compiles_without_warnings(self):
+        test_files = sorted((PROJECT_ROOT / "tests").glob("*.py"))
+        for py_file in list(self.sources) + test_files:
+            with self.subTest(file=py_file.name), warnings.catch_warnings():
+                warnings.simplefilter("error")
+                compile(py_file.read_text(encoding="utf-8"), str(py_file), "exec")
+
+    def test_no_bare_except(self):
+        offenders = [
+            f"{py_file.name}:{node.lineno}"
+            for py_file, (_, tree) in self.sources.items()
+            for node in ast.walk(tree)
+            if isinstance(node, ast.ExceptHandler) and node.type is None
+        ]
+        self.assertEqual(offenders, [])
+
+    def test_relative_imports_resolve(self):
+        exports = {_module_name(p): _top_level_names(tree) for p, (_, tree) in self.sources.items()}
+        problems = []
+        for py_file, (_, tree) in self.sources.items():
+            base = _module_name(py_file).split(".")
+            if py_file.name != "__init__.py":
+                base = base[:-1]
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.ImportFrom) or node.level == 0:
+                    continue
+                target_parts = base[: len(base) - (node.level - 1)]
+                if node.module:
+                    target_parts = target_parts + node.module.split(".")
+                target = ".".join(target_parts)
+                if target not in exports:
+                    problems.append(f"{py_file.name}:{node.lineno} missing module {target}")
+                    continue
+                for alias in node.names:
+                    if alias.name not in exports[target] and f"{target}.{alias.name}" not in exports:
+                        problems.append(f"{py_file.name}:{node.lineno} {target} lacks {alias.name}")
+        self.assertEqual(problems, [])
+
+    def test_no_unused_imports(self):
+        problems = []
+        for py_file, (_, tree) in self.sources.items():
+            loads = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
+            loads |= {n.value.id for n in ast.walk(tree) if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name)}
+            for node in tree.body:
+                if isinstance(node, ast.Assign) and any(
+                    isinstance(t, ast.Name) and t.id == "__all__" for t in node.targets
+                ):
+                    loads |= {
+                        c.value for c in ast.walk(node.value)
+                        if isinstance(c, ast.Constant) and isinstance(c.value, str)
+                    }
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    names = [a.asname or a.name.split(".")[0] for a in node.names]
+                elif isinstance(node, ast.ImportFrom) and node.module != "__future__":
+                    names = [a.asname or a.name for a in node.names if a.name != "*"]
+                else:
+                    continue
+                problems.extend(f"{py_file.name}:{node.lineno} {n}" for n in names if n not in loads)
+        self.assertEqual(problems, [])
+
+    def _callback_patterns(self) -> list[tuple[str, int, str]]:
+        patterns = []
+        for py_file, (_, tree) in self.sources.items():
+            for node in ast.walk(tree):
+                if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                        and node.func.attr == "regex"):
+                    continue
+                values = [kw.value for kw in node.keywords if kw.arg == "pattern"] + list(node.args[:1])
+                for value in values:
+                    if isinstance(value, ast.Constant) and isinstance(value.value, str):
+                        patterns.append((py_file.name, node.lineno, value.value))
+        return patterns
+
+    def test_each_callback_routes_to_exactly_one_handler(self):
+        """Pyrogram's filters.regex uses re.search: unanchored prefixes can steal callbacks."""
+        samples = [
+            "page_ANIME_abc123_2_True_123", "pgstudio_2_abc123_True_123",
+            "stuani_1_55_1_abc123_True_123", "btn_101_True_123", "topanimu_Action_2_123",
+            "settogl_sfw_-100123", "settogl_call_-100123", "headlines_lchd_-100123",
+            "headlines_call_-100123", "cui_call_-100123", "myacc_5_123", "myfavs_5_yes_123",
+            "myfavqry_CHAR_5_1_yes_123", "getusrbc_123", "fav_CHARACTER_7_abc123_1_123",
+            "lsadd_ANIME_101_123", "lsupdt_ANIME_101_9_123", "lsas_0_ANIME_101_123",
+            "lsus_0_ANIME_101_9_123", "dlt_0_ANIME_101_9_abc123_1_123", "browse_popular_123",
+            "desc_101_ANI_True_123", "ls_101_ANI_True_123", "char_101_ANI_True_1_123",
+            "desc_7_CHAR_abc123_1_True_123", "lsc_7_abc123_1_True_123",
+            "lsca_7_1_abc123_1_True_123", "lscm_7_0_abc123_1_True_123",
+            "arch_WINTER_2024_1_123", "stf_info_abc123_1_123", "stf_media_abc123_1_123",
+            "stf_char_abc123_1_123", "progmenu_ANIME_101_123", "prog_ANIME_101_5_123",
+            "help_Anilist_123", "hlplist_123", "fill_abc123_0_123", "quoteref_123",
+            "sauce_1_abc123_123", "tracech_1_abc123_123", "watch_5_0_123", "wol_abc123_123",
+            "sched_2_123",
+        ]
+        patterns = self._callback_patterns()
+        self.assertGreater(len(patterns), 20)
+        for data in samples:
+            matches = [f"{f}:{ln} {p}" for f, ln, p in patterns if re.search(p, data)]
+            with self.subTest(callback=data):
+                self.assertEqual(len(matches), 1, f"{data!r} matched {matches}")
+
+
+if __name__ == "__main__":
+    unittest.main()

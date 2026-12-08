@@ -1,0 +1,45 @@
+import logging
+from typing import Optional
+from pyrogram import Client
+from ..utils.misc import restart_anibot
+
+logger = logging.getLogger(__name__)
+
+
+class HanabiClient(Client):
+    user_client: Optional[Client] = None
+
+    def _display_name(self) -> str:
+        me = getattr(self, "me", None)
+        return (
+            getattr(me, "first_name", None)
+            or getattr(me, "username", None)
+            or getattr(self, "name", "anibot")
+        )
+
+    async def restart_hanabi(self, update_req: bool = False, hard: bool = False) -> bool:
+        await self.stop_hanabi()
+        return restart_anibot(update_req, hard)
+
+    async def stop_hanabi(self):
+        if isinstance(self.user_client, Client):
+            try:
+                await self.user_client.stop(block=False)
+            except ConnectionError:
+                pass
+        try:
+            return await self.stop(block=False)
+        except ConnectionError:
+            return None
+
+    async def start(self, *args, **kwargs):
+        result = await super().start(*args, **kwargs)
+        logger.info("Logged in as %s.", self._display_name())
+        return result
+
+    async def stop(self, block: bool = True, *args, **kwargs):
+        account_name = self._display_name()
+        result = await super().stop(block, *args, **kwargs)
+        logger.info("Logged out from %s.", account_name)
+        return result
+

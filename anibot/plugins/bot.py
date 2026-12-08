@@ -1,0 +1,1078 @@
+"""Bot administration, group command toggles, deep-link routing, stats, and owner tools."""
+
+import asyncio
+from contextlib import suppress
+import html
+import io
+import sys
+import time
+import traceback
+
+import aiohttp
+from bson.errors import InvalidId
+from bson.objectid import ObjectId
+from natsort import natsorted
+from pyrogram import Client, filters
+from pyrogram.enums import ChatMemberStatus, ChatType, ParseMode
+from pyrogram.errors import (
+    ChannelInvalid,
+    ChannelPrivate,
+    ChatIdInvalid,
+    FloodWait,
+    MessageNotModified,
+    PeerIdInvalid,
+    RPCError,
+    UserNotParticipant,
+    WebpageCurlFailed,
+    WebpageMediaEmpty,
+)
+from pyrogram.types import (
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    LinkPreviewOptions,
+    Message,
+)
+
+from .. import (
+    BOT_NAME,
+    HELP_DICT,
+    OWNER,
+    TRIGGERS as trg,
+    anibot,
+    get_session,
+)
+from ..utils.data_parser import (
+    get_additional_info,
+    get_anime,
+    get_recommendations,
+)
+from ..utils.db import get_collection
+from ..utils.helper import (
+    AUTH_USERS,
+    IGNORE,
+    USER_JSON,
+    check_user,
+    clog,
+    control_user,
+    get_btns,
+    invalidate_disabled_cmds_cache,
+    invalidate_ignored_user_cache,
+    is_cmd_disabled,
+)
+from .anilist import auth_link_cmd, code_cmd, failed_pic, logout_cmd
+
+USERS = get_collection("USERS")
+GROUPS = get_collection("GROUPS")
+SFW_GROUPS = get_collection("SFW_GROUPS")
+GUI = get_collection("GROUP_UI")
+DC = get_collection("DISABLED_CMDS")
+AG = get_collection("AIRING_GROUPS")
+CR_GRPS = get_collection("CRUNCHY_GROUPS")
+HD_GRPS = get_collection("HEADLINES_GROUPS")
+TOPIC_GRPS = get_collection("TOPIC_GROUPS")
+MAL_HD_GRPS = get_collection("MAL_HEADLINES_GROUPS")
+SP_GRPS = get_collection("SUBSPLEASE_GROUPS")
+CC = get_collection("CONNECTED_CHANNELS")
+
+CHAT_OWNER = ChatMemberStatus.OWNER
+MEMBER = ChatMemberStatus.MEMBER
+ADMINISTRATOR = ChatMemberStatus.ADMINISTRATOR
+
+CMD = [
+    "anime",
+    "anilist",
+    "character",
+    "manga",
+    "airing",
+    "help",
+    "schedule",
+    "fillers",
+    "top",
+    "reverse",
+    "sauce",
+    "watch",
+    "start",
+    "ping",
+    "flex",
+    "me",
+    "activity",
+    "user",
+    "favourites",
+    "gettags",
+    "quote",
+    "getgenres",
+    "connect",
+    "browse",
+    "studio",
+    "archive",
+    "staff",
+    "progress",
+]
+
+_HELP_INTRO_TEXT = (
+    "This is a small guide on how to use me\n\n"
+    "**Basic Commands:**\n"
+    "Use /ping or !ping cmd to check if bot is online\n"
+    "Use /start or !start cmd to start bot in group or pm\n"
+    "Use /help or !help cmd to get interactive help on available bot cmds\n"
+    "Use /feedback cmd to contact bot owner"
+)
+
+_OWNER_HELP_TEXT = (
+    "Owners / Sudos can also use\n\n"
+    "- __/term__ `to run a cmd in terminal (60s timeout; /termwait for no timeout)`\n"
+    "- __/eval__ `to run a python code like `__/eval print('UwU')__` `\n"
+    "- __/stats__ `to get stats on bot like no. of users, grps and authorised users`\n"
+    "- __/dbcleanup__ `to remove obsolete/useless entries in database`\n\n"
+    "Apart from above shown cmds"
+)
+
+
+def _invalidate_disabled_cache(chat_id: int) -> None:
+    """Invalidate helper.py's in-memory DISABLED_CMDS TTL cache for chat_id."""
+    invalidate_disabled_cmds_cache(chat_id)
+
+
+async def _reply_temp(message: Message, text: str, delay: float = 5.0) -> None:
+    """Reply with a temporary message and delete it after delay seconds."""
+    sent = await message.reply_text(text)
+    await asyncio.sleep(delay)
+    with suppress(RPCError):
+        await sent.delete()
+
+
+async def _is_chat_admin(client: Client, chat_id: int) -> bool:
+    """Check whether the message sender is a bot owner, group admin/owner, or anonymous chat admin."""
+    user_info = {"id": message.from_user.id} if message.from_user else None
+    if user_info and "id" in user_info:
+        user_id = user_info["id"]
+        if user_id in OWNER:
+            return True
+        try:
+            member = await client.get_chat_member(chat_id, user_id)
+        except (UserNotParticipant, PeerIdInvalid, RPCError):
+            return False
+        return member.status in (ADMINISTRATOR, CHAT_OWNER)
+
+    sender_chat = {"id": message.sender_chat.id} if message.sender_chat else None
+    if sender_chat and sender_chat.get("id") == chat_id:
+        return True
+    return False
+
+
+async def _is_chat_owner(client: Client, chat_id: int, user_id: int) -> bool:
+    """Return True if user_id is the chat creator/owner (or a bot owner)."""
+    if user_id in OWNER:
+        return True
+    try:
+        member = await client.get_chat_member(chat_id, user_id)
+    except (UserNotParticipant, PeerIdInvalid, RPCError):
+        return False
+    return member.status == CHAT_OWNER
+
+
+_DISABLE_FILTER = ~filters.private & filters.command(
+    ["disable", f"disable{BOT_NAME}", "enable", f"enable{BOT_NAME}"],
+    prefixes=trg,
+)
+
+
+@anibot.on_message(_DISABLE_FILTER)
+@anibot.on_edited_message(_DISABLE_FILTER)
+@control_user
+async def en_dis__able_cmd(client: Client, message: Message):
+    """Enable or disable specific bot commands in a group chat."""
+    chat_id = message.chat.id
+    if not await _is_chat_admin(client, chat_id, message):
+        return
+
+    parts = (message.text or message.caption or "").split(None, 1)
+    is_enable = "enable" in parts[0].lower()
+    if len(parts) < 2 or not parts[1].strip():
+        action_word = "enabled" if is_enable else "disabled"
+        await _reply_temp(message, f"No command specified to be {action_word}!!!")
+        return
+
+    requested_cmds = list(dict.fromkeys(parts[1].lower().split()))
+    if not set(requested_cmds).issubset(CMD):
+        await message.reply_text("Hee, is that a command?!")
+        return
+
+    disabled_doc = await DC.find_one({"_id": chat_id})
+    if disabled_doc is None:
+        if is_enable:
+            await _reply_temp(message, "Command already enabled!!!")
+            return
+        await DC.insert_one({"_id": chat_id, "cmd_list": " ".join(requested_cmds)})
+        _invalidate_disabled_cache(chat_id)
+        await _reply_temp(message, "Command disabled!!!")
+        return
+
+    current_disabled = disabled_doc.get("cmd_list", "").split()
+    if is_enable:
+        if not any(cmd in current_disabled for cmd in requested_cmds):
+            await _reply_temp(message, "Command already enabled!!!")
+            return
+        updated_cmds = [cmd for cmd in current_disabled if cmd not in requested_cmds]
+        if not updated_cmds:
+            await DC.delete_one({"_id": chat_id})
+        else:
+            await DC.update_one(
+                {"_id": chat_id},
+                {"$set": {"cmd_list": " ".join(updated_cmds)}},
+            )
+        _invalidate_disabled_cache(chat_id)
+        await _reply_temp(message, "Command enabled!!!")
+    else:
+        if set(requested_cmds).issubset(current_disabled):
+            await _reply_temp(message, "Command already disabled!!!")
+            return
+        updated_cmds = list(dict.fromkeys(current_disabled + requested_cmds))
+        await DC.update_one(
+            {"_id": chat_id},
+            {"$set": {"cmd_list": " ".join(updated_cmds)}},
+        )
+        _invalidate_disabled_cache(chat_id)
+        await _reply_temp(message, "Command disabled!!!")
+
+
+_DISABLED_FILTER = ~filters.private & filters.command(
+    ["disabled", f"disabled{BOT_NAME}"],
+    prefixes=trg,
+)
+
+
+@anibot.on_message(_DISABLED_FILTER)
+@anibot.on_edited_message(_DISABLED_FILTER)
+@control_user
+async def list_disabled(client: Client, message: Message):
+    """List all disabled commands in the current group."""
+    disabled_doc = await DC.find_one({"_id": message.chat.id})
+    raw_cmds = (disabled_doc or {}).get("cmd_list", "").strip()
+    if not raw_cmds:
+        await message.reply_text("No commands disabled in this group!!!")
+        return
+    chat_title = (
+        getattr(message.chat, "title", None)
+        or getattr(message.chat, "username", None)
+        or str(message.chat.id)
+    )
+    formatted_cmds = "\n".join(raw_cmds.split())
+    await message.reply_text(
+        f"List of commands disabled in **{chat_title}**\n\n{formatted_cmds}"
+    )
+
+
+_DBCLEANUP_FILTER = filters.user(OWNER) & filters.command(
+    ["dbcleanup", f"dbcleanup{BOT_NAME}"], prefixes=trg
+)
+
+
+@anibot.on_message(_DBCLEANUP_FILTER)
+@anibot.on_edited_message(_DBCLEANUP_FILTER)
+@control_user
+async def db_cleanup(client: Client, message: Message):
+    """Prune unreachable groups and invalid/pending authorized users from MongoDB."""
+    removed_count = 0
+    removed_entries: list[str] = []
+    start_ts = time.perf_counter()
+    status_msg = await message.reply_text("Starting database cleanup in 5 seconds")
+    ping_ms = (time.perf_counter() - start_ts) * 1000
+    await asyncio.sleep(5)
+
+    await status_msg.edit_text("Checking 1st collection!!!")
+    group_docs = [doc async for doc in GROUPS.find()]
+    for group_doc in group_docs:
+        group_id = group_doc["_id"]
+        await asyncio.sleep(2)
+        for attempt in range(2):
+            try:
+                await client.get_chat(group_id)
+                break
+            except (
+                ChannelPrivate,
+                ChannelInvalid,
+                PeerIdInvalid,
+                ChatIdInvalid,
+                KeyError,
+                ValueError,
+            ):
+                removed_count += 1
+                removed_entries.append(str(group_doc))
+                await GROUPS.delete_one({"_id": group_id})
+                await SFW_GROUPS.delete_one({"_id": int(group_id)})
+                await GUI.delete_one({"_id": int(group_id)})
+                await DC.delete_one({"_id": group_id})
+                _invalidate_disabled_cache(group_id)
+                await AG.delete_one({"_id": group_id})
+                await HD_GRPS.delete_one({"_id": group_id})
+                await MAL_HD_GRPS.delete_one({"_id": group_id})
+                await SP_GRPS.delete_one({"_id": group_id})
+                await CR_GRPS.delete_one({"_id": group_id})
+                await TOPIC_GRPS.delete_one({"_id": group_id})
+                break
+            except FloodWait as flood_err:
+                wait_seconds = getattr(flood_err, "value", 5) + 5
+                await asyncio.sleep(wait_seconds)
+                if attempt == 1:
+                    break
+
+    await asyncio.sleep(5)
+    await status_msg.edit_text("Checking 2nd collection!!!")
+    auth_docs = [doc async for doc in AUTH_USERS.find()]
+    for auth_doc in auth_docs:
+        user_id = auth_doc.get("id")
+        if user_id == "pending":
+            removed_count += 1
+            removed_entries.append(str(auth_doc))
+            await AUTH_USERS.delete_one({"_id": auth_doc["_id"]})
+            continue
+        if user_id is None:
+            continue
+        await asyncio.sleep(2)
+        for attempt in range(2):
+            try:
+                await client.get_users(user_id)
+                break
+            except (PeerIdInvalid, KeyError, ValueError):
+                removed_count += 1
+                removed_entries.append(str(auth_doc))
+                await AUTH_USERS.delete_one({"_id": auth_doc["_id"]})
+                break
+            except FloodWait as flood_err:
+                wait_seconds = getattr(flood_err, "value", 5) + 5
+                await asyncio.sleep(wait_seconds)
+                if attempt == 1:
+                    break
+
+    await asyncio.sleep(5)
+    total_groups = await GROUPS.estimated_document_count()
+    total_sfw_groups = await SFW_GROUPS.estimated_document_count()
+    total_auth_users = await AUTH_USERS.estimated_document_count()
+
+    if removed_count == 0:
+        summary = (
+            "Database seems to be accurate, no changes to be made!!!\n\n"
+            f"**Groups:** `{total_groups}`\n"
+            f"**SFW Groups:** `{total_sfw_groups}`\n"
+            f"**Authorised Users:** `{total_auth_users}`\n"
+            f"**Ping:** `{ping_ms:.2f} ms`"
+        )
+    else:
+        summary = (
+            f"{removed_count} entries removed from database!!!\n\n"
+            "**New Data:**\n"
+            f"    __Groups:__ `{total_groups}`\n"
+            f"    __SFW Groups:__ `{total_sfw_groups}`\n"
+            f"    __Authorised Users:__ `{total_auth_users}`\n\n"
+            f"**Ping:** `{ping_ms:.2f} ms`"
+        )
+        entries_text = "\n\n".join(removed_entries)
+        if len(entries_text) > 4095:
+            with io.BytesIO(entries_text.encode("utf-8")) as entries_buf:
+                entries_buf.name = "entries.txt"
+                await status_msg.reply_document(entries_buf)
+        else:
+            await status_msg.reply_text(entries_text)
+
+    with suppress(MessageNotModified):
+        await status_msg.edit_text(summary)
+
+
+_START_FILTER = filters.command(["start", f"start{BOT_NAME}"], prefixes=trg)
+
+
+async def _handle_start_deeplink(
+    client: Client, message: Message, user_id: int, payload: str
+) -> bool:
+    """Process `/start <payload>` deep links in private chats. Returns True if handled."""
+    if payload == "help":
+        await _send_help(client, message, message)
+        return True
+    if payload == "auth":
+        USER_JSON.pop(user_id, None)
+        await auth_link_cmd(client, message)
+        return True
+    if payload == "logout":
+        USER_JSON.pop(user_id, None)
+        await logout_cmd(client, message)
+        return True
+
+    if payload.startswith("code_"):
+        token_id = payload.split("_", 1)[1]
+        try:
+            obj_id = ObjectId(token_id)
+        except InvalidId:
+            await message.reply_text("Invalid authorization link. Please retry /auth.")
+            return True
+        auth_doc = await AUTH_USERS.find_one({"_id": obj_id})
+        if not auth_doc or not auth_doc.get("code"):
+            await message.reply_text(
+                "Authorization link expired or already used. Please retry /auth."
+            )
+            return True
+        await code_cmd(auth_doc["code"], message)
+        return True
+
+    parts = payload.split("_")
+    prefix = parts[0]
+
+    if prefix == "des" and len(parts) >= 3:
+        req_mode = parts[3] if len(parts) > 3 else "desc"
+        info_result = await get_additional_info(parts[2], parts[1], req_mode)
+        pic = info_result[0] if info_result else None
+        result_text = info_result[1] if info_result and len(info_result) > 1 else None
+        if pic and pic != "None":
+            try:
+                await client.send_photo(user_id, pic)
+            except (WebpageMediaEmpty, WebpageCurlFailed):
+                await client.send_photo(user_id, failed_pic)
+        cleaned = (
+            result_text.replace("~!", "").replace("!~", "").strip()
+            if isinstance(result_text, str)
+            else ""
+        )
+        if cleaned:
+            await client.send_message(user_id, cleaned[:4096])
+        else:
+            await client.send_message(user_id, "No description available!!!")
+        return True
+
+    if prefix == "anime" and len(parts) >= 2 and parts[1].isdigit():
+        is_auth = bool(await AUTH_USERS.find_one({"id": user_id}))
+        result = await get_anime({"id": int(parts[1])}, user=user_id, auth=is_auth)
+        if len(result) == 1:
+            await client.send_message(user_id, result[0])
+            return True
+        pic, caption = result[0], result[1]
+        buttons = get_btns("ANIME", result=result, user=user_id, auth=is_auth)
+        try:
+            await client.send_photo(
+                user_id, pic, caption=caption, reply_markup=buttons
+            )
+        except (WebpageMediaEmpty, WebpageCurlFailed):
+            await client.send_photo(
+                user_id, failed_pic, caption=caption, reply_markup=buttons
+            )
+        return True
+
+    if prefix == "anirec" and len(parts) >= 2 and parts[1].isdigit():
+        recommendations = await get_recommendations(parts[1])
+        await client.send_message(
+            user_id,
+            recommendations[:4096],
+            link_preview_options=LinkPreviewOptions(is_disabled=True),
+        )
+        return True
+
+    return False
+
+
+@anibot.on_message(_START_FILTER)
+@anibot.on_edited_message(_START_FILTER)
+@control_user
+async def start_(client: Client, message: Message):
+    """Handle /start in private chats (including deep links) and groups."""
+    chat_id = message.chat.id
+    if await is_cmd_disabled(chat_id, "start"):
+        return
+
+    bot_me = await client.get_me()
+    is_private = message.chat.type == ChatType.PRIVATE
+    user_id = (message.from_user.id if message.from_user else 0)
+
+    if is_private and user_id:
+        if user_id not in OWNER and not await USERS.find_one({"id": user_id}):
+            from_user = message.from_user
+            user_title = (
+                (from_user.username or from_user.first_name)
+                if from_user
+                else str(user_id)
+            ) or str(user_id)
+            await USERS.insert_one({"id": user_id, "user": user_title})
+            safe_title = html.escape(user_title)
+            await clog(
+                "ANIBOT",
+                (
+                    "New User started bot\n\n"
+                    f'<a href="tg://user?id={user_id}">{safe_title}</a>\n'
+                    f"ID: <code>{user_id}</code>"
+                ),
+                "NEW_USER",
+            )
+
+        tokens = (message.text or message.caption or "").split(None, 1)
+        if len(tokens) > 1:
+            payload = tokens[1].split()[0]
+            if await _handle_start_deeplink(client, message, message, user_id, payload):
+                return
+
+        await message.reply_text(
+            f"Kon'nichiwa!!!\n"
+            f"I'm {bot_me.first_name} bot and I can help you get info on "
+            f"Animes, Mangas, Characters, Airings, Schedules, Watch "
+            f"Orders of Animes, etc.\n\n"
+            f"For more info send /help in here. "
+            f"If you wish to use me in a group start me by "
+            f"/start{BOT_NAME} command after adding me in the group."
+        )
+    else:
+        if not await GROUPS.find_one({"_id": chat_id}):
+            group_title = (
+                getattr(message.chat, "username", None)
+                or getattr(message.chat, "title", None)
+                or str(chat_id)
+            )
+            await GROUPS.insert_one({"_id": chat_id, "grp": group_title})
+            await clog(
+                "ANIBOT",
+                f"Bot added to a new group\n\n{group_title}\nID: `{chat_id}`",
+                "NEW_GROUP",
+            )
+        await message.reply_text("Bot seems online!!!")
+
+
+_HELP_FILTER = filters.command(["help", f"help{BOT_NAME}"], prefixes=trg)
+
+
+async def _send_help(client: Client, message: Message) -> None:
+    """Render interactive help menu in PM (or for owners) or a PM redirect link in groups."""
+    chat_id = message.chat.id
+    if await is_cmd_disabled(chat_id, "help"):
+        return
+
+    bot_username = (await client.get_me()).username
+    help_pm_markup = InlineKeyboardMarkup(
+        [[InlineKeyboardButton("Help", url=f"https://t.me/{bot_username}?start=help")]]
+    )
+
+    user_info = {"id": message.from_user.id} if message.from_user else None
+    if not user_info or "id" not in user_info:
+        await message.reply_text(
+            text="Click below button for bot help",
+            reply_markup=help_pm_markup,
+        )
+        return
+
+    user_id = user_info["id"]
+    buttons = help_btns(user_id)
+    if user_id in OWNER:
+        await message.reply_text(_HELP_INTRO_TEXT, reply_markup=buttons)
+        await message.reply_text(_OWNER_HELP_TEXT)
+    elif message.chat.type == ChatType.PRIVATE or chat_id == user_id:
+        await message.reply_text(_HELP_INTRO_TEXT, reply_markup=buttons)
+    else:
+        await message.reply_text(
+            "Click below button for bot help",
+            reply_markup=help_pm_markup,
+        )
+
+
+@anibot.on_message(_HELP_FILTER)
+@anibot.on_edited_message(_HELP_FILTER)
+@control_user
+async def help_(client: Client, message: Message):
+    """Display interactive help menu."""
+    await _send_help(client, message, message)
+
+
+_CONNECT_FILTER = filters.command(
+    ["connect", f"connect{BOT_NAME}", "disconnect", f"disconnect{BOT_NAME}"],
+    prefixes=trg,
+)
+
+
+@anibot.on_message(_CONNECT_FILTER)
+@anibot.on_edited_message(_CONNECT_FILTER)
+@control_user
+async def connect_(client: Client, message: Message):
+    """Connect or disconnect a channel/supergroup to a user's AniList session."""
+    chat_id = message.chat.id
+    if await is_cmd_disabled(chat_id, "connect"):
+        return
+
+    bot_username = (await client.get_me()).username
+    pm_markup = InlineKeyboardMarkup(
+        [[InlineKeyboardButton("Bot PM", url=f"https://t.me/{bot_username}")]]
+    )
+
+    user_info = {"id": message.from_user.id} if message.from_user else None
+    if not user_info or "id" not in user_info:
+        await message.reply_text(
+            "Go to bot pm to connect channel",
+            reply_markup=pm_markup,
+        )
+        return
+
+    user_id = user_info["id"]
+    tokens = (message.text or message.caption or "").split()
+    is_disconnect = "disconnect" in tokens[0].lower()
+
+    if message.chat.type == ChatType.PRIVATE or chat_id == user_id:
+        if len(tokens) < 2:
+            cmd_example = "disconnect" if is_disconnect else "connect"
+            await message.reply_text(
+                f"Please provide the channel id you wish to {cmd_example}!!!\n"
+                f"Example: /{cmd_example} -100xxxxxxxxx"
+            )
+            return
+        channel_id = tokens[1].strip()
+        if not (channel_id.startswith("-100") and channel_id[1:].isdigit()):
+            await message.reply_text("Please enter the full channel ID!!!")
+            return
+
+        existing_doc = await CC.find_one({"_id": channel_id})
+        if not is_disconnect:
+            if existing_doc:
+                await message.reply_text(
+                    "Channel already connected\n"
+                    "If someone else has access to it who doesn't own "
+                    "the channel, contact @hanabi_support"
+                )
+                return
+            await CC.insert_one({"_id": channel_id, "usr": user_id})
+            await message.reply_text("Successfully connected the channel")
+        else:
+            if existing_doc and existing_doc.get("usr") == user_id:
+                await CC.delete_one({"_id": channel_id})
+                await message.reply_text("Successfully disconnected the channel")
+            else:
+                await message.reply_text("Channel not connected")
+    else:
+        if await _is_chat_owner(client, chat_id, user_id):
+            chat_id_str = str(chat_id)
+            if not is_disconnect:
+                await CC.update_one(
+                    {"_id": chat_id_str},
+                    {"$set": {"usr": user_id}},
+                    upsert=True,
+                )
+                await message.reply_text("Successfully connected the channel")
+            else:
+                deleted = await CC.delete_one({"_id": chat_id_str})
+                if deleted.deleted_count:
+                    await message.reply_text("Successfully disconnected the channel")
+                else:
+                    await message.reply_text("Channel not connected")
+            return
+
+        await message.reply_text(
+            "Click below button for bot help",
+            reply_markup=pm_markup,
+        )
+
+
+@anibot.on_callback_query(filters.regex(pattern=r"^help_(.*)"))
+@check_user
+async def help_dicc_parser(client: Client, cq: CallbackQuery):
+    """Show help text for a selected category."""
+    parts = (cq.data or "").split("_")
+    if len(parts) < 3:
+        await cq.answer()
+        return
+    _, category, user_id = parts[0], parts[1], parts[-1]
+    help_text = HELP_DICT.get(category)
+    if not help_text:
+        await cq.answer("Help topic not found.", show_alert=True)
+        return
+    await cq.answer()
+    back_markup = InlineKeyboardMarkup(
+        [[InlineKeyboardButton("Back", callback_data=f"hlplist_{user_id}")]]
+    )
+    with suppress(MessageNotModified):
+        await cq.edit_message_text(text=help_text, reply_markup=back_markup)
+
+
+@anibot.on_callback_query(filters.regex(pattern=r"^hlplist_(.*)"))
+@check_user
+async def help_list_parser(client: Client, cq: CallbackQuery):
+    """Return to the main help category keyboard."""
+    await cq.answer()
+    user_id = (cq.data or "").split("_")[-1]
+    buttons = help_btns(user_id)
+    with suppress(MessageNotModified):
+        await cq.edit_message_text(text=_HELP_INTRO_TEXT, reply_markup=buttons)
+
+
+def help_btns(user_id: int | str) -> InlineKeyboardMarkup:
+    """Build 2-column inline keyboard for HELP_DICT topics."""
+    row: list[InlineKeyboardButton] = []
+    rows: list[list[InlineKeyboardButton]] = []
+    for topic in natsorted(HELP_DICT.keys()):
+        row.append(
+            InlineKeyboardButton(topic, callback_data=f"help_{topic}_{user_id}")
+        )
+        if len(row) == 2:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    return InlineKeyboardMarkup(rows)
+
+
+_STATS_FILTER = filters.user(OWNER) & filters.command(
+    ["stats", f"stats{BOT_NAME}"], prefixes=trg
+)
+
+
+@anibot.on_message(_STATS_FILTER)
+@anibot.on_edited_message(_STATS_FILTER)
+@control_user
+async def stats_(client: Client, message: Message):
+    """Report database collection counts, GitHub repo metrics, and bot latency."""
+    start_ts = time.perf_counter()
+    status_msg = await message.reply_text("Collecting Stats!!!")
+    ping_ms = (time.perf_counter() - start_ts) * 1000
+
+    (
+        users_count,
+        auth_users_count,
+        groups_count,
+        sfw_groups_count,
+        lc_headlines_count,
+        mal_headlines_count,
+        subsplease_count,
+        airing_count,
+        crunchyroll_count,
+    ) = await asyncio.gather(
+        USERS.estimated_document_count(),
+        AUTH_USERS.estimated_document_count(),
+        GROUPS.estimated_document_count(),
+        SFW_GROUPS.estimated_document_count(),
+        HD_GRPS.estimated_document_count(),
+        MAL_HD_GRPS.estimated_document_count(),
+        SP_GRPS.estimated_document_count(),
+        AG.estimated_document_count(),
+        CR_GRPS.estimated_document_count(),
+    )
+
+    repo_data: dict = {}
+    try:
+        session = await get_session()
+        async with session.get(
+            "https://api.github.com/repos/lostb053/anibot"
+        ) as resp:
+            if resp.status == 200:
+                payload = await resp.json()
+                if isinstance(payload, dict):
+                    repo_data = payload
+    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
+        repo_data = {}
+
+    stars = repo_data.get("stargazers_count", "N/A")
+    forks = repo_data.get("forks", "N/A")
+
+    with suppress(MessageNotModified):
+        await status_msg.edit_text(
+            "Stats:-\n\n"
+            f"**Users:** {users_count}\n"
+            f"**Authorised Users:** {auth_users_count}\n"
+            f"**Groups:** {groups_count}\n"
+            f"**Airing Groups:** {airing_count}\n"
+            f"**Crunchyroll Groups:** {crunchyroll_count}\n"
+            f"**Subsplease Groups:** {subsplease_count}\n"
+            f"**LC Headline Groups:** {lc_headlines_count}\n"
+            f"**MAL Headline Groups:** {mal_headlines_count}\n"
+            f"**SFW Groups:** {sfw_groups_count}\n"
+            f"**Stargazers:** {stars}\n"
+            f"**Forks:** {forks}\n"
+            f"**Ping:** `{ping_ms:.2f} ms`"
+        )
+
+
+_SETTOPIC_FILTER = ~filters.private & filters.command(
+    ["settopic", f"settopic{BOT_NAME}"], prefixes=trg
+)
+
+
+@anibot.on_message(_SETTOPIC_FILTER)
+@anibot.on_edited_message(_SETTOPIC_FILTER)
+@control_user
+async def set_topic_cmd(client: Client, message: Message):
+    """Bind or clear forum topic for scheduled feed notifications."""
+    chat_id = message.chat.id
+    if not await _is_chat_admin(client, chat_id, message):
+        return await message.reply_text("Only group admins can configure feed topics.")
+
+    args = (message.text or message.caption or "").split(None, 1)
+    if len(args) > 1 and args[1].strip().lower() == "clear":
+        await TOPIC_GRPS.delete_one({"_id": chat_id})
+        return await message.reply_text(
+            "Cleared feed topic binding; notifications will go to General."
+        )
+
+    thread_id = (
+        getattr(message, "message_thread_id", None)
+        if getattr(message, "is_topic_message", False)
+        else None
+    )
+    if not thread_id:
+        return await message.reply_text(
+            "Run `/settopic` inside a forum topic to bind feed notifications there, "
+            "or `/settopic clear` to reset."
+        )
+
+    await TOPIC_GRPS.update_one(
+        {"_id": chat_id},
+        {"$set": {"thread_id": thread_id}},
+        upsert=True,
+    )
+    await message.reply_text(
+        f"Bound scheduled feed notifications to this topic (`{thread_id}`)."
+    )
+
+
+_PING_FILTER = filters.command(["ping", f"ping{BOT_NAME}"], prefixes=trg)
+
+
+@anibot.on_message(_PING_FILTER)
+@anibot.on_edited_message(_PING_FILTER)
+@control_user
+async def pong_(client: Client, message: Message):
+    """Check bot responsiveness and round-trip edit latency."""
+    if await is_cmd_disabled(message.chat.id, "ping"):
+        return
+    start_ts = time.perf_counter()
+    ping_msg = await message.reply_text("Ping...")
+    ping_ms = (time.perf_counter() - start_ts) * 1000
+    await ping_msg.edit_text(f"__Pong!!!__\n`{ping_ms:.2f} ms`")
+
+
+_FEED_FILTER = filters.private & filters.command(
+    ["feedback", f"feedback{BOT_NAME}"], prefixes=trg
+)
+
+
+@anibot.on_message(_FEED_FILTER)
+@anibot.on_edited_message(_FEED_FILTER)
+@control_user
+async def feed_(client: Client, message: Message):
+    """Provide contact details for bot feedback and support."""
+    owner_mention = None
+    if OWNER:
+        try:
+            owner_user = await client.get_users(OWNER[0])
+            if owner_user.username:
+                owner_mention = f"@{owner_user.username}"
+            elif owner_user.first_name:
+                owner_mention = f"[{owner_user.first_name}](tg://user?id={OWNER[0]})"
+        except (PeerIdInvalid, RPCError, IndexError):
+            owner_mention = None
+
+    contact_text = (
+        f"For issues or queries please contact {owner_mention} or join @hanabi_support"
+        if owner_mention
+        else "For issues or queries please contact @hanabi_support"
+    )
+    await message.reply_text(contact_text)
+
+
+###### credits to @NotThatMF on tg since he gave me the code for it ######
+
+_EVAL_FILTER = filters.command(["eval", f"eval{BOT_NAME}"], prefixes=trg) & filters.user(
+    OWNER
+)
+
+
+@anibot.on_message(_EVAL_FILTER)
+@anibot.on_edited_message(_EVAL_FILTER)
+@control_user
+async def eval_(client: Client, message: Message):
+    """Execute Python code in an async context (bot owners only)."""
+    raw_text = message.text or message.caption or ""
+    parts = raw_text.split(None, 1)
+    if len(parts) < 2 or not parts[1].strip():
+        await message.reply_text("Usage: `/eval print('UwU')`")
+        return
+
+    status_message = await message.reply_text("Processing ...")
+    code = parts[1]
+    reply_target = message.reply_to_message or message
+
+    old_stdout = sys.stdout
+    old_stderr = sys.stderr
+    redirected_output = io.StringIO()
+    redirected_error = io.StringIO()
+    sys.stdout = redirected_output
+    sys.stderr = redirected_error
+    exc_trace = None
+    try:
+        await aexec(code, client, message)
+    except Exception:
+        exc_trace = traceback.format_exc()
+    finally:
+        sys.stdout = old_stdout
+        sys.stderr = old_stderr
+
+    stdout_val = redirected_output.getvalue()
+    stderr_val = redirected_error.getvalue()
+    if exc_trace:
+        evaluation = exc_trace
+    elif stderr_val:
+        evaluation = stderr_val
+    elif stdout_val:
+        evaluation = stdout_val
+    else:
+        evaluation = "Success"
+
+    eval_stripped = evaluation.strip() or "Success"
+    html_output = (
+        f"<b>EVAL</b>: <code>{html.escape(code)}</code>\n\n"
+        f"<b>OUTPUT</b>:\n<code>{html.escape(eval_stripped)}</code>"
+    )
+    if len(html_output) > 4096:
+        plain_output = f"EVAL:\n{code}\n\nOUTPUT:\n{eval_stripped}\n"
+        with io.BytesIO(plain_output.encode("utf-8")) as out_file:
+            out_file.name = "eval.txt"
+            await reply_target.reply_document(
+                document=out_file,
+                caption=code[:1000],
+                disable_notification=True,
+            )
+    else:
+        await reply_target.reply_text(html_output, parse_mode=ParseMode.HTML)
+
+    with suppress(RPCError):
+        await status_message.delete()
+
+
+async def aexec(code: str, client: Client, message: Message):
+    """Compile and await dynamic async function body for /eval."""
+    namespace: dict = {}
+    indented = "".join(f"\n    {line}" for line in code.split("\n"))
+    exec(
+        f"async def __aexec(client, message):{indented}",
+        globals(),
+        namespace,
+    )
+    return await namespace["__aexec"](client, message)
+
+
+_TERM_TIMEOUT_SECONDS = 60
+
+_TERM_FILTER = filters.user(OWNER) & filters.command(
+    ["term", f"term{BOT_NAME}", "termwait", f"termwait{BOT_NAME}"], prefixes=trg
+)
+
+
+@anibot.on_message(_TERM_FILTER)
+@anibot.on_edited_message(_TERM_FILTER)
+@control_user
+async def terminal(client: Client, message: Message):
+    """Execute shell command asynchronously (60s timeout for /term; unbounded for /termwait)."""
+    raw_text = message.text or message.caption or ""
+    parts = raw_text.split(None, 1)
+    cmd_head = parts[0].split("@", 1)[0].lower() if parts else ""
+    is_termwait = cmd_head.endswith("termwait")
+    if len(parts) < 2 or not parts[1].strip():
+        usage_cmd = "termwait" if is_termwait else "term"
+        await message.reply_text(f"Usage: `/{usage_cmd} echo owo`")
+        return
+
+    command_str = parts[1].strip()
+    try:
+        process = await asyncio.create_subprocess_shell(
+            command_str,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            if is_termwait:
+                stdout_bytes, stderr_bytes = await process.communicate()
+            else:
+                stdout_bytes, stderr_bytes = await asyncio.wait_for(
+                    process.communicate(), timeout=_TERM_TIMEOUT_SECONDS
+                )
+        except asyncio.TimeoutError:
+            with suppress(ProcessLookupError, OSError):
+                process.kill()
+            with suppress(Exception):
+                await process.wait()
+            await message.reply_text(
+                f"<b>Timeout:</b> Command exceeded {_TERM_TIMEOUT_SECONDS}s and was terminated. "
+                "Use <code>/termwait</code> for commands without a timeout.",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+    except Exception:
+        error_trace = traceback.format_exc()
+        await message.reply_text(
+            f"<b>Error:</b>\n<pre>{html.escape(error_trace[:3900])}</pre>",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    stdout_text = stdout_bytes.decode("utf-8", errors="replace").strip()
+    stderr_text = stderr_bytes.decode("utf-8", errors="replace").strip()
+    combined_parts = [chunk for chunk in (stdout_text, stderr_text) if chunk]
+    output = "\n".join(combined_parts)
+
+    if not output:
+        await message.reply_text("**Output:**\n`No Output`")
+        return
+
+    formatted_html = f"<b>Output:</b>\n<pre>{html.escape(output)}</pre>"
+    if len(formatted_html) > 4096:
+        with io.BytesIO(output.encode("utf-8")) as out_buf:
+            out_buf.name = "output.txt"
+            await message.reply_document(
+                document=out_buf,
+                caption="`Output file`",
+            )
+        return
+
+    await message.reply_text(formatted_html, parse_mode=ParseMode.HTML)
+
+
+_BAN_FLT = filters.command(["ban", f"ban{BOT_NAME}"], prefixes=trg) & filters.user(OWNER)
+_UNBAN_FLT = filters.command(["unban", f"unban{BOT_NAME}"], prefixes=trg) & filters.user(OWNER)
+
+
+def _resolve_target_user_id(message: Message) -> int | None:
+    parts = (message.text or "").split(maxsplit=1)
+    if len(parts) > 1:
+        token = parts[1].strip().split()[0]
+        if token.lstrip("-").isdigit():
+            return int(token)
+    replied = message.reply_to_message
+    if replied and replied.from_user:
+        return replied.from_user.id
+    return None
+
+
+@anibot.on_message(_BAN_FLT)
+@control_user
+async def ban_user_cmd(client: Client, message: Message):
+    """Blacklist a user from using the bot by reply or user ID."""
+    target_id = _resolve_target_user_id(message)
+    if target_id is None:
+        await message.reply_text("Reply to a user or provide a numeric user ID.")
+        return
+    if target_id in OWNER:
+        await message.reply_text("Cannot ban an owner.")
+        return
+    await IGNORE.update_one(
+        {"_id": target_id}, {"$setOnInsert": {"_id": target_id}}, upsert=True
+    )
+    invalidate_ignored_user_cache(target_id)
+    await clog("ANIBOT", f"UserID: {target_id}", "BAN")
+    await message.reply_text(f"Banned user `{target_id}`.")
+
+
+@anibot.on_message(_UNBAN_FLT)
+@control_user
+async def unban_user_cmd(client: Client, message: Message):
+    """Remove a user from the bot blacklist by reply or user ID."""
+    target_id = _resolve_target_user_id(message)
+    if target_id is None:
+        await message.reply_text("Reply to a user or provide a numeric user ID.")
+        return
+    res = await IGNORE.delete_one({"_id": target_id})
+    invalidate_ignored_user_cache(target_id)
+    if res.deleted_count:
+        await clog("ANIBOT", f"UserID: {target_id}", "UNBAN")
+        await message.reply_text(f"Unbanned user `{target_id}`.")
+    else:
+        await message.reply_text(f"User `{target_id}` was not banned.")

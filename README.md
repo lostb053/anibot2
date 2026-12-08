@@ -1,8 +1,16 @@
 # Anibot2
 
+![Python](https://img.shields.io/badge/Python-3.15%2B-blue?logo=python&logoColor=white)
+![Kurigram](https://img.shields.io/badge/Telegram-Kurigram-26A5E4?logo=telegram&logoColor=white)
+![License](https://img.shields.io/github/license/lostb053/anibot2)
+[![Live Bot](https://img.shields.io/badge/Bot-%40klein__anibot-26A5E4?logo=telegram&logoColor=white)](https://t.me/klein_anibot)
+[![Codacy Badge](https://app.codacy.com/project/badge/Grade/2403bbb5cd3642918727e065b3d17544)](https://app.codacy.com/gh/lostb053/anibot2/dashboard?utm_source=gh&utm_medium=referral&utm_content=&utm_campaign=Badge_grade)
+
 Modern Telegram bot for anime, manga, characters, staff, seasonal archives, reverse scene/artwork search, and AniList account management.
 
 Built on **Python 3.15+**, **Kurigram** (MTProto), **MongoDB** (`motor`), and **aiohttp** (with a built-in AniList OAuth callback server).
+
+Live bot: [@klein_anibot](https://t.me/klein_anibot)
 
 ## Features
 
@@ -62,3 +70,14 @@ python -m anibot
 python -W error -m compileall -q anibot tests
 python -W error -m unittest discover -s tests -v
 ```
+
+## Credits
+
+- **[lostb053](https://github.com/lostb053)** — Author and maintainer ([Ani-Info](https://github.com/lostb053/Ani-Info))
+- **Antigravity (Google Deepmind)** — Python 3.15 / Kurigram modernization, refactoring, and built-in OAuth server
+- **Userge-X / @deleteduser420 & Phyco-Ninja** — Original plugin inspirations
+- **APIs & Libraries** — [Kurigram](https://github.com/KurimuzonAkuma/kurigram), [AniList](https://anilist.co), [trace.moe](https://trace.moe), [SauceNAO](https://saucenao.com), [Chiaki](https://chiaki.vercel.app), [Jikan](https://jikan.moe), [AnimeChan](https://animechan.io), [AnimeFillerList](https://www.animefillerlist.com)
+
+## License
+
+Licensed under the [MIT License](LICENSE) — free to use, modify, and distribute, provided the copyright and license notices are preserved.

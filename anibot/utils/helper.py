@@ -3,6 +3,7 @@ import json
 import logging
 import os
 import shlex
+import aiofiles
 from collections import OrderedDict, deque
 from datetime import datetime, timezone
 from functools import wraps
@@ -16,7 +17,7 @@ from uuid import uuid4
 from aiohttp import ContentTypeError
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from pyrogram.enums import ChatType
-from pyrogram.errors import FloodWait, MessageNotModified
+from pyrogram.errors import FloodWait, MessageNotModified, RPCError
 from pyrogram.types import (
     CallbackQuery,
     InlineKeyboardButton,
@@ -227,8 +228,8 @@ async def _safe_delete(message: Optional[Message]) -> None:
         return
     try:
         await message.delete()
-    except Exception:
-        pass
+    except RPCError as exc:
+        logger.debug("Failed to delete message: %s", exc)
 
 
 async def _execute_with_retry(
@@ -1044,7 +1045,7 @@ def day_(x: int) -> str:
 
 
 def season_(future: bool = False) -> tuple[str, int]:
-    now = datetime.now()
+    now = datetime.now(timezone.utc)
     month = now.month + (3 if future else 0)
     year = now.year + (1 if month > 12 else 0)
     month = ((month - 1) % 12) + 1
@@ -1052,10 +1053,10 @@ def season_(future: bool = False) -> tuple[str, int]:
 
 
 #### Update Pics cache using @webpagebot ####
-_init_now = datetime.now()
+_init_now = datetime.now(timezone.utc)
 m = _init_now.month
 y = _init_now.year
-ts = datetime(y, m, 1, 0, 0, 0, 0).timestamp()
+ts = datetime(y, m, 1, 0, 0, 0, 0, tzinfo=timezone.utc).timestamp()
 PIC_LS: list[str] = []
 
 
@@ -1079,9 +1080,9 @@ async def _user_call(coro_factory: Callable[[], Any]):
 async def update_pics_cache() -> None:
     if not has_user or _user_client is None:
         return
-    now = datetime.now()
+    now = datetime.now(timezone.utc)
     cur_month = now.month
-    cur_ts = datetime(now.year, cur_month, 1).timestamp()
+    cur_ts = datetime(now.year, cur_month, 1, tzinfo=timezone.utc).timestamp()
     os.makedirs(DOWN_PATH, exist_ok=True)
 
     month_doc = await PIC_DB.find_one({"_id": "month"})
@@ -1106,10 +1107,12 @@ async def update_pics_cache() -> None:
         try:
             sep = "&" if "?" in link else "?"
             me_msg = await _user_call(
-                lambda: _user_client.send_photo("me", f"{link}{sep}a={cur_ts}")
+                lambda link=link, sep=sep, cur_ts=cur_ts: _user_client.send_photo(
+                    "me", f"{link}{sep}a={cur_ts}"
+                )
             )
             orig_msg = await _user_call(
-                lambda: _user_client.send_photo("me", link)
+                lambda link=link: _user_client.send_photo("me", link)
             )
             await asyncio.sleep(7)
             dls1 = await _user_client.download_media(
@@ -1121,13 +1124,13 @@ async def update_pics_cache() -> None:
                 file_name=os.path.join(DOWN_PATH, f"{rand_key()}_2.png"),
             )
             if dls1 and dls2 and os.path.exists(dls1) and os.path.exists(dls2):
-                with open(dls1, "rb") as p1:
-                    b1 = p1.read()
-                with open(dls2, "rb") as p2:
-                    b2 = p2.read()
+                async with aiofiles.open(dls1, "rb") as p1:
+                    b1 = await p1.read()
+                async with aiofiles.open(dls2, "rb") as p2:
+                    b2 = await p2.read()
                 if b1 != b2:
                     await _user_call(
-                        lambda: _user_client.send_message("webpagebot", link)
+                        lambda link=link: _user_client.send_message("webpagebot", link)
                     )
         except Exception:
             logger.warning("Failed to refresh webpage preview cache for %s", link, exc_info=True)

@@ -142,7 +142,7 @@ async def _reply_temp(message: Message, text: str, delay: float = 5.0) -> None:
         await sent.delete()
 
 
-async def _is_chat_admin(client: Client, chat_id: int) -> bool:
+async def _is_chat_admin(client: Client, chat_id: int, message: Message) -> bool:
     """Check whether the message sender is a bot owner, group admin/owner, or anonymous chat admin."""
     user_info = {"id": message.from_user.id} if message.from_user else None
     if user_info and "id" in user_info:
@@ -388,7 +388,7 @@ async def _handle_start_deeplink(
 ) -> bool:
     """Process `/start <payload>` deep links in private chats. Returns True if handled."""
     if payload == "help":
-        await _send_help(client, message, message)
+        await _send_help(client, message)
         return True
     if payload == "auth":
         USER_JSON.pop(user_id, None)
@@ -505,7 +505,7 @@ async def start_(client: Client, message: Message):
         tokens = (message.text or message.caption or "").split(None, 1)
         if len(tokens) > 1:
             payload = tokens[1].split()[0]
-            if await _handle_start_deeplink(client, message, message, user_id, payload):
+            if await _handle_start_deeplink(client, message, user_id, payload):
                 return
 
         await message.reply_text(
@@ -574,7 +574,7 @@ async def _send_help(client: Client, message: Message) -> None:
 @control_user
 async def help_(client: Client, message: Message):
     """Display interactive help menu."""
-    await _send_help(client, message, message)
+    await _send_help(client, message)
 
 
 _CONNECT_FILTER = filters.command(

@@ -2027,6 +2027,9 @@ class TestWebApp(unittest.TestCase):
         self.assertIsNone(verify(self.init, self.SIGNING_KEY, now=self.now + 2 * 86400))
         self.assertIsNone(verify("", self.SIGNING_KEY))
         self.assertIsNone(verify("auth_date=1", self.SIGNING_KEY))
+        future = _signed_init_data(self.SIGNING_KEY, {"id": 42}, self.now + 3600)
+        self.assertIsNone(verify(future, self.SIGNING_KEY, now=self.now))
+        self.assertEqual(verify(future, self.SIGNING_KEY, now=self.now + 3500)["id"], 42)
 
     def test_rejects_unsigned_unknown_and_malformed_calls(self):
         query = mock.AsyncMock()
@@ -2034,7 +2037,7 @@ class TestWebApp(unittest.TestCase):
         self.assertEqual(self.call("graphql", {}, query)[0], 404)
         self.assertEqual(self.call("search", [], query)[0], 400)
         self.assertEqual(self.call("search", {"type": "NOVEL"}, query), (400, {"error": "Invalid type"}))
-        self.assertEqual(self.call("search", {"genres": ["x"] * 11}, query)[0], 400)
+        self.assertEqual(self.call("search", {"genres": ["x"] * 26}, query)[0], 400)
         query.assert_not_awaited()
 
     def test_search_builds_multi_genre_tag_query(self):
@@ -2053,6 +2056,11 @@ class TestWebApp(unittest.TestCase):
         self.assertEqual(variables["sort"], ["POPULARITY_DESC"])
         self.assertNotIn("search", variables)
         self.assertIs(variables["isAdult"], False)
+        self.assertEqual(variables["minScore"], 74)  # inclusive minimum over a strict filter
+
+        query.reset_mock()
+        self.call("search", {"minScore": 0}, query)
+        self.assertNotIn("minScore", query.await_args.args[1])
 
         query.reset_mock()
         self.call("search", {"search": "frieren"}, query)
@@ -2068,6 +2076,20 @@ class TestWebApp(unittest.TestCase):
         status, body = self.call("media", {"id": 5}, query)
         self.assertEqual(status, 200)
         self.assertEqual([r["id"] for r in body["media"]["recommendations"]], [7])
+        self.assertEqual(query.await_args.kwargs, {"auth": True, "user": 42})
+
+        media = {"id": 5, "isAdult": False,
+                 "tags": [{"name": "Magic"}, {"name": "Nudity", "isAdult": True}],
+                 "relations": {"edges": [{"node": {"id": 1}}, {"node": {"id": 2, "isAdult": True}}]}}
+        status, body = self.call("media", {"id": 5}, mock.AsyncMock(return_value={"data": {"Media": dict(media)}}))
+        self.assertEqual(status, 200)
+        self.assertEqual([t["name"] for t in body["media"]["tags"]], ["Magic"])
+        self.assertEqual([e["node"]["id"] for e in body["media"]["relations"]["edges"]], [1])
+        query = mock.AsyncMock(return_value={"data": {"Media": dict(media)}})
+        status, body = self.call("media", {"id": 5}, query, prefs=self.FakePrefs({42: {"adult": True}}))
+        self.assertEqual((status, len(body["media"]["tags"]), len(body["media"]["relations"]["edges"])), (200, 2, 2))
+        query = mock.AsyncMock(return_value={"data": {"Media": media}})
+        self.call("media", {"id": 5}, query)
         self.assertEqual(query.await_args.kwargs, {"auth": True, "user": 42})
 
         adult = mock.AsyncMock(return_value={"data": {"Media": {"id": 9, "isAdult": True}}})
@@ -2091,6 +2113,11 @@ class TestWebApp(unittest.TestCase):
         self.assertEqual(self.call("save", {"mediaId": 10, "score": 11}, query, linked=True)[0], 400)
         self.assertEqual(self.call("save", {"mediaId": 10, "status": "WATCHING"}, query, linked=True)[0], 400)
 
+        failed = mock.AsyncMock(return_value={
+            "data": {"SaveMediaListEntry": None}, "errors": [{"message": "Invalid token"}]})
+        self.assertEqual(self.call("save", {"mediaId": 10, "progress": 1}, failed, linked=True),
+                         (502, {"error": "AniList: Invalid token"}))
+
     def test_list_uses_viewer_id(self):
         responses = [
             {"data": {"Viewer": {"id": 77, "name": "n"}}},
@@ -2104,11 +2131,19 @@ class TestWebApp(unittest.TestCase):
     def test_schedule_and_taxonomy_drop_adult_content(self):
         sched = {"data": {"Page": {"pageInfo": {"hasNextPage": False}, "airingSchedules": [
             {"media": {"id": 1}}, {"media": {"id": 2, "isAdult": True}}]}}}
-        _status, body = self.call("schedule", {"start": 1_800_000_000}, mock.AsyncMock(return_value=sched))
+        query = mock.AsyncMock(return_value=sched)
+        status, body = self.call("schedule", {"start": 1_800_000_000}, query)
+        self.assertEqual(status, 200)
         self.assertEqual([i["media"]["id"] for i in body["items"]], [1])
+        self.assertEqual(query.await_args.args[1]["end"], 1_800_086_400)
+        self.call("schedule", {"start": 1_800_000_000, "end": 1_800_082_800}, query)  # 23-hour DST day
+        self.assertEqual(query.await_args.args[1]["end"], 1_800_082_800)
+        self.assertEqual(self.call("schedule", {}, query), (400, {"error": "Invalid start"}))
+        self.assertEqual(self.call("schedule", {"start": 1_800_000_000, "end": 1_700_000_000}, query)[0], 400)
         tax = {"data": {"GenreCollection": ["Action", "Hentai"], "MediaTagCollection": [
             {"name": "Isekai", "category": "Setting"}, {"name": "Nudity", "isAdult": True}]}}
-        _status, body = self.call("taxonomy", {}, mock.AsyncMock(return_value=tax))
+        status, body = self.call("taxonomy", {}, mock.AsyncMock(return_value=tax))
+        self.assertEqual(status, 200)
         self.assertEqual(body, {"genres": ["Action"], "tags": [{"name": "Isekai", "category": "Setting", "adult": False}]})
 
     def test_settings_persist_and_unlock_adult_content(self):
@@ -2148,10 +2183,23 @@ class TestWebApp(unittest.TestCase):
         self.assertTrue(self.wa._rate_limited(1, now=100.5))
         self.assertFalse(self.wa._rate_limited(1, now=111.0))
 
+    def test_rate_limit_is_enforced_on_api_calls_and_forgets_idle_users(self):
+        query = mock.AsyncMock(return_value={"data": {"GenreCollection": [], "MediaTagCollection": []}})
+        statuses = [self.call("taxonomy", {}, query)[0] for _ in range(21)]
+        self.assertEqual(statuses[:20], [200] * 20)
+        self.assertEqual(statuses[20], 429)
+
+        self.wa._calls.clear()
+        for uid in range(self.wa._SWEEP_AT):
+            self.wa._rate_limited(uid, now=100.0)
+        self.wa._rate_limited(-1, now=200.0)
+        self.assertEqual(list(self.wa._calls), [-1])
+
     def test_index_page_never_injects_html_from_data(self):
         page = Path("anibot/webapp/index.html").read_text(encoding="utf-8")
         self.assertNotIn("innerHTML", page)
-        self.assertNotIn("insertAdjacentHTML", page)
+        for sink in ("insertAdjacentHTML", "outerHTML", "document.write", "createContextualFragment", "DOMParser"):
+            self.assertNotIn(sink, page)
         self.assertIn('fetch("/app/api/"', page)
 
 

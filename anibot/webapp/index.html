@@ -187,6 +187,10 @@ const state = {
   settings: { adult: false },
   discover: { type: "ANIME", search: "", filters: {}, items: [], page: 1, hasNext: false, loaded: false },
   scheduleDay: 0,
+  nav: 0,                 // bumped on every render; stale async results compare against it
+  searchSeq: 0,           // latest search request; older responses are dropped
+  taxonomyGen: 0,         // bumped when the adult setting changes
+  settingsLoaded: false,
   list: { type: "ANIME", status: "CURRENT" },
 };
 
@@ -195,6 +199,7 @@ function setBack() {
   if (state.stack.length) tg.BackButton.show(); else tg.BackButton.hide();
 }
 function render() {
+  state.nav += 1;
   const view = $("#view");
   view.replaceChildren();
   window.scrollTo(0, 0);
@@ -233,7 +238,7 @@ function mediaCard(m) {
 function progressCap(m, current) {
   const total = m.episodes || m.chapters || null;
   const next = m.type === "ANIME" && !total && m.nextAiringEpisode && m.nextAiringEpisode.episode;
-  const aired = next ? next - 1 : null;
+  const aired = next > 1 ? next - 1 : null;
   const limit = total || (aired == null ? null : Math.max(aired, current || 0));
   const label = (p) => total ? `${p} / ${total}` : aired != null ? `${p} / ? (${aired} aired)` : String(p);
   return { total, aired, limit, label };
@@ -268,10 +273,13 @@ async function runSearch(reset) {
   const body = Object.assign({ type: d.type, page: d.page }, d.filters);
   if (d.search) body.search = d.search;
   if (!d.search && !body.sort && !activeFilterCount(d.filters)) body.sort = "TRENDING_DESC";
+  const seq = ++state.searchSeq;
   const res = await api("search", body);
+  if (seq !== state.searchSeq) return false;
   d.items = d.items.concat(res.items);
   d.hasNext = res.hasNextPage;
   d.loaded = true;
+  return true;
 }
 
 function renderDiscover(view) {
@@ -285,11 +293,11 @@ function renderDiscover(view) {
   const filterBtn = h("button", { class: "btn ghost", onclick: openFilters }, "Filters", n ? h("span", { class: "filter-count" }, n) : null);
   const seg = h("div", { class: "seg", style: "margin-top:10px" },
     ["ANIME", "MANGA"].map((t) => h("button", { class: d.type === t ? "on" : "", onclick: () => {
-      d.type = t; delete d.filters.format; d.loaded = false; render(); } }, pretty(t))));
+      d.type = t; delete d.filters.format; delete d.filters.season; d.loaded = false; render(); } }, pretty(t))));
 
   async function refresh() {
     results.replaceChildren(spinner());
-    try { await runSearch(true); paint(); } catch (err) { results.replaceChildren(errorBox(err, refresh)); }
+    try { if (await runSearch(true)) paint(); } catch (err) { results.replaceChildren(errorBox(err, refresh)); }
   }
   function paint() {
     results.replaceChildren();
@@ -300,7 +308,7 @@ function renderDiscover(view) {
     if (d.hasNext) {
       const more = h("button", { class: "btn ghost", style: "width:100%;margin-top:16px", onclick: async () => {
         more.disabled = true; d.page += 1;
-        try { await runSearch(false); paint(); } catch (err) { toast(err.message); more.disabled = false; d.page -= 1; }
+        try { if (await runSearch(false)) paint(); } catch (err) { toast(err.message); more.disabled = false; d.page -= 1; }
       } }, "Load more");
       results.append(more);
     }
@@ -310,8 +318,11 @@ function renderDiscover(view) {
 }
 
 async function loadTaxonomy() {
-  if (!state.taxonomy) state.taxonomy = await api("taxonomy");
-  return state.taxonomy;
+  if (state.taxonomy) return state.taxonomy;
+  const gen = state.taxonomyGen;
+  const tax = await api("taxonomy");
+  if (gen === state.taxonomyGen) state.taxonomy = tax;
+  return tax;
 }
 
 function openFilters() {
@@ -384,9 +395,11 @@ function openMedia(id) { haptic(); push((view) => renderMedia(view, id)); }
 
 async function renderMedia(view, id) {
   view.append(spinner());
+  const nav = state.nav;
   let m;
   try { m = (await api("media", { id })).media; }
-  catch (err) { view.replaceChildren(errorBox(err, () => render())); return; }
+  catch (err) { if (nav === state.nav) view.replaceChildren(errorBox(err, () => render())); return; }
+  if (nav !== state.nav) return;
   const page = h("div", { class: "page" });
   page.append(h("div", { class: "banner", style: m.bannerImage ? `background-image:url("${encodeURI(m.bannerImage)}")` : null }));
   const meta = [pretty(m.format), m.episodes && m.episodes + " eps", m.chapters && m.chapters + " ch",
@@ -459,7 +472,7 @@ function browseBy(type, filters) {
 
 async function ensureViewer() {
   if (state.viewer === undefined) {
-    try { state.viewer = (await api("me")).viewer; } catch (e) { state.viewer = null; }
+    try { state.viewer = (await api("me")).viewer; } catch (e) { return null; }
   }
   return state.viewer;
 }
@@ -571,7 +584,8 @@ function renderSchedule(view) {
     list.replaceChildren(spinner());
     try {
       const start = Math.floor(dayStart(state.scheduleDay).getTime() / 1000);
-      const { items } = await api("schedule", { start });
+      const end = Math.floor(dayStart(state.scheduleDay + 1).getTime() / 1000);
+      const { items } = await api("schedule", { start, end });
       list.replaceChildren();
       if (!items.length) { list.append(h("div", { class: "empty" }, "Nothing scheduled for this day.")); return; }
       const now = Date.now() / 1000;
@@ -637,12 +651,14 @@ function renderList(view) {
             const saved = (await api("save", body)).entry;
             Object.assign(e, saved); paint();
             if (saved.status === "COMPLETED") toast("Completed 🎉");
+            if (saved.status && saved.status !== L.status) { row.remove(); return; }
           } catch (err) { toast(err.message); }
           plus.disabled = false;
         } }, "+1");
-        body.append(h("div", { class: "item", role: "button", onclick: () => openMedia(m.id) },
+        const row = h("div", { class: "item", role: "button", onclick: () => openMedia(m.id) },
           h("img", { class: "thumb", src: m.coverImage && m.coverImage.large, loading: "lazy", alt: "" }),
-          h("div", { class: "grow" }, h("div", {}, title(m.title)), prog), plus));
+          h("div", { class: "grow" }, h("div", {}, title(m.title)), prog), plus);
+        body.append(row);
       }
     } catch (err) { body.replaceChildren(errorBox(err, load)); }
   }
@@ -661,7 +677,7 @@ function avatarEl(cls) {
   return el;
 }
 async function loadSettings() {
-  try { state.settings = (await api("settings")).settings; } catch (e) { /* keep defaults */ }
+  try { state.settings = (await api("settings")).settings; state.settingsLoaded = true; } catch (e) { /* keep defaults */ }
 }
 function settingsPage(view) {
   const u = tgUser();
@@ -673,7 +689,8 @@ function settingsPage(view) {
     box.disabled = true; haptic();
     try {
       state.settings = (await api("set_settings", { adult: want })).settings;
-      state.taxonomy = null; state.discover.loaded = false;
+      state.settingsLoaded = true;
+      state.taxonomy = null; state.taxonomyGen += 1; state.discover.loaded = false;
       toast(want ? "Adult content on" : "Adult content off");
     } catch (err) { e.target.checked = !want; toast(err.message); }
     box.disabled = false;
@@ -689,6 +706,10 @@ function settingsPage(view) {
         h("div", { class: "hint" }, "Includes 18+ titles, the Hentai genre and adult tags in search, filters, schedule and details. Only turn this on if you are 18 or older."))),
     h("div", { class: "hint", style: "margin-top:14px" }, "Settings are saved by the bot against your Telegram ID, so they follow you across devices."));
   view.append(page);
+  if (!state.settingsLoaded) {
+    box.disabled = true;
+    loadSettings().then(() => { box.checked = !!state.settings.adult; box.disabled = false; });
+  }
 }
 settingsPage.label = "Settings";
 $("#me-btn").append(avatarEl("avatar"));

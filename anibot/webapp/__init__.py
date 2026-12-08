@@ -21,12 +21,15 @@ from urllib.parse import parse_qsl
 from aiohttp import web
 
 INIT_DATA_MAX_AGE = 24 * 3600
+# Allow a little clock skew, but never accept initData dated well into the future.
+INIT_DATA_MAX_SKEW = 300
 _INDEX_HTML = Path(__file__).with_name("index.html")
 
 # A light per-user limit so one open Mini App can't drain the bot's AniList rate limit.
 _RATE_WINDOW_SECONDS = 10.0
 _RATE_MAX_CALLS = 20
 _calls: dict[int, deque[float]] = defaultdict(deque)
+_SWEEP_AT = 1000  # past this many tracked users, forget the ones idle for a full window
 
 MEDIA_TYPES = ("ANIME", "MANGA")
 FORMATS = ("TV", "TV_SHORT", "MOVIE", "SPECIAL", "OVA", "ONA", "MUSIC", "MANGA", "NOVEL", "ONE_SHOT")
@@ -70,13 +73,21 @@ def verify_init_data(init_data: str, signing_key: str, now: float | None = None)
     current = time.time() if now is None else now
     if not isinstance(user, dict) or not isinstance(user.get("id"), int):
         return None
-    if current - auth_date > INIT_DATA_MAX_AGE:
+    if current - auth_date > INIT_DATA_MAX_AGE or auth_date - current > INIT_DATA_MAX_SKEW:
         return None
     return user
 
 
+def _sweep_idle_users(current: float) -> None:
+    idle = [uid for uid, calls in _calls.items() if not calls or current - calls[-1] > _RATE_WINDOW_SECONDS]
+    for uid in idle:
+        del _calls[uid]
+
+
 def _rate_limited(user_id: int, now: float | None = None) -> bool:
     current = time.monotonic() if now is None else now
+    if len(_calls) >= _SWEEP_AT:
+        _sweep_idle_users(current)
     calls = _calls[user_id]
     while calls and current - calls[0] > _RATE_WINDOW_SECONDS:
         calls.popleft()
@@ -112,7 +123,7 @@ def _choice(body: dict, key: str, allowed: tuple[str, ...], default: str | None 
     return value
 
 
-def _names(body: dict, key: str, limit: int = 10) -> list[str] | None:
+def _names(body: dict, key: str, limit: int = 25) -> list[str] | None:
     """A short list of genre/tag names. AniList rejects unknown names itself."""
     value = body.get(key) or []
     if not isinstance(value, list) or len(value) > limit:
@@ -162,10 +173,10 @@ query ($id: Int) {
     description(asHtml: false) bannerImage duration source genres meanScore favourites
     startDate { year month day } endDate { year month day }
     studios(isMain: true) { nodes { id name } }
-    tags { name rank isMediaSpoiler }
+    tags { name rank isMediaSpoiler isAdult }
     trailer { id site }
     externalLinks { site url type language isDisabled }
-    relations { edges { relationType node { id type format title { romaji english } coverImage { large } } } }
+    relations { edges { relationType node { id type format isAdult title { romaji english } coverImage { large } } } }
     characters(sort: [ROLE, FAVOURITES_DESC], perPage: 12) {
       edges { role node { id name { full } image { large } } }
     }
@@ -235,9 +246,14 @@ QueryFn = Callable[..., Awaitable[dict]]
 
 
 def _data_or_raise(response: dict) -> dict:
+    """Return `data`, or raise when AniList reported errors and a requested root came back null.
+
+    A mutation that fails returns `{"data": {"SaveMediaListEntry": null}, "errors": [...]}`, so
+    checking only for missing `data` would report the failed save as done.
+    """
     data = response.get("data")
     errors = response.get("errors")
-    if errors and not data:
+    if errors and (not data or any(value is None for value in data.values())):
         first = errors[0] if isinstance(errors, list) and errors else {}
         message = first.get("message") if isinstance(first, dict) else str(first)
         raise ApiError(f"AniList: {message or 'request failed'}", status=502)
@@ -266,6 +282,11 @@ async def op_search(body: dict, user_id: int, query: QueryFn, adult: bool = Fals
         # Leaving isAdult out returns both; users who opted in see 18+ titles too.
         "isAdult": None if adult else False,
     }
+    # averageScore_greater is strict; the page's "Min score" is inclusive.
+    if variables["minScore"]:
+        variables["minScore"] -= 1
+    else:
+        variables["minScore"] = None
     if variables["search"] and body.get("sort") in (None, ""):
         variables["sort"] = ["SEARCH_MATCH"]
     variables = {key: value for key, value in variables.items() if value is not None}
@@ -285,6 +306,13 @@ async def op_media(body: dict, user_id: int, query: QueryFn, adult: bool = False
         raise ApiError("Not found", status=404)
     if media.get("isAdult") and not adult:
         raise ApiError("This title is 18+. Turn on adult content in Settings to see it.", status=403)
+    if not adult:
+        media["tags"] = [tag for tag in media.get("tags") or [] if not (isinstance(tag, dict) and tag.get("isAdult"))]
+        edges = (media.get("relations") or {}).get("edges") or []
+        media["relations"] = {"edges": [
+            edge for edge in edges
+            if isinstance(edge, dict) and not (edge.get("node") or {}).get("isAdult")
+        ]}
     recs = (media.get("recommendations") or {}).get("nodes") or []
     media["recommendations"] = [
         node["mediaRecommendation"]
@@ -310,11 +338,15 @@ async def op_character(body: dict, user_id: int, query: QueryFn, adult: bool = F
 
 
 async def op_schedule(body: dict, user_id: int, query: QueryFn, adult: bool = False) -> dict:
-    start = _int(body, "start", 0, 2**31 - 86401)
+    start = _int(body, "start", 1, 2**31 - 90001)
+    if start is None:
+        raise ApiError("Invalid start")
+    # The page sends its next local midnight, which is 23 or 25 hours away on DST change days.
+    end = _int(body, "end", start + 1, start + 90000, start + 86400)
     schedules: list = []
     for page in range(1, 5):
         data = _data_or_raise(
-            await query(SCHEDULE_QUERY, {"start": start - 1, "end": start + 86400, "page": page})
+            await query(SCHEDULE_QUERY, {"start": start - 1, "end": end, "page": page})
         )
         page_data = data.get("Page") or {}
         schedules.extend(page_data.get("airingSchedules") or [])

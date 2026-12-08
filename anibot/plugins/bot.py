@@ -32,6 +32,7 @@ from pyrogram.types import (
     InlineKeyboardMarkup,
     LinkPreviewOptions,
     Message,
+    WebAppInfo,
 )
 
 from .. import (
@@ -39,6 +40,7 @@ from .. import (
     HELP_DICT,
     OWNER,
     TRIGGERS,
+    WEBAPP_URL,
     anibot,
     get_session,
 )
@@ -128,6 +130,7 @@ CMD = [
     "progress",
     "score",
     "birthdays",
+    "app",
 ]
 
 _HELP_INTRO_TEXT = (
@@ -405,6 +408,9 @@ async def _handle_start_deeplink(
     if payload == "help":
         await _send_help(client, message)
         return True
+    if payload == "app":
+        await _send_webapp_button(message)
+        return True
     if payload == "auth":
         USER_RATE_LIMITS.pop(user_id, None)
         await auth_link_cmd(client, message)
@@ -619,6 +625,34 @@ async def _send_help(client: Client, message: Message) -> None:
 async def help_(client: Client, message: Message):
     """Display interactive help menu."""
     await _send_help(client, message)
+
+
+async def _send_webapp_button(message: Message) -> None:
+    """Mini App buttons only work in private chats, so groups get a link to the bot's PM."""
+    if not WEBAPP_URL:
+        await message.reply_text("The web app isn't set up on this bot yet.")
+        return
+    if message.chat.type == ChatType.PRIVATE:
+        button = InlineKeyboardButton("Open AniList app", web_app=WebAppInfo(url=WEBAPP_URL))
+        text = "Search, filter by genres and tags, check the schedule and manage your list:"
+    else:
+        bot_username = BOT_NAME.lstrip("@")
+        button = InlineKeyboardButton("Open in PM", url=f"https://t.me/{bot_username}?start=app")
+        text = "The AniList app opens in a private chat with me."
+    await message.reply_text(text, reply_markup=InlineKeyboardMarkup([[button]]))
+
+
+_APP_FILTER = filters.command(["app", f"app{BOT_NAME}"], prefixes=TRIGGERS)
+
+
+@anibot.on_message(_APP_FILTER)
+@anibot.on_edited_message(_APP_FILTER)
+@control_user
+async def app_cmd(client: Client, message: Message):
+    """Open the Telegram Mini App."""
+    if await is_cmd_disabled(message.chat.id, "app"):
+        return
+    await _send_webapp_button(message)
 
 
 _CONNECT_FILTER = filters.command(

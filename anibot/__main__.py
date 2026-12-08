@@ -7,11 +7,13 @@ import secrets
 from datetime import datetime, timezone
 from aiohttp import web
 from pyrogram import idle
-from . import BOT_NAME, anibot, has_user, user, close_session
-from .utils.db import init_db, _close_db
+from . import BOT_NAME, BOT_TOKEN, anibot, has_user, user, close_session
+from .webapp import register_routes as register_webapp_routes
+from .utils.db import init_db, _close_db, get_collection
 from .utils.helper import (
     AUTH_USERS,
     consume_oauth_state,
+    query_anilist_graphql,
     start_helper_scheduler,
     stop_helper_scheduler,
 )
@@ -62,6 +64,26 @@ async def _oauth_anilist(request: web.Request) -> web.Response:
     )
 
 
+async def _is_linked(user_id: int) -> bool:
+    """True when this Telegram user has a linked AniList token."""
+    doc = await AUTH_USERS.find_one({"id": int(user_id)})
+    return bool(doc and doc.get("token"))
+
+
+class _MongoPrefs:
+    """Mini App settings stored per Telegram user in the WEBAPP_PREFS collection."""
+
+    def __init__(self) -> None:
+        self._coll = get_collection("WEBAPP_PREFS")
+
+    async def get(self, user_id: int) -> dict:
+        doc = await self._coll.find_one({"_id": int(user_id)}) or {}
+        return {key: value for key, value in doc.items() if key != "_id"}
+
+    async def set(self, user_id: int, prefs: dict) -> None:
+        await self._coll.update_one({"_id": int(user_id)}, {"$set": prefs}, upsert=True)
+
+
 def _parse_port(raw_port: str | None) -> int:
     """Parse HTTP server port from env with a clear error on invalid values."""
     text = (raw_port or "").strip() or "5000"
@@ -80,6 +102,7 @@ async def _start_oauth_server() -> web.AppRunner:
     app.router.add_get("/", _oauth_home)
     app.router.add_get("/anilist", _oauth_anilist)
     app.router.add_get("/anilist/", _oauth_anilist)
+    register_webapp_routes(app, BOT_TOKEN, query_anilist_graphql, _is_linked, _MongoPrefs())
     runner = web.AppRunner(app)
     await runner.setup()
     port = _parse_port(os.environ.get("PORT", "5000"))

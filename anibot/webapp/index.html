@@ -1,0 +1,706 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>AniList</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+  :root {
+    --bg: var(--tg-theme-bg-color, #0f1419);
+    --bg2: var(--tg-theme-secondary-bg-color, #1a2129);
+    --text: var(--tg-theme-text-color, #e8edf2);
+    --hint: var(--tg-theme-hint-color, #8a96a3);
+    --link: var(--tg-theme-link-color, #5eb5f7);
+    --accent: var(--tg-theme-button-color, #3db4f2);
+    --accent-text: var(--tg-theme-button-text-color, #ffffff);
+    --danger: var(--tg-theme-destructive-text-color, #e5534b);
+    --radius: 12px;
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { margin: 0; background: var(--bg); color: var(--text);
+    font: 15px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+  body { padding-bottom: calc(64px + env(safe-area-inset-bottom)); }
+  button { font: inherit; color: inherit; border: 0; background: none; cursor: pointer; }
+  input, select { font: inherit; color: var(--text); background: var(--bg2); border: 0;
+    border-radius: 10px; padding: 10px 12px; width: 100%; outline: none; }
+  a { color: var(--link); text-decoration: none; }
+  .page { padding: 12px 14px; }
+  .hidden { display: none !important; }
+  .row { display: flex; gap: 8px; align-items: center; }
+  .grow { flex: 1; min-width: 0; }
+  .hint { color: var(--hint); font-size: 13px; }
+  .h2 { font-size: 17px; font-weight: 600; margin: 18px 0 8px; }
+  .btn { background: var(--accent); color: var(--accent-text); border-radius: 10px;
+    padding: 10px 14px; font-weight: 600; }
+  .btn.ghost { background: var(--bg2); color: var(--text); }
+  .btn:disabled { opacity: .5; }
+  .seg { display: flex; background: var(--bg2); border-radius: 10px; padding: 3px; gap: 3px; }
+  .seg button { flex: 1; padding: 7px 4px; border-radius: 8px; color: var(--hint); font-size: 14px; }
+  .seg button.on { background: var(--bg); color: var(--text); font-weight: 600; }
+  .scroll-x { display: flex; gap: 8px; overflow-x: auto; scrollbar-width: none; padding-bottom: 2px; }
+  .scroll-x::-webkit-scrollbar { display: none; }
+  .chip { flex: none; padding: 6px 11px; border-radius: 999px; background: var(--bg2);
+    font-size: 13px; white-space: nowrap; }
+  .chip.inc { background: var(--accent); color: var(--accent-text); }
+  .chip.exc { background: color-mix(in srgb, var(--danger) 22%, var(--bg2)); color: var(--danger);
+    text-decoration: line-through; }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(104px, 1fr)); gap: 12px; }
+  .card { text-align: left; display: block; align-self: start; width: 100%; padding: 0; }
+  .cover { position: relative; width: 100%; aspect-ratio: 2/3; border-radius: 10px; overflow: hidden;
+    background: var(--bg2); }
+  .cover img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .badge { position: absolute; top: 6px; right: 6px; background: rgba(0,0,0,.72); color: #fff;
+    font-size: 11px; font-weight: 600; padding: 2px 6px; border-radius: 6px; }
+  .card .t { font-size: 13px; margin-top: 6px; display: -webkit-box; -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical; overflow: hidden; }
+  .card .s { font-size: 11px; color: var(--hint); }
+  .item { display: flex; gap: 12px; padding: 8px 0; align-items: center; width: 100%; text-align: left; }
+  .item .thumb { width: 46px; height: 66px; border-radius: 8px; object-fit: cover; flex: none;
+    background: var(--bg2); }
+  .item .time { width: 66px; flex: none; white-space: nowrap; font-size: 14px; color: var(--hint); font-variant-numeric: tabular-nums; }
+  .tabs { position: fixed; left: 0; right: 0; bottom: 0; display: flex; background: var(--bg2);
+    padding-bottom: env(safe-area-inset-bottom); z-index: 5; }
+  .tabs button { flex: 1; padding: 9px 0 10px; color: var(--hint); font-size: 11px; }
+  .tabs button .i { display: block; font-size: 20px; line-height: 24px; }
+  .tabs button.on { color: var(--accent); }
+  .banner { height: 140px; background: var(--bg2) center/cover; margin: -12px -14px 0; }
+  .hero { display: flex; gap: 14px; margin-top: -48px; align-items: flex-end; }
+  .hero .cover { width: 108px; flex: none; box-shadow: 0 6px 20px rgba(0,0,0,.35); }
+  .title { font-size: 19px; font-weight: 700; line-height: 1.25; }
+  .stats { display: flex; gap: 16px; margin-top: 12px; }
+  .stats div b { display: block; font-size: 16px; }
+  .panel { background: var(--bg2); border-radius: var(--radius); padding: 12px; margin-top: 14px; }
+  .stepper { display: flex; align-items: center; gap: 8px; }
+  .stepper button { width: 36px; height: 36px; border-radius: 10px; background: var(--bg); font-size: 18px; }
+  .stepper span { min-width: 64px; text-align: center; font-variant-numeric: tabular-nums; }
+  .desc { white-space: pre-line; color: var(--text); }
+  .desc.clamp { display: -webkit-box; -webkit-line-clamp: 5; -webkit-box-orient: vertical; overflow: hidden; }
+  .mini { width: 92px; flex: none; text-align: left; }
+  .mini img { width: 92px; height: 130px; border-radius: 10px; object-fit: cover; background: var(--bg2); }
+  .mini .t { font-size: 12px; margin-top: 4px; display: -webkit-box; -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical; overflow: hidden; }
+  .mini .s { font-size: 11px; color: var(--hint); }
+  .sheet-bg { position: fixed; inset: 0; background: rgba(0,0,0,.5); z-index: 10; }
+  .sheet { position: fixed; left: 0; right: 0; bottom: 0; max-height: 88vh; overflow-y: auto;
+    background: var(--bg); border-radius: 16px 16px 0 0; padding: 14px 14px calc(18px + env(safe-area-inset-bottom));
+    z-index: 11; }
+  .sheet .grab { width: 40px; height: 4px; border-radius: 2px; background: var(--hint); opacity: .4;
+    margin: 0 auto 12px; }
+  .field { margin-top: 12px; }
+  .field label { display: block; font-size: 13px; color: var(--hint); margin-bottom: 6px; }
+  .empty { text-align: center; color: var(--hint); padding: 40px 10px; }
+  .spinner { width: 26px; height: 26px; border: 3px solid var(--bg2); border-top-color: var(--accent);
+    border-radius: 50%; animation: spin .8s linear infinite; margin: 30px auto; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .toast { position: fixed; left: 50%; bottom: calc(80px + env(safe-area-inset-bottom)); transform: translateX(-50%);
+    background: rgba(0,0,0,.82); color: #fff; padding: 9px 14px; border-radius: 10px; font-size: 14px;
+    z-index: 20; max-width: 90vw; }
+  .topbar { position: sticky; top: 0; z-index: 6; display: flex; align-items: center; gap: 10px;
+    padding: 8px 14px; background: var(--bg); border-bottom: 1px solid var(--bg2); }
+  .topbar .name { flex: 1; font-weight: 700; font-size: 16px; }
+  .avatar { width: 32px; height: 32px; border-radius: 50%; flex: none; overflow: hidden; background: var(--accent);
+    color: var(--accent-text); font-weight: 700; display: flex; align-items: center; justify-content: center; }
+  .avatar img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .avatar.big { width: 56px; height: 56px; font-size: 22px; }
+  .switch-row { display: flex; gap: 12px; align-items: flex-start; cursor: pointer; }
+  .switch-row input { width: 22px; height: 22px; flex: none; margin: 1px 0 0; accent-color: var(--accent); padding: 0; }
+  .badge.adult { left: 6px; right: auto; background: var(--danger); }
+  .filter-count { background: var(--accent); color: var(--accent-text); border-radius: 999px;
+    font-size: 11px; padding: 1px 6px; margin-left: 4px; }
+</style>
+</head>
+<body>
+<header class="topbar" id="topbar">
+  <div class="name" id="topname">Discover</div>
+  <button id="me-btn" aria-label="Settings" style="padding:0"></button>
+</header>
+<div id="view"></div>
+<nav class="tabs" id="tabs">
+  <button data-tab="discover" class="on"><span class="i">🔎</span>Discover</button>
+  <button data-tab="schedule"><span class="i">📅</span>Schedule</button>
+  <button data-tab="list"><span class="i">📚</span>My List</button>
+</nav>
+<script>
+"use strict";
+const tg = window.Telegram && window.Telegram.WebApp;
+if (tg) { tg.ready(); tg.expand(); }
+
+// ---------- tiny helpers ----------
+function h(tag, attrs, ...kids) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v == null || v === false) continue;
+    if (k === "class") el.className = v;
+    else if (k.startsWith("on")) el.addEventListener(k.slice(2), v);
+    else el.setAttribute(k, v === true ? "" : v);
+  }
+  for (const kid of kids.flat()) {
+    if (kid == null || kid === false) continue;
+    el.append(kid instanceof Node ? kid : document.createTextNode(String(kid)));
+  }
+  return el;
+}
+const $ = (sel) => document.querySelector(sel);
+const title = (t) => (t && (t.english || t.romaji || t.native)) || "Unknown";
+const ACRONYMS = { TV: "TV", TV_SHORT: "TV Short", OVA: "OVA", ONA: "ONA" };
+const pretty = (s) => ACRONYMS[s] || (s || "").toLowerCase().replace(/_/g, " ").replace(/^\w/, (c) => c.toUpperCase());
+const haptic = (kind) => { try { tg && tg.HapticFeedback.impactOccurred(kind || "light"); } catch (e) {} };
+function cleanText(raw) {
+  // AniList text can carry <br>, <i> and ~!spoiler!~ markers; show plain text only.
+  return (raw || "")
+    .replace(/<br\s*\/?>/gi, "\n").replace(/<[^>]+>/g, "")
+    .replace(/~!([\s\S]*?)!~/g, "[spoiler hidden]")
+    .replace(/__(.*?)__/g, "$1").replace(/\n{3,}/g, "\n\n")
+    .replace(/&quot;/g, '"').replace(/&#039;/g, "'").replace(/&amp;/g, "&").trim();
+}
+function openLink(url) {
+  if (!/^https:\/\//.test(url)) return;
+  if (tg && tg.openLink) tg.openLink(url); else window.open(url, "_blank", "noopener");
+}
+function toast(msg) {
+  const el = h("div", { class: "toast" }, msg);
+  document.body.append(el);
+  setTimeout(() => el.remove(), 2400);
+}
+const spinner = () => h("div", { class: "spinner" });
+
+async function api(op, body) {
+  const res = await fetch("/app/api/" + op, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Telegram-Init-Data": (tg && tg.initData) || "" },
+    body: JSON.stringify(body || {}),
+  });
+  let data = {};
+  try { data = await res.json(); } catch (e) {}
+  if (!res.ok) { const err = new Error(data.error || "Something went wrong"); err.status = res.status; throw err; }
+  return data;
+}
+
+// ---------- navigation ----------
+const state = {
+  tab: "discover",
+  stack: [],              // detail pages pushed over a tab
+  viewer: undefined,      // undefined = unknown, null = not linked
+  taxonomy: null,
+  settings: { adult: false },
+  discover: { type: "ANIME", search: "", filters: {}, items: [], page: 1, hasNext: false, loaded: false },
+  scheduleDay: 0,
+  list: { type: "ANIME", status: "CURRENT" },
+};
+
+function setBack() {
+  if (!tg) return;
+  if (state.stack.length) tg.BackButton.show(); else tg.BackButton.hide();
+}
+function render() {
+  const view = $("#view");
+  view.replaceChildren();
+  window.scrollTo(0, 0);
+  const top = state.stack[state.stack.length - 1];
+  if (top) top(view);
+  else ({ discover: renderDiscover, schedule: renderSchedule, list: renderList })[state.tab](view);
+  $("#topname").textContent = top ? (top.label || "Details") : ({ discover: "Discover", schedule: "Schedule", list: "My List" })[state.tab];
+  setBack();
+}
+function push(pageFn) { state.stack.push(pageFn); render(); }
+function pop() { state.stack.pop(); render(); }
+if (tg) tg.BackButton.onClick(pop);
+document.querySelectorAll("#tabs button").forEach((b) => b.addEventListener("click", () => {
+  haptic();
+  state.tab = b.dataset.tab;
+  state.stack = [];
+  document.querySelectorAll("#tabs button").forEach((x) => x.classList.toggle("on", x === b));
+  render();
+}));
+function errorBox(err, retry) {
+  return h("div", { class: "empty" }, err.message, h("br"), retry && h("button", { class: "btn ghost", style: "margin-top:12px", onclick: retry }, "Try again"));
+}
+
+// ---------- cards ----------
+function mediaCard(m) {
+  const score = m.averageScore ? m.averageScore + "%" : null;
+  const sub = [pretty(m.format), m.seasonYear || (m.startDate && m.startDate.year)].filter(Boolean).join(" · ");
+  return h("button", { class: "card", onclick: () => openMedia(m.id) },
+    h("div", { class: "cover" }, h("img", { src: m.coverImage && m.coverImage.large, loading: "lazy", alt: "" }),
+      score && h("span", { class: "badge" }, "★ " + score),
+      m.isAdult && h("span", { class: "badge adult" }, "18+")),
+    h("div", { class: "t" }, title(m.title)),
+    h("div", { class: "s" }, sub));
+}
+function miniCard(img, name, sub, onclick) {
+  return h("button", { class: "mini", onclick }, h("img", { src: img, loading: "lazy", alt: "" }),
+    h("div", { class: "t" }, name), sub && h("div", { class: "s" }, sub));
+}
+
+// ---------- Discover ----------
+const FILTER_LABELS = { format: "Format", status: "Status", season: "Season", sort: "Sort" };
+const OPTIONS = {
+  ANIME_FORMAT: ["TV", "TV_SHORT", "MOVIE", "SPECIAL", "OVA", "ONA", "MUSIC"],
+  MANGA_FORMAT: ["MANGA", "NOVEL", "ONE_SHOT"],
+  status: ["RELEASING", "FINISHED", "NOT_YET_RELEASED", "HIATUS", "CANCELLED"],
+  season: ["WINTER", "SPRING", "SUMMER", "FALL"],
+  sort: ["POPULARITY_DESC", "TRENDING_DESC", "SCORE_DESC", "START_DATE_DESC", "FAVOURITES_DESC"],
+};
+const SORT_NAMES = { POPULARITY_DESC: "Most popular", TRENDING_DESC: "Trending", SCORE_DESC: "Highest rated",
+  START_DATE_DESC: "Newest", FAVOURITES_DESC: "Most favourited" };
+
+function activeFilterCount(f) {
+  let n = 0;
+  for (const k of ["genres", "excludeGenres", "tags", "excludeTags"]) n += (f[k] || []).length;
+  for (const k of ["format", "status", "season", "yearFrom", "yearTo", "minScore"]) if (f[k]) n++;
+  return n;
+}
+
+async function runSearch(reset) {
+  const d = state.discover;
+  if (reset) { d.page = 1; d.items = []; }
+  const body = Object.assign({ type: d.type, page: d.page }, d.filters);
+  if (d.search) body.search = d.search;
+  if (!d.search && !body.sort && !activeFilterCount(d.filters)) body.sort = "TRENDING_DESC";
+  const res = await api("search", body);
+  d.items = d.items.concat(res.items);
+  d.hasNext = res.hasNextPage;
+  d.loaded = true;
+}
+
+function renderDiscover(view) {
+  const d = state.discover;
+  const results = h("div");
+  let timer;
+  const input = h("input", { type: "search", placeholder: d.type === "ANIME" ? "Search anime" : "Search manga",
+    value: d.search, enterkeyhint: "search",
+    oninput: (e) => { clearTimeout(timer); timer = setTimeout(() => { d.search = e.target.value.trim(); refresh(); }, 350); } });
+  const n = activeFilterCount(d.filters);
+  const filterBtn = h("button", { class: "btn ghost", onclick: openFilters }, "Filters", n ? h("span", { class: "filter-count" }, n) : null);
+  const seg = h("div", { class: "seg", style: "margin-top:10px" },
+    ["ANIME", "MANGA"].map((t) => h("button", { class: d.type === t ? "on" : "", onclick: () => {
+      d.type = t; delete d.filters.format; d.loaded = false; render(); } }, pretty(t))));
+
+  async function refresh() {
+    results.replaceChildren(spinner());
+    try { await runSearch(true); paint(); } catch (err) { results.replaceChildren(errorBox(err, refresh)); }
+  }
+  function paint() {
+    results.replaceChildren();
+    const heading = d.search ? "Results" : activeFilterCount(d.filters) ? "Matching titles" : "Trending now";
+    results.append(h("div", { class: "h2" }, heading));
+    if (!d.items.length) { results.append(h("div", { class: "empty" }, "Nothing matches. Try fewer filters.")); return; }
+    results.append(h("div", { class: "grid" }, d.items.map(mediaCard)));
+    if (d.hasNext) {
+      const more = h("button", { class: "btn ghost", style: "width:100%;margin-top:16px", onclick: async () => {
+        more.disabled = true; d.page += 1;
+        try { await runSearch(false); paint(); } catch (err) { toast(err.message); more.disabled = false; d.page -= 1; }
+      } }, "Load more");
+      results.append(more);
+    }
+  }
+  view.append(h("div", { class: "page" }, h("div", { class: "row" }, h("div", { class: "grow" }, input), filterBtn), seg, results));
+  if (d.loaded) paint(); else refresh();
+}
+
+async function loadTaxonomy() {
+  if (!state.taxonomy) state.taxonomy = await api("taxonomy");
+  return state.taxonomy;
+}
+
+function openFilters() {
+  const d = state.discover;
+  const f = JSON.parse(JSON.stringify(d.filters));
+  const bg = h("div", { class: "sheet-bg", onclick: close });
+  const sheet = h("div", { class: "sheet" }, h("div", { class: "grab" }), spinner());
+  document.body.append(bg, sheet);
+  function close() { bg.remove(); sheet.remove(); }
+
+  // Tap once to include, twice to exclude, three times to clear.
+  function tri(name, incKey, excKey) {
+    const inc = () => (f[incKey] = f[incKey] || []);
+    const exc = () => (f[excKey] = f[excKey] || []);
+    const cls = () => inc().includes(name) ? "chip inc" : exc().includes(name) ? "chip exc" : "chip";
+    const el = h("button", { class: cls(), onclick: () => {
+      haptic();
+      if (inc().includes(name)) { f[incKey] = inc().filter((x) => x !== name); exc().push(name); }
+      else if (exc().includes(name)) { f[excKey] = exc().filter((x) => x !== name); }
+      else inc().push(name);
+      el.className = cls();
+    } }, name);
+    return el;
+  }
+  function select(key, values, names) {
+    return h("select", { onchange: (e) => { if (e.target.value) f[key] = e.target.value; else delete f[key]; } },
+      h("option", { value: "" }, key === "sort" ? "Default" : "Any"),
+      values.map((v) => h("option", { value: v, selected: f[key] === v }, (names && names[v]) || pretty(v))));
+  }
+  function num(key, placeholder, min, max) {
+    return h("input", { type: "number", inputmode: "numeric", placeholder, min, max, value: f[key] || "",
+      oninput: (e) => { const v = parseInt(e.target.value, 10); if (v) f[key] = v; else delete f[key]; } });
+  }
+
+  loadTaxonomy().then((tax) => {
+    const tagBox = h("div", { class: "chips" });
+    const tagSearch = h("input", { type: "search", placeholder: "Find a tag (e.g. Isekai, Time Skip)", oninput: paintTags });
+    function paintTags() {
+      const q = tagSearch.value.trim().toLowerCase();
+      const chosen = new Set([...(f.tags || []), ...(f.excludeTags || [])]);
+      const shown = tax.tags.filter((t) => chosen.has(t.name) || (q && t.name.toLowerCase().includes(q))).slice(0, 40);
+      tagBox.replaceChildren(...shown.map((t) => tri(t.name, "tags", "excludeTags")));
+      if (!shown.length) tagBox.append(h("span", { class: "hint" }, q ? "No tags match." : "Type to find tags."));
+    }
+    paintTags();
+    sheet.replaceChildren(
+      h("div", { class: "grab" }),
+      h("div", { class: "row" }, h("div", { class: "grow title" }, "Filters"),
+        h("button", { class: "hint", onclick: () => { for (const k of Object.keys(f)) delete f[k]; close(); d.filters = {}; d.loaded = false; render(); } }, "Reset")),
+      h("div", { class: "hint", style: "margin-top:4px" }, "Tap a genre or tag once to require it, twice to exclude it."),
+      h("div", { class: "field" }, h("label", {}, "Genres"), h("div", { class: "chips" }, tax.genres.map((g) => tri(g, "genres", "excludeGenres")))),
+      h("div", { class: "field" }, h("label", {}, "Tags"), tagSearch, h("div", { style: "margin-top:8px" }, tagBox)),
+      h("div", { class: "field row" },
+        h("div", { class: "grow" }, h("label", {}, "Format"), select("format", d.type === "ANIME" ? OPTIONS.ANIME_FORMAT : OPTIONS.MANGA_FORMAT)),
+        h("div", { class: "grow" }, h("label", {}, "Status"), select("status", OPTIONS.status))),
+      h("div", { class: "field row" },
+        d.type === "ANIME" && h("div", { class: "grow" }, h("label", {}, "Season"), select("season", OPTIONS.season)),
+        h("div", { class: "grow" }, h("label", {}, "Sort"), select("sort", OPTIONS.sort, SORT_NAMES))),
+      h("div", { class: "field row" },
+        h("div", { class: "grow" }, h("label", {}, "Year from"), num("yearFrom", "1990", 1940, 2100)),
+        h("div", { class: "grow" }, h("label", {}, "Year to"), num("yearTo", "2026", 1940, 2100)),
+        h("div", { class: "grow" }, h("label", {}, "Min score"), num("minScore", "75", 0, 99))),
+      h("button", { class: "btn", style: "width:100%;margin-top:18px", onclick: () => {
+        d.filters = f; d.loaded = false; close(); render(); } }, "Show results"));
+  }).catch((err) => { sheet.replaceChildren(h("div", { class: "grab" }), errorBox(err)); });
+}
+
+// ---------- Media detail ----------
+function openMedia(id) { haptic(); push((view) => renderMedia(view, id)); }
+
+async function renderMedia(view, id) {
+  view.append(spinner());
+  let m;
+  try { m = (await api("media", { id })).media; }
+  catch (err) { view.replaceChildren(errorBox(err, () => render())); return; }
+  const page = h("div", { class: "page" });
+  page.append(h("div", { class: "banner", style: m.bannerImage ? `background-image:url("${encodeURI(m.bannerImage)}")` : null }));
+  const meta = [pretty(m.format), m.episodes && m.episodes + " eps", m.chapters && m.chapters + " ch",
+    pretty(m.status), m.season && m.seasonYear ? pretty(m.season) + " " + m.seasonYear : m.startDate && m.startDate.year]
+    .filter(Boolean).join(" · ");
+  page.append(h("div", { class: "hero" },
+    h("div", { class: "cover" }, h("img", { src: m.coverImage && m.coverImage.large, alt: "" })),
+    h("div", { class: "grow" }, h("div", { class: "title" }, title(m.title)),
+      m.title.native && h("div", { class: "hint" }, m.title.native),
+      h("div", { class: "hint", style: "margin-top:4px" }, meta))));
+  page.append(h("div", { class: "stats" },
+    h("div", {}, h("b", {}, m.averageScore ? m.averageScore + "%" : "–"), h("span", { class: "hint" }, "Score")),
+    h("div", {}, h("b", {}, (m.popularity || 0).toLocaleString()), h("span", { class: "hint" }, "Members")),
+    h("div", {}, h("b", {}, (m.favourites || 0).toLocaleString()), h("span", { class: "hint" }, "Favourites"))));
+  if (m.nextAiringEpisode) {
+    const when = new Date(m.nextAiringEpisode.airingAt * 1000);
+    page.append(h("div", { class: "hint", style: "margin-top:10px" },
+      `Episode ${m.nextAiringEpisode.episode} airs ${when.toLocaleString([], { weekday: "short", hour: "2-digit", minute: "2-digit", day: "numeric", month: "short" })}`));
+  }
+  page.append(listEditor(m));
+
+  const desc = cleanText(m.description);
+  if (desc) {
+    const d = h("div", { class: "desc clamp" }, desc);
+    page.append(h("div", { class: "h2" }, "Synopsis"), d,
+      h("button", { class: "hint", style: "margin-top:4px", onclick: (e) => { d.classList.toggle("clamp"); e.target.textContent = d.classList.contains("clamp") ? "Show more" : "Show less"; } }, "Show more"));
+  }
+  if (m.genres && m.genres.length) {
+    page.append(h("div", { class: "h2" }, "Genres"), h("div", { class: "chips" }, m.genres.map((g) =>
+      h("button", { class: "chip", onclick: () => browseBy(m.type, { genres: [g] }) }, g))));
+  }
+  const tags = (m.tags || []).filter((t) => !t.isMediaSpoiler).slice(0, 12);
+  if (tags.length) {
+    page.append(h("div", { class: "h2" }, "Tags"), h("div", { class: "chips" }, tags.map((t) =>
+      h("button", { class: "chip", onclick: () => browseBy(m.type, { tags: [t.name] }) }, `${t.name} ${t.rank}%`))));
+  }
+  const streams = (m.externalLinks || []).filter((l) => l.type === "STREAMING" && !l.isDisabled);
+  if (streams.length) {
+    page.append(h("div", { class: "h2" }, "Where to watch"), h("div", { class: "chips" }, streams.map((l) =>
+      h("button", { class: "chip", onclick: () => openLink(l.url) }, l.site + (l.language ? ` (${l.language})` : "")))));
+  }
+  const chars = ((m.characters || {}).edges || []);
+  if (chars.length) {
+    page.append(h("div", { class: "h2" }, "Characters"), h("div", { class: "scroll-x" }, chars.map((e) =>
+      miniCard(e.node.image && e.node.image.large, e.node.name.full, pretty(e.role), () => openCharacter(e.node.id)))));
+  }
+  const rels = ((m.relations || {}).edges || []).filter((e) => e.node && ["ANIME", "MANGA"].includes(e.node.type));
+  if (rels.length) {
+    page.append(h("div", { class: "h2" }, "Related"), h("div", { class: "scroll-x" }, rels.map((e) =>
+      miniCard(e.node.coverImage && e.node.coverImage.large, title(e.node.title), pretty(e.relationType), () => openMedia(e.node.id)))));
+  }
+  if ((m.recommendations || []).length) {
+    page.append(h("div", { class: "h2" }, "If you liked this"), h("div", { class: "scroll-x" }, m.recommendations.map((r) =>
+      miniCard(r.coverImage && r.coverImage.large, title(r.title), pretty(r.type), () => openMedia(r.id)))));
+  }
+  if (m.trailer && m.trailer.site === "youtube") {
+    page.append(h("button", { class: "btn ghost", style: "width:100%;margin-top:18px", onclick: () => openLink("https://www.youtube.com/watch?v=" + encodeURIComponent(m.trailer.id)) }, "▶ Watch trailer"));
+  }
+  page.append(h("button", { class: "btn ghost", style: "width:100%;margin-top:10px", onclick: () => openLink(m.siteUrl) }, "Open on AniList"));
+  view.replaceChildren(page);
+}
+
+function browseBy(type, filters) {
+  const d = state.discover;
+  d.type = type; d.search = ""; d.filters = filters; d.loaded = false;
+  state.tab = "discover"; state.stack = [];
+  document.querySelectorAll("#tabs button").forEach((x) => x.classList.toggle("on", x.dataset.tab === "discover"));
+  render();
+}
+
+async function ensureViewer() {
+  if (state.viewer === undefined) {
+    try { state.viewer = (await api("me")).viewer; } catch (e) { state.viewer = null; }
+  }
+  return state.viewer;
+}
+
+function listEditor(m) {
+  const box = h("div", { class: "panel" }, h("div", { class: "hint" }, "Checking your list…"));
+  ensureViewer().then((viewer) => {
+    if (!viewer) {
+      box.replaceChildren(h("div", {}, "Track this in your AniList list"),
+        h("div", { class: "hint", style: "margin-top:4px" }, "Send /auth to the bot to link your AniList account, then reopen this page."));
+      return;
+    }
+    const entry = m.mediaListEntry || {};
+    const total = m.episodes || m.chapters || null;
+    const draft = { status: entry.status || "", progress: entry.progress || 0, score: entry.score || 0 };
+    const progressText = h("span");
+    const scoreText = h("span");
+    const paint = () => {
+      progressText.textContent = total ? `${draft.progress} / ${total}` : String(draft.progress);
+      scoreText.textContent = draft.score ? draft.score.toFixed(1) : "–";
+    };
+    const step = (key, delta, max) => () => {
+      haptic();
+      draft[key] = Math.round(Math.min(max, Math.max(0, draft[key] + delta)) * 10) / 10;
+      if (key === "progress" && !draft.status) draft.status = "CURRENT";
+      statusSel.value = draft.status; paint();
+    };
+    const statusSel = h("select", { onchange: (e) => (draft.status = e.target.value) },
+      h("option", { value: "" }, "Not in list"),
+      ["CURRENT", "PLANNING", "COMPLETED", "PAUSED", "DROPPED", "REPEATING"].map((s) =>
+        h("option", { value: s, selected: draft.status === s }, s === "CURRENT" ? (m.type === "MANGA" ? "Reading" : "Watching") : pretty(s))));
+    const save = h("button", { class: "btn", style: "width:100%;margin-top:12px", onclick: async () => {
+      if (!draft.status) { toast("Pick a status first"); return; }
+      save.disabled = true;
+      try {
+        const body = { mediaId: m.id, status: draft.status, progress: draft.progress, score: draft.score };
+        m.mediaListEntry = (await api("save", body)).entry;
+        haptic("medium"); toast("Saved to AniList");
+      } catch (err) { toast(err.message); }
+      save.disabled = false;
+    } }, entry.status ? "Update" : "Add to list");
+    paint();
+    box.replaceChildren(
+      h("div", { class: "field", style: "margin-top:0" }, h("label", {}, "Status"), statusSel),
+      h("div", { class: "row field" },
+        h("div", { class: "grow" }, h("label", { class: "hint" }, m.type === "MANGA" ? "Chapters" : "Episodes"),
+          h("div", { class: "stepper" }, h("button", { onclick: step("progress", -1, total || 1e5) }, "−"), progressText,
+            h("button", { onclick: step("progress", 1, total || 1e5) }, "+"))),
+        h("div", { class: "grow" }, h("label", { class: "hint" }, "Score"),
+          h("div", { class: "stepper" }, h("button", { onclick: step("score", -0.5, 10) }, "−"), scoreText,
+            h("button", { onclick: step("score", 0.5, 10) }, "+")))),
+      save);
+  });
+  return box;
+}
+
+// ---------- Character ----------
+function openCharacter(id) { haptic(); push((view) => renderCharacter(view, id)); }
+
+async function renderCharacter(view, id) {
+  view.append(spinner());
+  let c;
+  try { c = (await api("character", { id })).character; }
+  catch (err) { view.replaceChildren(errorBox(err, () => render())); return; }
+  const dob = c.dateOfBirth && c.dateOfBirth.month
+    ? new Date(2000, c.dateOfBirth.month - 1, c.dateOfBirth.day || 1).toLocaleDateString([], { month: "long", day: c.dateOfBirth.day ? "numeric" : undefined })
+    : null;
+  const page = h("div", { class: "page" },
+    h("div", { class: "row", style: "align-items:flex-end;gap:14px" },
+      h("div", { class: "cover", style: "width:108px;flex:none" }, h("img", { src: c.image && c.image.large, alt: "" })),
+      h("div", { class: "grow" }, h("div", { class: "title" }, c.name.full), c.name.native && h("div", { class: "hint" }, c.name.native),
+        h("div", { class: "hint", style: "margin-top:6px" }, [c.gender, c.age && "Age " + c.age, dob && "Born " + dob, "❤ " + (c.favourites || 0).toLocaleString()].filter(Boolean).join(" · ")))));
+  const desc = cleanText(c.description);
+  if (desc) {
+    const d = h("div", { class: "desc clamp" }, desc);
+    page.append(h("div", { class: "h2" }, "About"), d,
+      h("button", { class: "hint", style: "margin-top:4px", onclick: (e) => { d.classList.toggle("clamp"); e.target.textContent = d.classList.contains("clamp") ? "Show more" : "Show less"; } }, "Show more"));
+  }
+  if ((c.media || []).length) {
+    page.append(h("div", { class: "h2" }, "Appears in"), h("div", { class: "grid" }, c.media.map((e) => {
+      const va = (e.voiceActors || [])[0];
+      return h("button", { class: "card", onclick: () => openMedia(e.node.id) },
+        h("div", { class: "cover" }, h("img", { src: e.node.coverImage && e.node.coverImage.large, loading: "lazy", alt: "" })),
+        h("div", { class: "t" }, title(e.node.title)),
+        h("div", { class: "s" }, [pretty(e.characterRole), va && "CV " + va.name.full].filter(Boolean).join(" · ")));
+    })));
+  }
+  page.append(h("button", { class: "btn ghost", style: "width:100%;margin-top:18px", onclick: () => openLink(c.siteUrl) }, "Open on AniList"));
+  view.replaceChildren(page);
+}
+
+// ---------- Schedule ----------
+function dayStart(offset) {
+  const d = new Date(); d.setHours(0, 0, 0, 0); d.setDate(d.getDate() + offset);
+  return d;
+}
+function renderSchedule(view) {
+  const list = h("div");
+  const strip = h("div", { class: "scroll-x" });
+  for (let i = 0; i < 7; i++) {
+    const d = dayStart(i);
+    const label = i === 0 ? "Today" : i === 1 ? "Tomorrow" : d.toLocaleDateString([], { weekday: "short", day: "numeric" });
+    strip.append(h("button", { class: "chip" + (state.scheduleDay === i ? " inc" : ""), onclick: () => { haptic(); state.scheduleDay = i; render(); } }, label));
+  }
+  view.append(h("div", { class: "page" }, strip,
+    h("div", { class: "hint", style: "margin-top:8px" }, "Times are in your timezone."), list));
+  load();
+  async function load() {
+    list.replaceChildren(spinner());
+    try {
+      const start = Math.floor(dayStart(state.scheduleDay).getTime() / 1000);
+      const { items } = await api("schedule", { start });
+      list.replaceChildren();
+      if (!items.length) { list.append(h("div", { class: "empty" }, "Nothing scheduled for this day.")); return; }
+      const now = Date.now() / 1000;
+      for (const it of items) {
+        const t = new Date(it.airingAt * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+        list.append(h("button", { class: "item", style: it.airingAt < now ? "opacity:.55" : null, onclick: () => openMedia(it.media.id) },
+          h("span", { class: "time" }, t),
+          h("img", { class: "thumb", src: it.media.coverImage && it.media.coverImage.large, loading: "lazy", alt: "" }),
+          h("div", { class: "grow" }, h("div", {}, title(it.media.title)),
+            h("div", { class: "hint" }, `Episode ${it.episode}` + (it.media.format ? " · " + pretty(it.media.format) : "")))));
+      }
+    } catch (err) { list.replaceChildren(errorBox(err, load)); }
+  }
+}
+
+// ---------- My list ----------
+function renderList(view) {
+  const L = state.list;
+  const body = h("div");
+  const page = h("div", { class: "page" });
+  view.append(page);
+  page.append(spinner());
+  ensureViewer().then((viewer) => {
+    page.replaceChildren();
+    if (!viewer) {
+      page.append(h("div", { class: "empty" }, "Link your AniList account to see your list here.", h("br"),
+        h("span", { class: "hint" }, "Send /auth to the bot, then reopen this page.")));
+      return;
+    }
+    const statuses = ["CURRENT", "PLANNING", "COMPLETED", "PAUSED", "DROPPED", "REPEATING"];
+    const name = (s) => s === "CURRENT" ? (L.type === "MANGA" ? "Reading" : "Watching") : pretty(s);
+    page.append(
+      h("div", { class: "row" }, viewer.avatar && h("img", { src: viewer.avatar.large, style: "width:36px;height:36px;border-radius:50%", alt: "" }),
+        h("div", { class: "grow title", style: "font-size:17px" }, viewer.name)),
+      h("div", { class: "seg", style: "margin-top:12px" }, ["ANIME", "MANGA"].map((t) =>
+        h("button", { class: L.type === t ? "on" : "", onclick: () => { L.type = t; render(); } }, pretty(t)))),
+      h("div", { class: "scroll-x", style: "margin-top:10px" }, statuses.map((s) =>
+        h("button", { class: "chip" + (L.status === s ? " inc" : ""), onclick: () => { haptic(); L.status = s; render(); } }, name(s)))),
+      body);
+    load();
+  });
+  async function load() {
+    body.replaceChildren(spinner());
+    try {
+      const { entries } = await api("list", { type: L.type, status: L.status });
+      body.replaceChildren();
+      if (!entries.length) { body.append(h("div", { class: "empty" }, "Nothing here yet.")); return; }
+      for (const e of entries) {
+        const m = e.media;
+        const total = m.episodes || m.chapters;
+        const prog = h("span", { class: "hint" });
+        const paint = () => (prog.textContent = `${e.progress || 0}${total ? " / " + total : ""}` + (e.score ? ` · ★ ${e.score}` : ""));
+        paint();
+        const plus = (L.status === "CURRENT" || L.status === "REPEATING") && h("button", { class: "btn ghost", onclick: async (ev) => {
+          ev.stopPropagation(); haptic();
+          const next = (e.progress || 0) + 1;
+          if (total && next > total) return;
+          plus.disabled = true;
+          try {
+            const body = { mediaId: m.id, progress: next };
+            if (total && next === total) body.status = "COMPLETED";
+            const saved = (await api("save", body)).entry;
+            Object.assign(e, saved); paint();
+            if (saved.status === "COMPLETED") toast("Completed 🎉");
+          } catch (err) { toast(err.message); }
+          plus.disabled = false;
+        } }, "+1");
+        body.append(h("div", { class: "item", role: "button", onclick: () => openMedia(m.id) },
+          h("img", { class: "thumb", src: m.coverImage && m.coverImage.large, loading: "lazy", alt: "" }),
+          h("div", { class: "grow" }, h("div", {}, title(m.title)), prog), plus));
+      }
+    } catch (err) { body.replaceChildren(errorBox(err, load)); }
+  }
+}
+
+// ---------- settings ----------
+function tgUser() { return (tg && tg.initDataUnsafe && tg.initDataUnsafe.user) || {}; }
+function avatarEl(cls) {
+  const u = tgUser();
+  const el = h("span", { class: cls || "avatar" });
+  const initial = h("span", {}, ((u.first_name || "?")[0] || "?").toUpperCase());
+  if (u.photo_url && /^https:\/\//.test(u.photo_url)) {
+    const img = h("img", { src: u.photo_url, alt: "", onerror: () => img.replaceWith(initial) });
+    el.append(img);
+  } else el.append(initial);
+  return el;
+}
+async function loadSettings() {
+  try { state.settings = (await api("settings")).settings; } catch (e) { /* keep defaults */ }
+}
+function settingsPage(view) {
+  const u = tgUser();
+  const page = h("div", { class: "page" });
+  const linked = h("div", { class: "hint" }, "Checking AniList…");
+  ensureViewer().then((v) => { linked.textContent = v ? "AniList: " + v.name : "AniList not linked. Send /auth to the bot."; });
+  const box = h("input", { type: "checkbox", checked: !!state.settings.adult, onchange: async (e) => {
+    const want = e.target.checked;
+    box.disabled = true; haptic();
+    try {
+      state.settings = (await api("set_settings", { adult: want })).settings;
+      state.taxonomy = null; state.discover.loaded = false;
+      toast(want ? "Adult content on" : "Adult content off");
+    } catch (err) { e.target.checked = !want; toast(err.message); }
+    box.disabled = false;
+  } });
+  page.append(
+    h("div", { class: "row" }, avatarEl("avatar big"),
+      h("div", { class: "grow" }, h("div", { class: "title", style: "font-size:17px" },
+        [u.first_name, u.last_name].filter(Boolean).join(" ") || "You"),
+        u.username && h("div", { class: "hint" }, "@" + u.username), linked)),
+    h("div", { class: "h2" }, "Content"),
+    h("label", { class: "panel switch-row" }, box,
+      h("div", { class: "grow" }, h("div", {}, "Show adult (18+) content"),
+        h("div", { class: "hint" }, "Includes 18+ titles, the Hentai genre and adult tags in search, filters, schedule and details. Only turn this on if you are 18 or older."))),
+    h("div", { class: "hint", style: "margin-top:14px" }, "Settings are saved by the bot against your Telegram ID, so they follow you across devices."));
+  view.append(page);
+}
+settingsPage.label = "Settings";
+$("#me-btn").append(avatarEl("avatar"));
+$("#me-btn").addEventListener("click", () => {
+  haptic();
+  if (state.stack[state.stack.length - 1] !== settingsPage) push(settingsPage);
+});
+
+// ---------- start ----------
+(function start() {
+  if (!tg || !tg.initData) {
+    $("#view").append(h("div", { class: "empty" }, "Open this page from the bot in Telegram."));
+    $("#tabs").classList.add("hidden");
+    $("#topbar").classList.add("hidden");
+    return;
+  }
+  loadSettings().then(render);
+  // t.me/<bot>/<app>?startapp=anime_123 or char_456 opens straight to that page.
+  const param = tg.initDataUnsafe && tg.initDataUnsafe.start_param;
+  const match = /^(anime|manga|char)_(\d+)$/.exec(param || "");
+  if (match) (match[1] === "char" ? openCharacter : openMedia)(Number(match[2]));
+})();
+</script>
+</body>
+</html>

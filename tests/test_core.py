@@ -1892,5 +1892,181 @@ class TestLivechartEpisodeMessages(unittest.TestCase):
         ])
 
 
+def _signed_init_data(signing_key, user, auth_date, **extra):
+    import hashlib
+    import hmac
+    from urllib.parse import urlencode
+
+    fields = {"auth_date": str(auth_date), "user": json.dumps(user), **extra}
+    check = "\n".join(f"{k}={fields[k]}" for k in sorted(fields))
+    secret = hmac.new(b"WebAppData", signing_key.encode(), hashlib.sha256).digest()
+    fields["hash"] = hmac.new(secret, check.encode(), hashlib.sha256).hexdigest()
+    return urlencode(fields)
+
+
+class TestWebApp(unittest.TestCase):
+    SIGNING_KEY = "123:" + "fake-signing-key"  # stands in for the bot token in these tests
+
+    def setUp(self):
+        from anibot import webapp
+
+        self.wa = webapp
+        self.wa._calls.clear()
+        self.now = 1_800_000_000
+        self.init = _signed_init_data(self.SIGNING_KEY, {"id": 42, "first_name": "A"}, self.now, query_id="q")
+
+    class FakePrefs:
+        def __init__(self, data=None):
+            self.data = dict(data or {})
+
+        async def get(self, user_id):
+            return dict(self.data.get(user_id, {}))
+
+        async def set(self, user_id, prefs):
+            self.data[user_id] = dict(prefs)
+
+    def call(self, op, body, query, linked=False, init=None, prefs=None):
+        async def is_linked(_uid):
+            return linked
+
+        with mock.patch.object(self.wa.time, "time", return_value=self.now + 5):
+            return _drive(self.wa.handle_api_call(op, init or self.init, body, self.SIGNING_KEY, query, is_linked, prefs))
+
+    def test_init_data_verification(self):
+        verify = self.wa.verify_init_data
+        self.assertEqual(verify(self.init, self.SIGNING_KEY, now=self.now + 60)["id"], 42)
+        self.assertIsNone(verify(self.init, "other:token", now=self.now))
+        self.assertIsNone(verify(self.init.replace("q", "x"), self.SIGNING_KEY, now=self.now))
+        self.assertIsNone(verify(self.init, self.SIGNING_KEY, now=self.now + 2 * 86400))
+        self.assertIsNone(verify("", self.SIGNING_KEY))
+        self.assertIsNone(verify("auth_date=1", self.SIGNING_KEY))
+
+    def test_rejects_unsigned_unknown_and_malformed_calls(self):
+        query = mock.AsyncMock()
+        self.assertEqual(self.call("search", {}, query, init="hash=abc")[0], 401)
+        self.assertEqual(self.call("graphql", {}, query)[0], 404)
+        self.assertEqual(self.call("search", [], query)[0], 400)
+        self.assertEqual(self.call("search", {"type": "NOVEL"}, query), (400, {"error": "Invalid type"}))
+        self.assertEqual(self.call("search", {"genres": ["x"] * 11}, query)[0], 400)
+        query.assert_not_awaited()
+
+    def test_search_builds_multi_genre_tag_query(self):
+        page = {"data": {"Page": {"pageInfo": {"hasNextPage": True}, "media": [{"id": 1}]}}}
+        query = mock.AsyncMock(return_value=page)
+        status, body = self.call("search", {
+            "genres": ["Action", "Romance"], "excludeTags": ["Harem"], "format": "TV",
+            "yearFrom": 2015, "yearTo": 2020, "minScore": 75,
+        }, query)
+        self.assertEqual((status, body), (200, {"items": [{"id": 1}], "hasNextPage": True}))
+        variables = query.await_args.args[1]
+        self.assertEqual(variables["genres"], ["Action", "Romance"])
+        self.assertEqual(variables["excludeTags"], ["Harem"])
+        self.assertEqual(variables["yearFrom"], 20141231)
+        self.assertEqual(variables["yearTo"], 20210000)
+        self.assertEqual(variables["sort"], ["POPULARITY_DESC"])
+        self.assertNotIn("search", variables)
+        self.assertIs(variables["isAdult"], False)
+
+        query.reset_mock()
+        self.call("search", {"search": "frieren"}, query)
+        self.assertEqual(query.await_args.args[1]["sort"], ["SEARCH_MATCH"])
+
+    def test_media_hides_adult_titles_and_recommendations(self):
+        media = {"id": 5, "isAdult": False, "recommendations": {"nodes": [
+            {"mediaRecommendation": {"id": 6, "isAdult": True}},
+            {"mediaRecommendation": {"id": 7, "isAdult": False}},
+            {"mediaRecommendation": None},
+        ]}}
+        query = mock.AsyncMock(return_value={"data": {"Media": media}})
+        status, body = self.call("media", {"id": 5}, query)
+        self.assertEqual(status, 200)
+        self.assertEqual([r["id"] for r in body["media"]["recommendations"]], [7])
+        self.assertEqual(query.await_args.kwargs, {"auth": True, "user": 42})
+
+        adult = mock.AsyncMock(return_value={"data": {"Media": {"id": 9, "isAdult": True}}})
+        self.assertEqual(self.call("media", {"id": 9}, adult)[0], 403)
+        missing = mock.AsyncMock(return_value={"errors": [{"message": "Not Found."}], "data": None})
+        self.assertEqual(self.call("media", {"id": 9}, missing), (502, {"error": "AniList: Not Found."}))
+
+    def test_account_ops_need_a_linked_account(self):
+        query = mock.AsyncMock()
+        self.assertEqual(self.call("me", {}, query), (200, {"viewer": None}))
+        self.assertEqual(self.call("list", {}, query)[0], 401)
+        self.assertEqual(self.call("save", {"mediaId": 1, "progress": 2}, query)[0], 401)
+        query.assert_not_awaited()
+
+    def test_save_scales_score_and_validates(self):
+        query = mock.AsyncMock(return_value={"data": {"SaveMediaListEntry": {"id": 1, "progress": 3}}})
+        status, body = self.call("save", {"mediaId": 10, "status": "CURRENT", "progress": 3, "score": 8.5}, query, linked=True)
+        self.assertEqual((status, body), (200, {"entry": {"id": 1, "progress": 3}}))
+        self.assertEqual(query.await_args.args[1], {"mediaId": 10, "status": "CURRENT", "progress": 3, "scoreRaw": 85})
+        self.assertEqual(self.call("save", {"mediaId": 10}, query, linked=True)[0], 400)
+        self.assertEqual(self.call("save", {"mediaId": 10, "score": 11}, query, linked=True)[0], 400)
+        self.assertEqual(self.call("save", {"mediaId": 10, "status": "WATCHING"}, query, linked=True)[0], 400)
+
+    def test_list_uses_viewer_id(self):
+        responses = [
+            {"data": {"Viewer": {"id": 77, "name": "n"}}},
+            {"data": {"MediaListCollection": {"lists": [{"entries": [{"id": 1}]}, {"entries": [{"id": 2}]}]}}},
+        ]
+        query = mock.AsyncMock(side_effect=responses)
+        status, body = self.call("list", {"type": "MANGA"}, query, linked=True)
+        self.assertEqual((status, body), (200, {"entries": [{"id": 1}, {"id": 2}]}))
+        self.assertEqual(query.await_args.args[1], {"userId": 77, "type": "MANGA", "status": "CURRENT"})
+
+    def test_schedule_and_taxonomy_drop_adult_content(self):
+        sched = {"data": {"Page": {"pageInfo": {"hasNextPage": False}, "airingSchedules": [
+            {"media": {"id": 1}}, {"media": {"id": 2, "isAdult": True}}]}}}
+        _status, body = self.call("schedule", {"start": 1_800_000_000}, mock.AsyncMock(return_value=sched))
+        self.assertEqual([i["media"]["id"] for i in body["items"]], [1])
+        tax = {"data": {"GenreCollection": ["Action", "Hentai"], "MediaTagCollection": [
+            {"name": "Isekai", "category": "Setting"}, {"name": "Nudity", "isAdult": True}]}}
+        _status, body = self.call("taxonomy", {}, mock.AsyncMock(return_value=tax))
+        self.assertEqual(body, {"genres": ["Action"], "tags": [{"name": "Isekai", "category": "Setting", "adult": False}]})
+
+    def test_settings_persist_and_unlock_adult_content(self):
+        prefs = self.FakePrefs()
+        query = mock.AsyncMock()
+        self.assertEqual(self.call("settings", {}, query, prefs=prefs), (200, {"settings": {"adult": False}}))
+        self.assertEqual(self.call("set_settings", {"adult": "yes"}, query, prefs=prefs)[0], 400)
+        self.assertEqual(self.call("set_settings", {}, query, prefs=prefs)[0], 400)
+        self.assertEqual(self.call("set_settings", {"adult": True}, query, prefs=prefs), (200, {"settings": {"adult": True}}))
+        self.assertEqual(prefs.data, {42: {"adult": True}})
+        self.assertEqual(self.call("set_settings", {"adult": True}, query, prefs=None)[0], 503)
+        query.assert_not_awaited()
+
+        page = {"data": {"Page": {"pageInfo": {"hasNextPage": False}, "media": []}}}
+        search = mock.AsyncMock(return_value=page)
+        self.call("search", {}, search, prefs=prefs)
+        self.assertNotIn("isAdult", search.await_args.args[1])
+
+        media = mock.AsyncMock(return_value={"data": {"Media": {"id": 9, "isAdult": True, "recommendations": {
+            "nodes": [{"mediaRecommendation": {"id": 6, "isAdult": True}}]}}}})
+        status, body = self.call("media", {"id": 9}, media, prefs=prefs)
+        self.assertEqual(status, 200)
+        self.assertEqual([r["id"] for r in body["media"]["recommendations"]], [6])
+
+        tax = {"data": {"GenreCollection": ["Action", "Hentai"], "MediaTagCollection": [
+            {"name": "Nudity", "category": "Sexual Content", "isAdult": True}]}}
+        _status, body = self.call("taxonomy", {}, mock.AsyncMock(return_value=tax), prefs=prefs)
+        self.assertEqual(body["genres"], ["Action", "Hentai"])
+        self.assertEqual(body["tags"], [{"name": "Nudity", "category": "Sexual Content", "adult": True}])
+
+        # Another user's opt-in doesn't leak.
+        other = self.FakePrefs({7: {"adult": True}})
+        self.assertEqual(self.call("media", {"id": 9}, media, prefs=other)[0], 403)
+
+    def test_rate_limit(self):
+        self.assertFalse(any(self.wa._rate_limited(1, now=100.0) for _ in range(20)))
+        self.assertTrue(self.wa._rate_limited(1, now=100.5))
+        self.assertFalse(self.wa._rate_limited(1, now=111.0))
+
+    def test_index_page_never_injects_html_from_data(self):
+        page = Path("anibot/webapp/index.html").read_text(encoding="utf-8")
+        self.assertNotIn("innerHTML", page)
+        self.assertNotIn("insertAdjacentHTML", page)
+        self.assertIn('fetch("/app/api/"', page)
+
+
 if __name__ == "__main__":
     unittest.main()

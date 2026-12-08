@@ -19,6 +19,7 @@ The bot keeps a small MongoDB database with the following data.
 | Group ID and group title or username | When the bot is used in a group | To keep per-group settings |
 | Group settings | When an admin changes them | Saved settings: 18+ filter, disabled commands, feed subscriptions (airing, Crunchyroll, LiveChart.me, MyAnimeList), forum topic, and title style |
 | Button state for search results | When you use buttons that need it | So that buttons keep working. It is deleted automatically after 24 hours. |
+| Mini App settings, linked to your Telegram user ID | When you change a setting in the Mini App (`/app`) | To remember your choices, such as whether to show 18+ content |
 | Blocked user IDs | When a user is blocked for spamming (more than 10 actions in 10 seconds) or by the owner | To ignore that user |
 
 The bot does **not** store the text of your messages, your search history, or any media you send.

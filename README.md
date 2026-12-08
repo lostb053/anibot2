@@ -4,6 +4,8 @@ Modern Telegram bot for anime, manga, characters, staff, seasonal archives, reve
 
 Built on **Python 3.15+**, **Kurigram** (MTProto), **MongoDB** (`motor`), and **aiohttp** (with a built-in AniList OAuth callback server).
 
+Live bot: [@klein_anibot](https://t.me/klein_anibot)
+
 ## Features
 
 - **AniList Search & Info**: `/anime`, `/anilist`, `/manga`, `/character`, `/staff`, `/archive`, `/airing`, `/top`, `/browse`, `/user`, `/studio`, `/getgenres`, `/gettags`

@@ -409,6 +409,12 @@ async def _handle_start_deeplink(
                 "Authorization link expired or already used. Please retry /auth."
             )
             return True
+        if auth_doc.get("owner") != user_id:
+            await message.reply_text(
+                "This login link was started from a different Telegram account.\n"
+                "Send /auth here to link your own AniList account."
+            )
+            return True
         await code_cmd(auth_doc["code"], message)
         return True
 

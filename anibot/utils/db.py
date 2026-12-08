@@ -31,6 +31,12 @@ async def init_db() -> None:
         "created_at", expireAfterSeconds=86400
     )
     try:
+        await _DATABASE["OAUTH_STATES"].create_index(
+            "created_at", expireAfterSeconds=600
+        )
+    except PyMongoError as exc:
+        logger.warning("Could not ensure TTL index on OAUTH_STATES: %s", exc)
+    try:
         await _DATABASE["AUTH_USERS"].create_index("id")
     except PyMongoError as exc:
         logger.warning("Could not ensure index on AUTH_USERS.id: %s", exc)

@@ -591,6 +591,56 @@ class TestHelperUtilities(unittest.TestCase):
 # ---------------------------------------------------------------------------
 
 
+class TestOAuthState(unittest.TestCase):
+    def setUp(self):
+        from anibot.utils import helper
+
+        self.helper = helper
+
+    @async_test
+    async def test_create_and_consume_once(self):
+        from datetime import datetime, timezone
+
+        store = {}
+
+        async def insert_one(doc):
+            store[doc["_id"]] = doc
+
+        async def find_one_and_delete(query):
+            return store.pop(query["_id"], None)
+
+        coll = mock.MagicMock(insert_one=insert_one, find_one_and_delete=find_one_and_delete)
+        with mock.patch.object(self.helper, "OAUTH_STATES", coll):
+            token = await self.helper.create_oauth_state(4242)
+            self.assertGreaterEqual(len(token), 32)
+            self.assertRegex(token, r"^[A-Za-z0-9_-]+$")  # safe in a URL without encoding
+            self.assertEqual(await self.helper.consume_oauth_state(token), 4242)
+            self.assertIsNone(await self.helper.consume_oauth_state(token))
+            self.assertIsNone(await self.helper.consume_oauth_state(""))
+
+            token = await self.helper.create_oauth_state(4242)
+            store[token]["created_at"] = datetime(2000, 1, 1, tzinfo=timezone.utc)
+            self.assertIsNone(await self.helper.consume_oauth_state(token))
+
+            token = await self.helper.create_oauth_state(4242)
+            store[token]["created_at"] = store[token]["created_at"].replace(tzinfo=None)
+            self.assertEqual(await self.helper.consume_oauth_state(token), 4242)
+
+    @async_test
+    async def test_callback_server_requires_valid_state(self):
+        import anibot.__main__ as entry
+
+        request = mock.MagicMock()
+        request.query = {"code": "abc", "state": "bogus"}
+        with mock.patch.object(entry, "BOT_NAME", "@testbot"), \
+                mock.patch.object(entry, "consume_oauth_state", mock.AsyncMock(return_value=None)), \
+                mock.patch.object(entry, "AUTH_USERS") as auth_users:
+            auth_users.insert_one = mock.AsyncMock()
+            response = await entry._oauth_anilist(request)
+        self.assertEqual(response.status, 400)
+        auth_users.insert_one.assert_not_awaited()
+
+
 class TestTraceMoeFrames(unittest.TestCase):
     def test_frame_timestamps_scale_with_duration(self):
         from anibot.plugins.tracemoepy import frame_timestamps
@@ -1123,6 +1173,40 @@ class TestBotPlugin(unittest.TestCase):
         self.assertTrue(handled)
         self.message.reply_text.assert_awaited_once()
         self.assertIn("Invalid", self.message.reply_text.await_args.args[0])
+
+    @async_test
+    async def test_code_deeplink_rejects_other_telegram_account(self):
+        self.message.reply_text = mock.AsyncMock()
+        doc = {"_id": "507f1f77bcf86cd799439011", "code": "abc", "id": "pending", "owner": 111}
+        with mock.patch.object(self.bot.AUTH_USERS, "find_one", mock.AsyncMock(return_value=doc)), \
+                mock.patch.object(self.bot, "code_cmd", mock.AsyncMock()) as code_cmd:
+            handled = await self.bot._handle_start_deeplink(
+                self.client, self.message, 222, "code_507f1f77bcf86cd799439011"
+            )
+        self.assertTrue(handled)
+        code_cmd.assert_not_awaited()
+        self.assertIn("different Telegram account", self.message.reply_text.await_args.args[0])
+
+    @async_test
+    async def test_code_deeplink_accepts_owner(self):
+        doc = {"_id": "507f1f77bcf86cd799439011", "code": "abc", "id": "pending", "owner": 111}
+        with mock.patch.object(self.bot.AUTH_USERS, "find_one", mock.AsyncMock(return_value=doc)), \
+                mock.patch.object(self.bot, "code_cmd", mock.AsyncMock()) as code_cmd:
+            await self.bot._handle_start_deeplink(
+                self.client, self.message, 111, "code_507f1f77bcf86cd799439011"
+            )
+        code_cmd.assert_awaited_once_with("abc", self.message)
+
+    @async_test
+    async def test_code_deeplink_rejects_legacy_doc_without_owner(self):
+        self.message.reply_text = mock.AsyncMock()
+        doc = {"_id": "507f1f77bcf86cd799439011", "code": "abc", "id": "pending"}
+        with mock.patch.object(self.bot.AUTH_USERS, "find_one", mock.AsyncMock(return_value=doc)), \
+                mock.patch.object(self.bot, "code_cmd", mock.AsyncMock()) as code_cmd:
+            await self.bot._handle_start_deeplink(
+                self.client, self.message, 111, "code_507f1f77bcf86cd799439011"
+            )
+        code_cmd.assert_not_awaited()
 
     @async_test
     async def test_unknown_deeplink_not_handled(self):

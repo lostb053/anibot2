@@ -88,6 +88,7 @@ from ..utils.helper import (
     check_user,
     clog,
     control_user,
+    create_oauth_state,
     extract_user_id,
     get_btns,
     get_current_season,
@@ -936,11 +937,13 @@ async def auth_link_cmd(client: Client, message: Message):
     """Send AniList OAuth authorization link in PM or redirect from groups."""
     user_id = (message.from_user.id if message.from_user else 0)
     if message.chat.id == user_id and user_id != 0:
+        oauth_state = await create_oauth_state(user_id)
         oauth_url = (
             "https://anilist.co/api/v2/oauth/authorize"
             f"?client_id={ANILIST_CLIENT}"
             f"&redirect_uri={ANILIST_REDIRECT_URL}"
             "&response_type=code"
+            f"&state={oauth_state}"
         )
         await message.reply_text(
             text="Click the below button to authorize yourself",

@@ -2394,7 +2394,7 @@ async def progress_btn_cb(client: Client, cq: CallbackQuery):
             except RPCError:
                 pass
         else:
-            await _edit_text_safe(cq, f"Saved: {progress_info['progress']}")
+            await _edit_text_safe(cq, "Closed.")
         await cq.answer()
         return
 

@@ -17,4 +17,7 @@ COPY . .
 
 EXPOSE 5000
 
+RUN useradd -m appuser && chown -R appuser:appuser /app
+USER appuser
+
 CMD ["python", "-m", "anibot"]

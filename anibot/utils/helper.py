@@ -3,6 +3,7 @@ import json
 import logging
 import os
 import shlex
+import aiofiles
 from collections import OrderedDict, deque
 from datetime import datetime, timezone
 from functools import wraps
@@ -1121,10 +1122,10 @@ async def update_pics_cache() -> None:
                 file_name=os.path.join(DOWN_PATH, f"{rand_key()}_2.png"),
             )
             if dls1 and dls2 and os.path.exists(dls1) and os.path.exists(dls2):
-                with open(dls1, "rb") as p1:
-                    b1 = p1.read()
-                with open(dls2, "rb") as p2:
-                    b2 = p2.read()
+                async with aiofiles.open(dls1, "rb") as p1:
+                    b1 = await p1.read()
+                async with aiofiles.open(dls2, "rb") as p2:
+                    b2 = await p2.read()
                 if b1 != b2:
                     await _user_call(
                         lambda: _user_client.send_message("webpagebot", link)

@@ -468,7 +468,7 @@ async def _process_subsplease(subsplease_feed: BeautifulSoup | None) -> None:
                 continue
             raw_title = title_tag.get_text(strip=True)
             magnet_or_link = link_tag.get_text(strip=True)
-            match = re.match(r"^\[.+?\]\s+(.+)\s+\((.+p)\)\s+\[.+?\]", raw_title)
+            match = re.match(r"^\[[^\]]+\]\s+(.+?)\s+\((\d+p)\)\s+\[[^\]]+\]", raw_title)
             if match and magnet_or_link:
                 release_title, resolution = match.group(1), match.group(2)
                 quality_map[release_title].append((resolution, magnet_or_link))

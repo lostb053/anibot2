@@ -457,8 +457,7 @@ def check_user(func):
                 except RPCError as exc:
                     logger.debug("Failed to answer non-owner callback: %s", exc)
                 return
-            channel_doc = await CONNECTED_CHANNELS.find_one({"_id": owner_token})
-            if not (channel_doc and channel_doc.get("usr") == user_id):
+            if await get_user_from_channel(owner_token) != user_id:
                 try:
                     await cq.answer(
                         "No one can click buttons on queries made by "
@@ -697,7 +696,8 @@ async def get_user_from_channel(cid) -> Optional[int]:
     if cid is None:
         return None
     doc = await CONNECTED_CHANNELS.find_one({"_id": str(cid)})
-    return doc.get("usr") if doc else None
+    # Links created before Telegram ownership was required cannot authorize access.
+    return doc.get("usr") if doc and doc.get("ownership_verified") is True else None
 
 
 async def query_anilist_graphql(

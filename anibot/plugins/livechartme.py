@@ -486,7 +486,26 @@ _SUBSPLEASE_TRACKED_RELEASES = 10
 # Post a release that still lacks some qualities after this long; edit it as they arrive.
 _SUBSPLEASE_PARTIAL_GRACE = timedelta(minutes=30)
 _SUBSPLEASE_QUALITIES = 3
-_SUBSPLEASE_TITLE_RE = re.compile(r"^\[[^\]]+\]\s+(.+?)\s+\((\d+p)\)\s+\[[^\]]+\]")
+
+
+def _split_subsplease_title(raw_title: str) -> tuple[str, str] | None:
+    """Split "[SubsPlease] Show - 01 (1080p) [HASH].mkv" into ("Show - 01", "1080p").
+
+    Plain string splitting (instead of a backtracking regex) keeps this linear-time.
+    """
+    if not raw_title.startswith("["):
+        return None
+    group_end = raw_title.find("] ")
+    if group_end < 0:
+        return None
+    head, sep, _ = raw_title[group_end + 2:].rpartition(") [")
+    if not sep:
+        return None
+    release_title, sep, quality = head.rpartition(" (")
+    release_title = release_title.strip()
+    if not (sep and release_title and quality.endswith("p") and quality[:-1].isdigit()):
+        return None
+    return release_title, quality
 
 
 def _parse_subsplease_feed(feed: BeautifulSoup) -> dict[str, dict]:
@@ -496,17 +515,17 @@ def _parse_subsplease_feed(feed: BeautifulSoup) -> dict[str, dict]:
         title_tag, link_tag, date_tag = item.find("title"), item.find("link"), item.find("pubDate")
         if not (title_tag and link_tag and date_tag):
             continue
-        match = _SUBSPLEASE_TITLE_RE.match(title_tag.get_text(strip=True))
+        parsed = _split_subsplease_title(title_tag.get_text(strip=True))
         link = link_tag.get_text(strip=True)
         try:
             published = parsedate_to_datetime(date_tag.get_text(strip=True))
         except (TypeError, ValueError):
             continue
-        if not (match and link):
+        if not (parsed and link):
             continue
         if published.tzinfo is None:
             published = published.replace(tzinfo=timezone.utc)
-        release_title, quality = match.group(1), match.group(2)
+        release_title, quality = parsed
         entry = releases.setdefault(release_title, {"links": {}, "published": published})
         entry["links"].setdefault(quality, link)
         entry["published"] = max(entry["published"], published)

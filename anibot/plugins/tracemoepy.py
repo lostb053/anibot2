@@ -135,13 +135,11 @@ def frame_timestamps(duration: float) -> list[float]:
     if duration <= 0:
         return [0.0]
     if duration < 1.0:
-        fractions = [0.5]
-    elif duration <= 5.0:
-        fractions = [0.0, 1 / 3, 2 / 3, 1.0]
+        stamps = [duration / 2]
     else:
-        fractions = [0.0, 0.2, 0.4, 0.6, 0.8, 1.0]
-    last_frame = max(0.0, duration - 0.1)
-    stamps = (last_frame if fraction == 1.0 else fraction * duration for fraction in fractions)
+        inner = (1 / 3, 2 / 3) if duration <= 5.0 else (0.2, 0.4, 0.6, 0.8)
+        last_frame = max(0.0, duration - 0.1)
+        stamps = [0.0, *(fraction * duration for fraction in inner), last_frame]
     return list(dict.fromkeys(round(stamp, 2) for stamp in stamps))
 
 

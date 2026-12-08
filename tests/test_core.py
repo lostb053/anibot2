@@ -853,6 +853,15 @@ class TestSubsPleaseTracking(unittest.TestCase):
     def run_feed(self, items):
         _drive(self.lc._process_subsplease(_subsplease_feed(items)))
 
+    def test_split_subsplease_title(self):
+        split = self.lc._split_subsplease_title
+        self.assertEqual(split("[SubsPlease] Show - 01 (1080p) [ABCD1234].mkv"), ("Show - 01", "1080p"))
+        self.assertEqual(split("[SubsPlease] Show (2024) - 01 (720p) [AB].mkv"), ("Show (2024) - 01", "720p"))
+        for bad in ("Show - 01 (1080p) [AB].mkv", "[SubsPlease] Show - 01 [AB].mkv",
+                    "[SubsPlease] Show - 01 (HD) [AB].mkv", "[SubsPlease]  (1080p) [AB].mkv"):
+            with self.subTest(bad=bad):
+                self.assertIsNone(split(bad))
+
     def test_first_run_seeds_without_posting(self):
         self.run_feed([("Show A - 01", q, f"a{q}", 5) for q in ("480p", "720p", "1080p")])
         self.bot.send_message.assert_not_awaited()

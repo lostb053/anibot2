@@ -1062,6 +1062,7 @@ class TestNewAniListFeatures(unittest.TestCase):
         self.assertEqual(self.dp.progress_limit(dict(info, progress=9)), 9)  # never below current
         self.assertEqual(self.dp.progress_limit(dict(info, aired=None)), None)
         self.assertEqual(self.dp.progress_limit(dict(info, total=12)), 12)
+        self.assertIsNone(self.dp._aired_episodes({"nextAiringEpisode": {"episode": 1}}, "ANIME", None))
         self.assertIn("`3 / ?` (7 aired)", self.anilist._format_progress_text(info))
 
         saved = {"data": {"SaveMediaListEntry": {"progress": 7, "status": "CURRENT"}}}

@@ -320,7 +320,8 @@ def _aired_episodes(media: dict, media_type: str, total: int | None) -> int | No
     if media_type != "ANIME" or total is not None:
         return None
     next_ep = (media.get("nextAiringEpisode") or {}).get("episode")
-    if isinstance(next_ep, int) and next_ep > 0:
+    # Before episode 1 airs there is nothing to cap against, so leave progress unbounded.
+    if isinstance(next_ep, int) and next_ep > 1:
         return next_ep - 1
     return None
 

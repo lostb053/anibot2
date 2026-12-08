@@ -1231,6 +1231,29 @@ class TestSourceHygiene(unittest.TestCase):
             with self.subTest(callback=data):
                 self.assertEqual(len(matches), 1, f"{data!r} matched {matches}")
 
+    def test_callback_patterns_are_anchored(self):
+        # Unanchored patterns can steal callbacks whose payload embeds user text
+        # (e.g. an /anilist query containing "sauce_").
+        for filename, lineno, pattern in self._callback_patterns():
+            with self.subTest(handler=f"{filename}:{lineno}"):
+                self.assertTrue(pattern.startswith("^"), pattern)
+
+    def test_handlers_do_not_shadow_imported_names(self):
+        # A handler named like an imported helper rebinds the module global, so later
+        # calls to the helper silently hit the decorated handler instead.
+        for path in sorted((PACKAGE_ROOT / "plugins").glob("*.py")):
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            imported = {
+                alias.asname or alias.name
+                for node in tree.body
+                if isinstance(node, ast.ImportFrom)
+                for alias in node.names
+            }
+            for node in tree.body:
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    with self.subTest(handler=f"{path.name}:{node.name}"):
+                        self.assertNotIn(node.name, imported)
+
 
 if __name__ == "__main__":
     unittest.main()

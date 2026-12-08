@@ -472,6 +472,9 @@ async def _process_subsplease(subsplease_feed: BeautifulSoup | None) -> None:
             link_tag = item.find("link")
             if not (title_tag and link_tag):
                 continue
+            # A fresh seed (see _ensure_seed) stores the raw <title> tag, not the parsed name.
+            if str(title_tag) == last_seen["_id"]:
+                break
             raw_title = title_tag.get_text(strip=True)
             magnet_or_link = link_tag.get_text(strip=True)
             match = re.match(r"^\[[^\]]+\]\s+(.+?)\s+\((\d+p)\)\s+\[[^\]]+\]", raw_title)
@@ -605,13 +608,24 @@ async def livechart_parser() -> None:
         _fetch_feed(MAL_NEWS_RSS_URL),
     )
 
-    await _process_livechart_episodes(episodes_feed)
-    await _process_crunchyroll(crunchyroll_feed)
-    await _process_subsplease(subsplease_feed)
+    await _run_isolated("LiveChart episodes", _process_livechart_episodes(episodes_feed))
+    await _run_isolated("Crunchyroll", _process_crunchyroll(crunchyroll_feed))
+    await _run_isolated("SubsPlease", _process_subsplease(subsplease_feed))
+    await _run_isolated("LiveChart headlines", _broadcast_livechart_headlines(lc_headlines_feed))
+    await _run_isolated("MAL headlines", _broadcast_mal_headlines(mal_headlines_feed))
 
+
+async def _run_isolated(feed_name: str, coro) -> None:
+    """Await one feed processor, logging failures so other feeds still run this cycle."""
+    try:
+        await coro
+    except Exception:
+        logger.exception("RSS processing failed for %s", feed_name)
+
+
+async def _broadcast_livechart_headlines(lc_headlines_feed: BeautifulSoup | None) -> None:
+    """Collect unseen LiveChart.me headlines, broadcast them, and advance the seed."""
     lc_headlines = await _collect_livechart_headlines(lc_headlines_feed)
-    mal_headlines = await _collect_mal_headlines(mal_headlines_feed)
-
     if lc_headlines:
         logger.info("Broadcasting %d LiveChart.me headline(s)...", len(lc_headlines))
         await _broadcast_photo_headlines(
@@ -625,6 +639,10 @@ async def livechart_parser() -> None:
         if lc_headlines_feed is not None:
             await _update_seed(HEADLINES_TITLE_COLL, lc_headlines_feed)
 
+
+async def _broadcast_mal_headlines(mal_headlines_feed: BeautifulSoup | None) -> None:
+    """Collect unseen MyAnimeList news, broadcast them, and advance the seed."""
+    mal_headlines = await _collect_mal_headlines(mal_headlines_feed)
     if mal_headlines:
         logger.info("Broadcasting %d MyAnimeList.net headline(s)...", len(mal_headlines))
         await _broadcast_photo_headlines(

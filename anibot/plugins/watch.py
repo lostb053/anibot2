@@ -50,7 +50,7 @@ def _build_series_buttons(entries: list, user_id: int | str) -> InlineKeyboardMa
 @anibot.on_message(_WATCH_FILTER)
 @anibot.on_edited_message(_WATCH_FILTER)
 @control_user
-async def get_watch_order(client: Client, message: Message):
+async def watch_cmd(client: Client, message: Message):
     """Search series watch order from Chiaki."""
     if await is_cmd_disabled(message.chat.id, "watch"):
         return

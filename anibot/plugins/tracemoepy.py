@@ -160,6 +160,8 @@ async def _extract_frames(
         replied, file_name=os.path.join(DOWN_PATH, f"{rand_key()}_{replied.id}")
     )
     if not downloaded or not os.path.exists(downloaded):
+        with suppress(RPCError):
+            await status_msg.edit_text("Failed to download media.")
         return []
 
     frames: list[str] = []
@@ -183,6 +185,9 @@ async def _extract_frames(
         if os.path.exists(downloaded):
             with suppress(OSError):
                 os.remove(downloaded)
+    if not frames:
+        with suppress(RPCError):
+            await status_msg.edit_text("Failed to extract image frames from media.")
     return frames
 
 

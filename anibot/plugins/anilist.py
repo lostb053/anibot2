@@ -6,7 +6,6 @@
 import asyncio
 import html
 import inspect
-import os
 import random
 import re
 import time
@@ -45,6 +44,7 @@ from .. import (
     TRIGGERS,
     anibot,
     get_session,
+    has_user,
 )
 from ..utils.data_parser import (
     AIRING_DB,
@@ -300,9 +300,14 @@ def _sanitize_photo_url(photo_url: str | None) -> str:
 
 
 def _track_pic_url(photo_url: str | None) -> None:
-    """Queue a cover image URL for @webpagebot cache refresh if not already queued."""
+    """Queue a cover image URL for @webpagebot cache refresh if not already queued.
+
+    The queue is only drained by the USER_SESSION preview-cache job, so skip it
+    entirely when no user session is configured to avoid unbounded growth.
+    """
     if (
-        photo_url
+        has_user
+        and photo_url
         and photo_url not in (failed_pic, "None")
         and photo_url not in no_pic
         and photo_url not in PIC_LS
@@ -1031,7 +1036,7 @@ async def code_cmd(code: str, message: Message):
             json=payload,
         ) as resp:
             response_data = await resp.json(content_type=None)
-    except (aiohttp.ClientError, ValueError, TypeError):
+    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, TypeError):
         response_data = {}
 
     access_token = response_data.get("access_token") if isinstance(response_data, dict) else None
@@ -1043,8 +1048,8 @@ async def code_cmd(code: str, message: Message):
             "Please retry authorization process!!!\n"
             "Something unexpected happened"
         )
-    if os.environ.get("ANILIST_REDIRECT_URL"):
-        await AUTH_USERS.find_one_and_delete({"code": clean_code})
+    # OAuth codes are single-use: always drop the pending callback record.
+    await AUTH_USERS.find_one_and_delete({"code": clean_code, "id": "pending"})
 
 
 _ACTIVITY_FLT = _command_filter("me", "activity")

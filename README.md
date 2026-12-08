@@ -4,6 +4,7 @@
 ![Kurigram](https://img.shields.io/badge/Telegram-Kurigram-26A5E4?logo=telegram&logoColor=white)
 ![License](https://img.shields.io/github/license/lostb053/anibot2)
 [![Live Bot](https://img.shields.io/badge/Bot-%40klein__anibot-26A5E4?logo=telegram&logoColor=white)](https://t.me/klein_anibot)
+[![Codacy Badge](https://app.codacy.com/project/badge/Grade/2403bbb5cd3642918727e065b3d17544)](https://app.codacy.com/gh/lostb053/anibot2/dashboard?utm_source=gh&utm_medium=referral&utm_content=&utm_campaign=Badge_grade)
 
 Modern Telegram bot for anime, manga, characters, staff, seasonal archives, reverse scene/artwork search, and AniList account management.
 

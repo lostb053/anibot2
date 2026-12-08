@@ -29,12 +29,11 @@ SUBSPLEASE_RSS_URL = "https://subsplease.org/rss/?t"
 LIVECHART_HEADLINES_URL = "https://www.livechart.me/feeds/headlines"
 MAL_NEWS_RSS_URL = "https://myanimelist.net/rss/news.xml"
 
-# Preserve legacy collection variable aliases alongside descriptive references
-A = AIRING_TITLE_COLL = get_collection("AIRING_TITLE")
-B = CRUNCHY_TITLE_COLL = get_collection("CRUNCHY_TITLE")
-C = SUBSPLEASE_TITLE_COLL = get_collection("SUBSPLEASE_TITLE")
-D = HEADLINES_TITLE_COLL = get_collection("HEADLINES_TITLE")
-E = MAL_HEADLINES_TITLE_COLL = get_collection("MAL_HEADLINES_TITLE")
+AIRING_TITLE_COLL = get_collection("AIRING_TITLE")
+CRUNCHY_TITLE_COLL = get_collection("CRUNCHY_TITLE")
+SUBSPLEASE_TITLE_COLL = get_collection("SUBSPLEASE_TITLE")
+HEADLINES_TITLE_COLL = get_collection("HEADLINES_TITLE")
+MAL_HEADLINES_TITLE_COLL = get_collection("MAL_HEADLINES_TITLE")
 
 AR_GRPS = get_collection("AIRING_GROUPS")
 CR_GRPS = get_collection("CRUNCHY_GROUPS")
@@ -100,11 +99,13 @@ async def _fetch_feed(url: str) -> BeautifulSoup | None:
             xml_text = await resp.text()
         parsed = BeautifulSoup(xml_text, features="xml")
         return parsed if parsed.find("item") else None
-    except Exception:
+    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as exc:
+        logger.debug("Feed fetch failed for %s: %s", url, exc)
         return None
 
 
 async def _get_topic_id(chat_id: int) -> int | None:
+    """Return the bound forum topic thread_id for chat_id, or None."""
     doc = await TOPIC_GRPS.find_one({"_id": chat_id})
     return doc.get("thread_id") if doc else None
 
@@ -126,24 +127,31 @@ async def _ensure_seed(coll, feed: BeautifulSoup | None, with_guid: bool = True)
 
 
 async def _update_seed(coll, feed: BeautifulSoup) -> None:
-    """Record the newest RSS item as the high-water mark after broadcasting."""
+    """Record the newest RSS item as the high-water mark atomically."""
     first_item = feed.find("item")
     if not first_item:
         return
-    await coll.drop()
-    await coll.insert_one(
-        {
-            "_id": str(first_item.find("title")),
-            "guid": str(first_item.find("guid")),
-        }
-    )
+    new_doc = {
+        "_id": str(first_item.find("title")),
+        "guid": str(first_item.find("guid")),
+    }
+    existing = await coll.find_one()
+    if existing is None:
+        await coll.insert_one(new_doc)
+    elif existing.get("_id") == new_doc["_id"]:
+        await coll.replace_one({"_id": existing["_id"]}, new_doc, upsert=True)
+    else:
+        await coll.insert_one(new_doc)
+        await coll.delete_one({"_id": existing["_id"]})
 
 
 def _is_dead_chat_error(exc: Exception) -> bool:
+    """Return True if exception indicates the bot was removed/blocked from the target chat."""
     return type(exc).__name__ in _DEAD_CHAT_ERRORS
 
 
 def _is_stale_topic_error(exc: Exception) -> bool:
+    """Return True if exception indicates a deleted/closed forum topic thread."""
     err_name = type(exc).__name__
     return err_name in _STALE_TOPIC_ERRORS or "TOPIC_" in str(exc).upper()
 
@@ -462,23 +470,29 @@ async def _process_subsplease(subsplease_feed: BeautifulSoup | None) -> None:
         for item in subsplease_feed.find_all("item"):
             title_tag = item.find("title")
             link_tag = item.find("link")
-            if last_seen["_id"] in str(title_tag):
-                break
             if not (title_tag and link_tag):
                 continue
             raw_title = title_tag.get_text(strip=True)
             magnet_or_link = link_tag.get_text(strip=True)
             match = re.match(r"^\[[^\]]+\]\s+(.+?)\s+\((\d+p)\)\s+\[[^\]]+\]", raw_title)
-            if match and magnet_or_link:
+            if match:
                 release_title, resolution = match.group(1), match.group(2)
-                quality_map[release_title].append((resolution, magnet_or_link))
+                if release_title == last_seen["_id"]:
+                    break
+                if magnet_or_link:
+                    quality_map[release_title].append((resolution, magnet_or_link))
+            elif raw_title == last_seen["_id"]:
+                break
 
         seed_updated = False
         for release_title, quality_links in quality_map.items():
             if len(quality_links) == 3:
                 if not seed_updated:
-                    await SUBSPLEASE_TITLE_COLL.drop()
-                    await SUBSPLEASE_TITLE_COLL.insert_one({"_id": release_title})
+                    if last_seen and last_seen.get("_id") != release_title:
+                        await SUBSPLEASE_TITLE_COLL.insert_one({"_id": release_title})
+                        await SUBSPLEASE_TITLE_COLL.delete_one({"_id": last_seen["_id"]})
+                    elif last_seen is None:
+                        await SUBSPLEASE_TITLE_COLL.insert_one({"_id": release_title})
                     seed_updated = True
                 formatted_links = "".join(
                     f"\n__{quality}__: [Link]({url})"

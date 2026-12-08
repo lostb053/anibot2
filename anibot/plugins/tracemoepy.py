@@ -5,6 +5,7 @@
 
 import asyncio
 from contextlib import suppress
+import logging
 import os
 import random
 from traceback import format_exc
@@ -39,14 +40,15 @@ from ..utils.helper import (
     clog,
     control_user,
     extract_user_id,
+    is_cmd_disabled,
     media_to_image,
     rand_key,
     take_screen_shot,
 )
 from .anilist import failed_pic, no_pic
 
+logger = logging.getLogger(__name__)
 SFW_GRPS = get_collection("SFW_GROUPS")
-DC = get_collection("DISABLED_CMDS")
 
 TRACE_MOE: BoundedDict = BoundedDict(maxsize=300)
 
@@ -111,8 +113,9 @@ async def _is_blocked_nsfw(
         return False
     try:
         return await check_if_adult(int(anilist_id)) == "True"
-    except Exception:
-        return False
+    except Exception as exc:
+        logger.warning("Failed SFW check for anime %s, failing closed: %s", anilist_id, exc)
+        return True
 
 
 _FRAME_ORDINALS = ("1st Frame", "2nd Frame", "3rd Frame", "4th Frame", "5th Frame", "6th Frame")
@@ -193,6 +196,7 @@ def _build_trace_buttons(
     frame_idx: int = 0,
     total_frames: int = 1,
 ) -> InlineKeyboardMarkup:
+    """Build navigation, frame-switch, and AniList link buttons for trace.moe results."""
     rows: list[list[InlineKeyboardButton]] = []
     if not is_nsfw_blocked and anilist_id is not None:
         rows.append(
@@ -246,12 +250,11 @@ def _build_trace_buttons(
 @anibot.on_message(_REVERSE_FILTER)
 @anibot.on_edited_message(_REVERSE_FILTER)
 @control_user
-async def trace_bek(client: Client, message: Message):
+async def reverse_search_cmd(client: Client, message: Message):
     """Reverse search anime clips, GIFs, stickers, or screenshots via trace.moe."""
     chat_id = message.chat.id
     user_id = extract_user_id(message)
-    disabled_doc = await DC.find_one({"_id": chat_id})
-    if disabled_doc is not None and "reverse" in disabled_doc.get("cmd_list", "").split():
+    if await is_cmd_disabled(chat_id, "reverse"):
         return
 
     status_msg = await message.reply_text("Reverse searching the given media")
@@ -277,13 +280,13 @@ async def trace_bek(client: Client, message: Message):
                 try:
                     search_data = await tracemoe.search(frame_path, upload_file=True)
                 except ServerError:
-                    search_data = await tracemoe.search(frame_path, upload_file=True)
+                    try:
+                        search_data = await tracemoe.search(frame_path, upload_file=True)
+                    except ServerError:
+                        continue
                 res = (search_data or {}).get("result") or []
                 if res:
                     frames_results.append(res)
-        except ServerError:
-            await status_msg.edit_text("Couldn't parse results!!!")
-            return
         except (aiohttp.ClientError, asyncio.TimeoutError):
             await status_msg.edit_text(
                 "Request to trace.moe timed out.\n\n"

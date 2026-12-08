@@ -51,7 +51,7 @@ from ..utils.db import get_collection
 from ..utils.helper import (
     AUTH_USERS,
     IGNORE,
-    USER_JSON,
+    USER_RATE_LIMITS,
     check_user,
     clog,
     control_user,
@@ -66,19 +66,20 @@ USERS = get_collection("USERS")
 GROUPS = get_collection("GROUPS")
 SFW_GROUPS = get_collection("SFW_GROUPS")
 GUI = get_collection("GROUP_UI")
-DC = get_collection("DISABLED_CMDS")
+DISABLED_CMDS = get_collection("DISABLED_CMDS")
 AG = get_collection("AIRING_GROUPS")
 CR_GRPS = get_collection("CRUNCHY_GROUPS")
 HD_GRPS = get_collection("HEADLINES_GROUPS")
 TOPIC_GRPS = get_collection("TOPIC_GROUPS")
 MAL_HD_GRPS = get_collection("MAL_HEADLINES_GROUPS")
 SP_GRPS = get_collection("SUBSPLEASE_GROUPS")
-CC = get_collection("CONNECTED_CHANNELS")
+CONNECTED_CHANNELS = get_collection("CONNECTED_CHANNELS")
 
 CHAT_OWNER = ChatMemberStatus.OWNER
 MEMBER = ChatMemberStatus.MEMBER
 ADMINISTRATOR = ChatMemberStatus.ADMINISTRATOR
 
+# Canonical allowlist for `/disable` and `/enable` — keep in sync with plugin commands.
 CMD = [
     "anime",
     "anilist",
@@ -144,9 +145,8 @@ async def _reply_temp(message: Message, text: str, delay: float = 5.0) -> None:
 
 async def _is_chat_admin(client: Client, chat_id: int, message: Message) -> bool:
     """Check whether the message sender is a bot owner, group admin/owner, or anonymous chat admin."""
-    user_info = {"id": message.from_user.id} if message.from_user else None
-    if user_info and "id" in user_info:
-        user_id = user_info["id"]
+    if message.from_user:
+        user_id = message.from_user.id
         if user_id in OWNER:
             return True
         try:
@@ -155,10 +155,7 @@ async def _is_chat_admin(client: Client, chat_id: int, message: Message) -> bool
             return False
         return member.status in (ADMINISTRATOR, CHAT_OWNER)
 
-    sender_chat = {"id": message.sender_chat.id} if message.sender_chat else None
-    if sender_chat and sender_chat.get("id") == chat_id:
-        return True
-    return False
+    return bool(message.sender_chat and message.sender_chat.id == chat_id)
 
 
 async def _is_chat_owner(client: Client, chat_id: int, user_id: int) -> bool:
@@ -181,7 +178,7 @@ _DISABLE_FILTER = ~filters.private & filters.command(
 @anibot.on_message(_DISABLE_FILTER)
 @anibot.on_edited_message(_DISABLE_FILTER)
 @control_user
-async def en_dis__able_cmd(client: Client, message: Message):
+async def toggle_command_cmd(client: Client, message: Message):
     """Enable or disable specific bot commands in a group chat."""
     chat_id = message.chat.id
     if not await _is_chat_admin(client, chat_id, message):
@@ -199,12 +196,12 @@ async def en_dis__able_cmd(client: Client, message: Message):
         await message.reply_text("Hee, is that a command?!")
         return
 
-    disabled_doc = await DC.find_one({"_id": chat_id})
+    disabled_doc = await DISABLED_CMDS.find_one({"_id": chat_id})
     if disabled_doc is None:
         if is_enable:
             await _reply_temp(message, "Command already enabled!!!")
             return
-        await DC.insert_one({"_id": chat_id, "cmd_list": " ".join(requested_cmds)})
+        await DISABLED_CMDS.insert_one({"_id": chat_id, "cmd_list": " ".join(requested_cmds)})
         _invalidate_disabled_cache(chat_id)
         await _reply_temp(message, "Command disabled!!!")
         return
@@ -216,9 +213,9 @@ async def en_dis__able_cmd(client: Client, message: Message):
             return
         updated_cmds = [cmd for cmd in current_disabled if cmd not in requested_cmds]
         if not updated_cmds:
-            await DC.delete_one({"_id": chat_id})
+            await DISABLED_CMDS.delete_one({"_id": chat_id})
         else:
-            await DC.update_one(
+            await DISABLED_CMDS.update_one(
                 {"_id": chat_id},
                 {"$set": {"cmd_list": " ".join(updated_cmds)}},
             )
@@ -229,7 +226,7 @@ async def en_dis__able_cmd(client: Client, message: Message):
             await _reply_temp(message, "Command already disabled!!!")
             return
         updated_cmds = list(dict.fromkeys(current_disabled + requested_cmds))
-        await DC.update_one(
+        await DISABLED_CMDS.update_one(
             {"_id": chat_id},
             {"$set": {"cmd_list": " ".join(updated_cmds)}},
         )
@@ -248,7 +245,7 @@ _DISABLED_FILTER = ~filters.private & filters.command(
 @control_user
 async def list_disabled(client: Client, message: Message):
     """List all disabled commands in the current group."""
-    disabled_doc = await DC.find_one({"_id": message.chat.id})
+    disabled_doc = await DISABLED_CMDS.find_one({"_id": message.chat.id})
     raw_cmds = (disabled_doc or {}).get("cmd_list", "").strip()
     if not raw_cmds:
         await message.reply_text("No commands disabled in this group!!!")
@@ -303,7 +300,7 @@ async def db_cleanup(client: Client, message: Message):
                 await GROUPS.delete_one({"_id": group_id})
                 await SFW_GROUPS.delete_one({"_id": int(group_id)})
                 await GUI.delete_one({"_id": int(group_id)})
-                await DC.delete_one({"_id": group_id})
+                await DISABLED_CMDS.delete_one({"_id": group_id})
                 _invalidate_disabled_cache(group_id)
                 await AG.delete_one({"_id": group_id})
                 await HD_GRPS.delete_one({"_id": group_id})
@@ -391,11 +388,11 @@ async def _handle_start_deeplink(
         await _send_help(client, message)
         return True
     if payload == "auth":
-        USER_JSON.pop(user_id, None)
+        USER_RATE_LIMITS.pop(user_id, None)
         await auth_link_cmd(client, message)
         return True
     if payload == "logout":
-        USER_JSON.pop(user_id, None)
+        USER_RATE_LIMITS.pop(user_id, None)
         await logout_cmd(client, message)
         return True
 
@@ -455,6 +452,23 @@ async def _handle_start_deeplink(
             await client.send_photo(
                 user_id, failed_pic, caption=caption, reply_markup=buttons
             )
+        return True
+
+    if prefix == "char" and len(parts) >= 2 and parts[1].isdigit():
+        info_result = await get_additional_info(parts[1], "CHAR")
+        pic = info_result[0] if info_result else None
+        result_text = info_result[1] if info_result and len(info_result) > 1 else None
+        if pic and pic != "None":
+            try:
+                await client.send_photo(user_id, pic)
+            except (WebpageMediaEmpty, WebpageCurlFailed):
+                await client.send_photo(user_id, failed_pic)
+        cleaned = (
+            result_text.replace("~!", "").replace("!~", "").strip()
+            if isinstance(result_text, str)
+            else ""
+        )
+        await client.send_message(user_id, (cleaned[:4096] or "No character description found."))
         return True
 
     if prefix == "anirec" and len(parts) >= 2 and parts[1].isdigit():
@@ -622,7 +636,7 @@ async def connect_(client: Client, message: Message):
             await message.reply_text("Please enter the full channel ID!!!")
             return
 
-        existing_doc = await CC.find_one({"_id": channel_id})
+        existing_doc = await CONNECTED_CHANNELS.find_one({"_id": channel_id})
         if not is_disconnect:
             if existing_doc:
                 await message.reply_text(
@@ -631,11 +645,11 @@ async def connect_(client: Client, message: Message):
                     "the channel, contact @hanabi_support"
                 )
                 return
-            await CC.insert_one({"_id": channel_id, "usr": user_id})
+            await CONNECTED_CHANNELS.insert_one({"_id": channel_id, "usr": user_id})
             await message.reply_text("Successfully connected the channel")
         else:
             if existing_doc and existing_doc.get("usr") == user_id:
-                await CC.delete_one({"_id": channel_id})
+                await CONNECTED_CHANNELS.delete_one({"_id": channel_id})
                 await message.reply_text("Successfully disconnected the channel")
             else:
                 await message.reply_text("Channel not connected")
@@ -643,14 +657,14 @@ async def connect_(client: Client, message: Message):
         if await _is_chat_owner(client, chat_id, user_id):
             chat_id_str = str(chat_id)
             if not is_disconnect:
-                await CC.update_one(
+                await CONNECTED_CHANNELS.update_one(
                     {"_id": chat_id_str},
                     {"$set": {"usr": user_id}},
                     upsert=True,
                 )
                 await message.reply_text("Successfully connected the channel")
             else:
-                deleted = await CC.delete_one({"_id": chat_id_str})
+                deleted = await CONNECTED_CHANNELS.delete_one({"_id": chat_id_str})
                 if deleted.deleted_count:
                     await message.reply_text("Successfully disconnected the channel")
                 else:

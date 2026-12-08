@@ -38,19 +38,25 @@ from .. import (
 from ..utils.db import get_collection
 
 logger = logging.getLogger(__name__)
-_user_client = user
 
 AUTH_USERS = get_collection("AUTH_USERS")
 IGNORE = get_collection("IGNORED_USERS")
 DISABLED_CMDS = get_collection("DISABLED_CMDS")
 PIC_DB = get_collection("PIC_DB")
 GROUPS = get_collection("GROUPS")
-CC = get_collection("CONNECTED_CHANNELS")
+CONNECTED_CHANNELS = get_collection("CONNECTED_CHANNELS")
 QUERY_CACHE = get_collection("QUERY_CACHE")
 
 _MAX_TG_TEXT_LEN = 4096
 _MAX_CALLBACK_BYTES = 64
 _GUARD_CACHE_TTL = 60.0
+
+
+def truncate_text(text: str, limit: int = _MAX_TG_TEXT_LEN) -> str:
+    """Truncate text cleanly to fit Telegram message limits."""
+    if len(text) <= limit:
+        return text
+    return text[: max(1, limit - 3)] + "..."
 
 
 async def cache_set(key: str, value: Any) -> None:
@@ -95,8 +101,7 @@ class BoundedDict(OrderedDict):
             self.popitem(last=False)
 
 
-USER_JSON: BoundedDict = BoundedDict(maxsize=2000)
-USER_WC: BoundedDict = BoundedDict(maxsize=2000)
+USER_RATE_LIMITS: BoundedDict = BoundedDict(maxsize=2000)
 _IGNORED_TTL_CACHE: BoundedDict = BoundedDict(maxsize=2000)
 _DISABLED_CMDS_TTL_CACHE: BoundedDict = BoundedDict(maxsize=2000)
 
@@ -200,13 +205,13 @@ def _checked_cb(callback_data: str) -> str:
 async def _record_spam_and_check_ban(user_id: int) -> Optional[str]:
     """Track timestamps in a 10s sliding window; return 'ban' at >=10 events or 'warn' at 7."""
     now = time()
-    history = USER_JSON.get(user_id)
+    history = USER_RATE_LIMITS.get(user_id)
     if not isinstance(history, deque):
         history = deque()
     while history and now - history[0] > 10.0:
         history.popleft()
     history.append(now)
-    USER_JSON[user_id] = history
+    USER_RATE_LIMITS[user_id] = history
     count = len(history)
     if count >= 10:
         await IGNORE.update_one(
@@ -272,6 +277,7 @@ async def _execute_with_retry(
 
 
 def control_user(func):
+    """Enforce group registration, ban/disable gates, spam limits, and FloodWait retries."""
     @wraps(func)
     async def wrapper(client, message: Message):
         if getattr(message, "chat", None) is None:
@@ -314,8 +320,8 @@ def control_user(func):
                     await message.reply_text(
                         "Stop spamming bot!!!\nElse you will be blacklisted"
                     )
-                except Exception:
-                    pass
+                except RPCError as exc:
+                    logger.debug("Failed to send spam warning: %s", exc)
             elif spam_state == "ban":
                 try:
                     await message.reply_text(
@@ -324,10 +330,12 @@ def control_user(func):
                         "\nTo remove restriction plead to "
                         "@hanabi_support"
                     )
-                except Exception:
-                    pass
+                except RPCError as exc:
+                    logger.debug("Failed to send ban notice: %s", exc)
                 return
-        reply_msg = message.reply_to_message if func.__name__ == "trace_bek" else None
+        reply_msg = (
+            message.reply_to_message if func.__name__ == "reverse_search_cmd" else None
+        )
         await _execute_with_retry(
             lambda: func(client, message),
             f"Message:\n{msg_text}",
@@ -346,75 +354,77 @@ def control_user(func):
 
 
 async def _run_callback(
-    func, c_q: CallbackQuery, log_tag: str, client=None
+    func, cq: CallbackQuery, log_tag: str, client=None
 ) -> None:
     active_client = client if client is not None else anibot
     reply_msg = (
-        c_q.message.reply_to_message
-        if func.__name__ == "tracemoe_btn" and c_q.message
+        cq.message.reply_to_message
+        if func.__name__ == "tracemoe_btn" and cq.message
         else None
     )
     await _execute_with_retry(
-        lambda: func(active_client, c_q),
-        f"Callback:\n{c_q.data or ''}",
+        lambda: func(active_client, cq),
+        f"Callback:\n{cq.data or ''}",
         log_tag,
-        cq=c_q,
+        cq=cq,
         replied=reply_msg,
     )
 
 
 def check_user(func):
+    """Enforce callback ownership, connected-channel access, ban/spam checks, and retries."""
     @wraps(func)
-    async def wrapper(client, c_q: CallbackQuery):
-        if not c_q.from_user:
+    async def wrapper(client, cq: CallbackQuery):
+        if not cq.from_user:
             return
-        user_id = c_q.from_user.id
+        user_id = cq.from_user.id
         if await is_user_ignored(user_id):
             return
-        owner_token = (c_q.data or "").rsplit("_", 1)[-1]
+        cb_data = cq.data or ""
+        owner_token = cb_data.rsplit("_", 1)[-1] if "_" in cb_data else ""
         is_channel_query = owner_token.startswith("-100")
         is_numeric_token = bool(owner_token) and owner_token.removeprefix("-").isdigit()
         is_owner = user_id in OWNER or (is_numeric_token and user_id == int(owner_token))
         if not is_owner:
             if not is_channel_query:
                 try:
-                    await c_q.answer("Not your query!!!", show_alert=True)
-                except Exception:
-                    pass
+                    await cq.answer("Not your query!!!", show_alert=True)
+                except RPCError as exc:
+                    logger.debug("Failed to answer non-owner callback: %s", exc)
                 return
-            channel_doc = await CC.find_one({"_id": owner_token})
+            channel_doc = await CONNECTED_CHANNELS.find_one({"_id": owner_token})
             if not (channel_doc and channel_doc.get("usr") == user_id):
                 try:
-                    await c_q.answer(
+                    await cq.answer(
                         "No one can click buttons on queries made by "
                         "channels unless connected with /connect!!!",
                         show_alert=True,
                     )
-                except Exception:
-                    pass
+                except RPCError as exc:
+                    logger.debug("Failed to answer channel callback: %s", exc)
                 return
         if user_id not in OWNER:
             spam_state = await _record_spam_and_check_ban(user_id)
             if spam_state == "warn":
                 try:
-                    await c_q.answer(
+                    await cq.answer(
                         "Stop spamming bot!!!\nElse you will be blacklisted",
                         show_alert=False,
                     )
-                except Exception:
-                    pass
+                except RPCError as exc:
+                    logger.debug("Failed to answer spam warning callback: %s", exc)
             elif spam_state == "ban":
                 try:
-                    await c_q.answer(
+                    await cq.answer(
                         "You have been blacklisted for spamming!",
                         show_alert=True,
                     )
-                except Exception:
-                    pass
+                except RPCError as exc:
+                    logger.debug("Failed to answer spam ban callback: %s", exc)
                 return
         await _run_callback(
             func,
-            c_q,
+            cq,
             "CALLBACK" if is_owner else "CALLBACK_ANON",
             client=client,
         )
@@ -444,8 +454,9 @@ async def _exec_args(*args: str) -> Tuple[str, str, int, int]:
 
 
 async def media_to_image(
-    client, message: Message, x: Message, replied: Message
+    client, message: Message, status_msg: Message, replied: Message
 ) -> Optional[str]:
+    """Download photo/sticker/GIF/video and return a local image path for reverse search."""
     media = (
         replied.photo
         or replied.sticker
@@ -453,9 +464,9 @@ async def media_to_image(
         or replied.video
     )
     if not media:
-        await x.edit_text("Media Type Is Invalid !")
+        await status_msg.edit_text("Media Type Is Invalid !")
         await asyncio.sleep(5)
-        await _safe_delete(x)
+        await _safe_delete(status_msg)
         return None
 
     os.makedirs(DOWN_PATH, exist_ok=True)
@@ -464,9 +475,9 @@ async def media_to_image(
         file_name=os.path.join(DOWN_PATH, rand_key()),
     )
     if not downloaded or not os.path.exists(downloaded):
-        await x.edit_text("Failed to download media.")
+        await status_msg.edit_text("Failed to download media.")
         await asyncio.sleep(5)
-        await _safe_delete(x)
+        await _safe_delete(status_msg)
         return None
 
     out_dir = os.path.dirname(downloaded) or DOWN_PATH
@@ -515,14 +526,14 @@ async def media_to_image(
         if not os.path.exists(png_file) or os.path.getsize(png_file) == 0:
             if os.path.exists(png_file):
                 os.remove(png_file)
-            await x.edit_text("Failed to convert animated sticker to image.")
+            await status_msg.edit_text("Failed to convert animated sticker to image.")
             await asyncio.sleep(5)
-            await _safe_delete(x)
+            await _safe_delete(status_msg)
             return None
         return png_file
 
     if is_video_sticker or replied.animation or replied.video:
-        await x.edit_text("`Converting Media To Image ...`")
+        await status_msg.edit_text("`Converting Media To Image ...`")
         jpg_file = os.path.join(out_dir, f"{rand_key()}.jpg")
         try:
             await take_screen_shot(downloaded, 0, jpg_file)
@@ -532,9 +543,9 @@ async def media_to_image(
         if not os.path.exists(jpg_file) or os.path.getsize(jpg_file) == 0:
             if os.path.exists(jpg_file):
                 os.remove(jpg_file)
-            await x.edit_text("Failed to extract image frame from media.")
+            await status_msg.edit_text("Failed to extract image frame from media.")
             await asyncio.sleep(5)
-            await _safe_delete(x)
+            await _safe_delete(status_msg)
             return None
         return jpg_file
 
@@ -545,9 +556,9 @@ async def media_to_image(
         except OSError:
             if os.path.exists(downloaded):
                 os.remove(downloaded)
-            await x.edit_text("```Sticker not found...```")
+            await status_msg.edit_text("```Sticker not found...```")
             await asyncio.sleep(5)
-            await _safe_delete(x)
+            await _safe_delete(status_msg)
             return None
         return png_file
 
@@ -627,7 +638,7 @@ async def resolve_users(message: Message) -> tuple[int, int]:
 async def get_user_from_channel(cid) -> Optional[int]:
     if cid is None:
         return None
-    doc = await CC.find_one({"_id": str(cid)})
+    doc = await CONNECTED_CHANNELS.find_one({"_id": str(cid)})
     return doc.get("usr") if doc else None
 
 
@@ -685,18 +696,19 @@ def cflag(country) -> str:
     return _COUNTRY_FLAGS.get(country, "")
 
 
-def pos_no(no) -> str:
-    s = str(no).strip()
-    if not s:
+def ordinal_suffix(num) -> str:
+    """Return English ordinal suffix ('st', 'nd', 'rd', 'th') for an integer."""
+    num_str = str(num).strip()
+    if not num_str:
         return "th"
-    if len(s) >= 2 and s[-2] == "1":
+    if len(num_str) >= 2 and num_str[-2] == "1":
         return "th"
-    return {"1": "st", "2": "nd", "3": "rd"}.get(s[-1], "th")
+    return {"1": "st", "2": "nd", "3": "rd"}.get(num_str[-1], "th")
 
 
-def make_it_rw(time_stamp) -> str:
+def format_duration_ms(duration_ms) -> str:
     """Convert a millisecond duration into a human-readable string."""
-    total_ms = max(0, int(time_stamp))
+    total_ms = max(0, int(duration_ms))
     if total_ms == 0:
         return "0 Seconds"
     seconds, milliseconds = divmod(total_ms, 1000)
@@ -735,6 +747,7 @@ async def clog(
     file: Optional[str] = None,
     send_as_file: Optional[str] = None,
 ) -> None:
+    """Send formatted log message and optional trace/media attachments to LOG_CHANNEL_ID."""
     log = f"#{name.upper()}  #{tag.upper()}\n\n{text}"
     overflow_text: Optional[str] = None
     if len(log) > _MAX_TG_TEXT_LEN:
@@ -868,14 +881,15 @@ def get_btns(
     media: str,
     user: int,
     result: list,
-    lsqry: Optional[str] = None,
-    lspage: Optional[int] = None,
+    list_query: Optional[str] = None,
+    list_page: Optional[int] = None,
     auth: bool = False,
     sfw: str = "False",
 ) -> InlineKeyboardMarkup:
+    """Build inline action and pagination keyboard for AniList/schedule cards."""
     buttons = []
-    qry = f"_{lsqry}" if lsqry is not None else ""
-    pg = f"_{lspage}" if lspage is not None else ""
+    qry = f"_{list_query}" if list_query is not None else ""
+    pg = f"_{list_page}" if list_page is not None else ""
     if media == "ANIME" and sfw == "False":
         buttons.append([
             InlineKeyboardButton(
@@ -923,13 +937,13 @@ def get_btns(
 
     if auth is True and media != "SCHEDULED" and sfw == "False":
         buttons.append(
-            get_auth_btns(media, user, result[2], lspage=lspage, lsqry=lsqry)
+            get_auth_btns(media, user, result[2], list_page=list_page, list_query=list_query)
         )
     buttons.extend(_relation_buttons(result, auth, user))
-    if lsqry is not None and lspage is not None and len(result) > 1:
+    if list_query is not None and list_page is not None and len(result) > 1:
         buttons.extend(
             _pagination_buttons(
-                media, qry, int(lspage), bool(result[1][1]), auth, user
+                media, qry, int(list_page), bool(result[1][1]), auth, user
             )
         )
     return InlineKeyboardMarkup(buttons)
@@ -939,12 +953,13 @@ def get_auth_btns(
     media: str,
     user: int,
     data: list,
-    lsqry: Optional[str] = None,
-    lspage: Optional[int] = None,
+    list_query: Optional[str] = None,
+    list_page: Optional[int] = None,
 ) -> list:
+    """Build authenticated Favourite, List Status, and Progress buttons."""
     btn = []
-    qry = f"_{lsqry}" if lsqry is not None else ""
-    pg = f"_{lspage}" if lspage is not None else ""
+    qry = f"_{list_query}" if list_query is not None else ""
+    pg = f"_{list_page}" if list_page is not None else ""
     if media == "CHARACTER":
         btn.append(
             InlineKeyboardButton(
@@ -1053,10 +1068,6 @@ def season_(future: bool = False) -> tuple[str, int]:
 
 
 #### Update Pics cache using @webpagebot ####
-_init_now = datetime.now(timezone.utc)
-m = _init_now.month
-y = _init_now.year
-ts = datetime(y, m, 1, 0, 0, 0, 0, tzinfo=timezone.utc).timestamp()
 PIC_LS: list[str] = []
 
 
@@ -1078,7 +1089,8 @@ async def _user_call(coro_factory: Callable[[], Any]):
 
 
 async def update_pics_cache() -> None:
-    if not has_user or _user_client is None:
+    """Refresh stale Telegram link previews for queued poster URLs once per month."""
+    if not has_user or user is None:
         return
     now = datetime.now(timezone.utc)
     cur_month = now.month
@@ -1095,47 +1107,47 @@ async def update_pics_cache() -> None:
     for link in list(PIC_LS):
         if (await PIC_DB.find_one({"_id": link})) is not None:
             continue
-        await PIC_DB.update_one(
-            {"_id": link},
-            {"$setOnInsert": {"_id": link}},
-            upsert=True,
-        )
         me_msg = None
         orig_msg = None
-        dls1 = None
-        dls2 = None
+        orig_path = None
+        busted_path = None
         try:
             sep = "&" if "?" in link else "?"
             me_msg = await _user_call(
-                lambda link=link, sep=sep, cur_ts=cur_ts: _user_client.send_photo(
+                lambda link=link, sep=sep, cur_ts=cur_ts: user.send_photo(
                     "me", f"{link}{sep}a={cur_ts}"
                 )
             )
             orig_msg = await _user_call(
-                lambda link=link: _user_client.send_photo("me", link)
+                lambda link=link: user.send_photo("me", link)
+            )
+            await PIC_DB.update_one(
+                {"_id": link},
+                {"$setOnInsert": {"_id": link}},
+                upsert=True,
             )
             await asyncio.sleep(7)
-            dls1 = await _user_client.download_media(
+            orig_path = await user.download_media(
                 orig_msg.photo,
                 file_name=os.path.join(DOWN_PATH, f"{rand_key()}_1.png"),
             )
-            dls2 = await _user_client.download_media(
+            busted_path = await user.download_media(
                 me_msg.photo,
                 file_name=os.path.join(DOWN_PATH, f"{rand_key()}_2.png"),
             )
-            if dls1 and dls2 and os.path.exists(dls1) and os.path.exists(dls2):
-                async with aiofiles.open(dls1, "rb") as p1:
-                    b1 = await p1.read()
-                async with aiofiles.open(dls2, "rb") as p2:
-                    b2 = await p2.read()
-                if b1 != b2:
+            if orig_path and busted_path and os.path.exists(orig_path) and os.path.exists(busted_path):
+                async with aiofiles.open(orig_path, "rb") as orig_file:
+                    orig_bytes = await orig_file.read()
+                async with aiofiles.open(busted_path, "rb") as busted_file:
+                    busted_bytes = await busted_file.read()
+                if orig_bytes != busted_bytes:
                     await _user_call(
-                        lambda link=link: _user_client.send_message("webpagebot", link)
+                        lambda link=link: user.send_message("webpagebot", link)
                     )
         except Exception:
             logger.warning("Failed to refresh webpage preview cache for %s", link, exc_info=True)
         finally:
-            for path in (dls1, dls2):
+            for path in (orig_path, busted_path):
                 if path and os.path.exists(path):
                     try:
                         os.remove(path)
@@ -1144,12 +1156,13 @@ async def update_pics_cache() -> None:
             msg_ids = [msg.id for msg in (me_msg, orig_msg) if msg is not None]
             if msg_ids:
                 try:
-                    await _user_client.delete_messages("me", msg_ids)
-                except Exception:
-                    pass
+                    await user.delete_messages("me", msg_ids)
+                except RPCError as exc:
+                    logger.debug("Failed to delete temp Saved Messages: %s", exc)
 
 
 async def remove_useless_elements() -> None:
+    """Prune URLs from `PIC_LS` that are already recorded in `PIC_DB`."""
     to_remove = []
     for link in list(PIC_LS):
         if (await PIC_DB.find_one({"_id": link})) is not None:
@@ -1167,10 +1180,12 @@ helper_scheduler.add_job(remove_useless_elements, "interval", minutes=3)
 
 
 def start_helper_scheduler() -> None:
+    """Start the background preview cache scheduler when a user session is active."""
     if has_user and not helper_scheduler.running:
         helper_scheduler.start()
 
 
 def stop_helper_scheduler() -> None:
+    """Shut down the preview cache scheduler cleanly."""
     if helper_scheduler.running:
         helper_scheduler.shutdown(wait=False)

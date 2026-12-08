@@ -94,8 +94,8 @@ from ..utils.helper import (
     get_user_from_channel,
     is_cmd_disabled,
     is_user_ignored,
-    make_it_rw,
-    pos_no,
+    format_duration_ms,
+    ordinal_suffix,
     rand_key,
     resolve_users,
     return_json_senpai,
@@ -104,7 +104,7 @@ from ..utils.helper import (
 
 GROUPS = get_collection("GROUPS")
 SFW_GRPS = get_collection("SFW_GROUPS")
-DC = get_collection("DISABLED_CMDS")
+DISABLED_CMDS = get_collection("DISABLED_CMDS")
 AG = get_collection("AIRING_GROUPS")
 CG = get_collection("CRUNCHY_GROUPS")
 SG = get_collection("SUBSPLEASE_GROUPS")
@@ -543,8 +543,8 @@ async def _handle_paginated_media_search(
     ):
         sfw_buttons = get_btns(
             media_type,
-            lsqry=query_key,
-            lspage=1,
+            list_query=query_key,
+            list_page=1,
             user=display_user_id,
             result=result,
             auth=is_authorized,
@@ -560,8 +560,8 @@ async def _handle_paginated_media_search(
     photo_url, caption = _extract_media_photo_and_caption(media_type, result)
     buttons = get_btns(
         media_type,
-        lsqry=query_key,
-        lspage=1,
+        list_query=query_key,
+        list_page=1,
         user=display_user_id,
         result=result,
         auth=is_authorized,
@@ -630,8 +630,8 @@ async def _refresh_media_message(
         result=result,
         user=display_user_id,
         auth=True,
-        lsqry=query_key,
-        lspage=page,
+        list_query=query_key,
+        list_page=page,
     )
     await _edit_media_safe(callback_query, photo_url, caption, reply_markup=buttons)
 
@@ -1265,8 +1265,8 @@ async def page_btn(client: Client, cq: CallbackQuery):
     ):
         sfw_buttons = get_btns(
             media_type,
-            lsqry=query_key,
-            lspage=page_num,
+            list_query=query_key,
+            list_page=page_num,
             result=result,
             user=display_user_id,
             auth=is_authorized,
@@ -1284,8 +1284,8 @@ async def page_btn(client: Client, cq: CallbackQuery):
     photo_url, caption = _extract_media_photo_and_caption(media_type, result)
     buttons = get_btns(
         media_type,
-        lsqry=query_key,
-        lspage=page_num,
+        list_query=query_key,
+        list_page=page_num,
         result=result,
         user=display_user_id,
         auth=is_authorized,
@@ -2756,11 +2756,11 @@ async def _inline_search_media(
                 lines.append(f"<b>Duration:</b> <code>{item['duration']} min/ep</code>")
             next_air = item.get("nextAiringEpisode")
             if next_air and next_air.get("timeUntilAiring") is not None:
-                countdown = make_it_rw(int(next_air["timeUntilAiring"]) * 1000)
+                countdown = format_duration_ms(int(next_air["timeUntilAiring"]) * 1000)
                 ep_no = next_air.get("episode", "?")
                 lines.append(
                     f"<b>Status:</b> <code>{html.escape(str(status))}</code>\n"
-                    f"<b>Next Airing:</b> <code>{html.escape(countdown)} ({ep_no}{pos_no(ep_no)} ep)</code>"
+                    f"<b>Next Airing:</b> <code>{html.escape(countdown)} ({ep_no}{ordinal_suffix(ep_no)} ep)</code>"
                 )
             else:
                 eps = item.get("episodes")

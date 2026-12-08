@@ -22,10 +22,11 @@ from .helper import (
     cache_get,
     cflag,
     day_,
-    make_it_rw,
-    pos_no,
+    format_duration_ms,
+    ordinal_suffix,
     return_json_senpai,
     season_,
+    truncate_text,
 )
 
 tr = google_translator()
@@ -86,24 +87,28 @@ _SPOILER_BLOCK_RE = re.compile(r"~!.*?!~", flags=re.DOTALL)
 _MD_LINK_RE = re.compile(r"\[[^\]]+\]\([^)]+\)")
 
 
+def _safe_int(value: Any, default: int | None = None) -> int | None:
+    """Parse an integer safely, returning `default` on None or invalid input."""
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
 async def _is_sfw_chat(chat_id: int | str | None) -> bool:
     """Return True if chat_id is registered in SFW_GROUPS (keyed by integer _id)."""
-    if chat_id is None:
-        return False
-    try:
-        group_id = int(chat_id)
-    except (TypeError, ValueError):
+    group_id = _safe_int(chat_id)
+    if group_id is None:
         return False
     return (await SFW_GROUPS.find_one({"_id": group_id})) is not None
 
 
-async def uidata(id_: int | str | None) -> tuple[str, str]:
-    """Fetch group bullet and label-case settings by integer _id, skipping DB when id_ is None."""
-    if id_ is None:
-        return _DEFAULT_BULLET, _DEFAULT_CASE
-    try:
-        group_id = int(id_)
-    except (TypeError, ValueError):
+async def get_group_ui_settings(chat_id: int | str | None) -> tuple[str, str]:
+    """Fetch group bullet and label-case settings by integer _id, skipping DB when None."""
+    group_id = _safe_int(chat_id)
+    if group_id is None:
         return _DEFAULT_BULLET, _DEFAULT_CASE
     doc = await GUI.find_one({"_id": group_id})
     if doc is not None:
@@ -745,7 +750,7 @@ query {
 }
 """
 
-RECOMMENDTIONS_QUERY = """
+RECOMMENDATIONS_QUERY = """
 query ($id: Int) {
     Media (id: $id) {
         recommendations (perPage: 25) {
@@ -1390,7 +1395,10 @@ async def get_user_activity(
 
 async def get_recommendations(id_: int | str) -> str:
     """Fetch recommended anime related to a given AniList media ID."""
-    response = await _query_anilist(RECOMMENDTIONS_QUERY, {"id": int(id_)})
+    media_id = _safe_int(id_)
+    if media_id is None:
+        return "Invalid anime ID."
+    response = await _query_anilist(RECOMMENDATIONS_QUERY, {"id": media_id})
     media_data = (response.get("data") or {}).get("Media") or {}
     rec_edges = ((media_data.get("recommendations") or {}).get("edges")) or []
 
@@ -1422,15 +1430,19 @@ async def get_recommendations(id_: int | str) -> str:
 
 
 async def get_top_animes(
-    gnr: str,
+    genre_or_tag_arg: str,
     page: int | str,
     user: int,
     sfw: bool = False,
     cid: int | None = None,
 ):
-    """Fetch top-scored anime overall, or filtered by genre or tag."""
-    page_num = max(1, min(5, int(page)))
-    genre_or_tag = (gnr or "None").strip()
+    """Fetch top-scored anime overall or filtered by genre/tag.
+
+    Returns:
+        1-element `[error_msg]` on failure, or `([caption_text, has_next], image_url)` on success.
+    """
+    page_num = max(1, min(5, _safe_int(page, 1) or 1))
+    genre_or_tag = (genre_or_tag_arg or "None").strip()
     effective_sfw = bool(sfw) or await _is_sfw_chat(cid)
     is_nsfw = False
 
@@ -1715,8 +1727,11 @@ def _format_user_entry(
         return False, "", ""
     entry_score = list_entry.get("score")
     entry_progress = list_entry.get("progress") or 0
-    progress_unit = "Chapters read" if media_data.get("type") == "MANGA" else "EPs watched"
-    progress_suffix = f", {entry_progress}{'' if progress_unit == 'EPs watched' else ' '}{progress_unit}" if entry_progress > 0 else ""
+    if entry_progress > 0:
+        unit = " Chapters read" if media_data.get("type") == "MANGA" else "EPs watched"
+        progress_suffix = f", {entry_progress}{unit}"
+    else:
+        progress_suffix = ""
     score_suffix = f" and scored {entry_score}" if entry_score else ""
     entry_status = list_entry.get("status") or "UNKNOWN"
     entry_id = list_entry.get("id", "")
@@ -1736,9 +1751,9 @@ def _format_airing_status(
     next_airing = media_data.get("nextAiringEpisode")
     if isinstance(next_airing, dict):
         seconds_left = max(0, int(next_airing.get("timeUntilAiring") or 0))
-        countdown = make_it_rw(seconds_left * 1000) or "Airing now"
+        countdown = format_duration_ms(seconds_left * 1000) or "Airing now"
         ep_num = next_airing.get("episode") or "?"
-        air_summary = f"{countdown} | {ep_num}{pos_no(str(ep_num))} eps"
+        air_summary = f"{countdown} | {ep_num}{ordinal_suffix(str(ep_num))} eps"
         return f"{bullet}**{ui_labels[6]}:** `{status}`\n{bullet}**{ui_labels[11]}:** `{air_summary}`"
     eps_suffix = f"` | `{episodes} eps" if episodes is not None else ""
     return f"{bullet}**{ui_labels[6]}:** `{status}{eps_suffix}`"
@@ -1761,7 +1776,7 @@ async def _format_anime_card(
     site_url = media_data.get("siteUrl") or f"https://anilist.co/anime/{media_id}"
     score = media_data.get("averageScore")
 
-    bullet, case_style = await uidata(chat_id)
+    bullet, case_style = await get_group_ui_settings(chat_id)
     ui_labels = await get_ui_text(case_style)
 
     score_line = f"\n{bullet}**{ui_labels[2]}:** `{score}%` 🌟" if score is not None else ""
@@ -2034,6 +2049,7 @@ async def get_manga(
         code_safe=True,
     )
     more_info_link = (
+        # AniList shares Media(id) across ANIME and MANGA, so `des_ANI_` resolves both cleanly.
         f"[Click for more info](https://t.me/{_bot_username()}/?start=des_ANI_{media_id}_desc)"
         if was_truncated
         else ""
@@ -2043,7 +2059,7 @@ async def get_manga(
         if translated:
             description = translated.replace("`", "'")
 
-    bullet, case_style = await uidata(cid)
+    bullet, case_style = await get_group_ui_settings(cid)
     ui_labels = await get_ui_text(case_style)
 
     fav_suffix = ", ❤️" if is_fav else ""
@@ -2128,8 +2144,8 @@ async def get_airing(
     if isinstance(next_airing, dict):
         seconds_left = max(0, int(next_airing.get("timeUntilAiring") or 0))
         episode = next_airing.get("episode") or "?"
-        ordinal = pos_no(episode)
-        countdown = make_it_rw(seconds_left * 1000) or "Airing now"
+        ordinal = ordinal_suffix(episode)
+        countdown = format_duration_ms(seconds_left * 1000) or "Airing now"
         caption += f"Airing Episode `{episode}{ordinal}` in `{countdown}`"
 
     site_url = anime.get("siteUrl") or f"https://anilist.co/anime/{media_id}"
@@ -2413,18 +2429,18 @@ async def get_scheduled(x: int = 9) -> tuple[str, int]:
 #### chiaki part ####
 
 
-async def get_wols(x: str) -> list[list[Any]]:
-    """Search Chiaki watch-order groups matching query string x."""
-    data = await _fetch_json("https://chiaki.vercel.app/search2", params={"query": x})
+async def get_wols(query: str) -> list[list[Any]]:
+    """Search Chiaki watch-order groups matching query string."""
+    data = await _fetch_json("https://chiaki.vercel.app/search2", params={"query": query})
     if not isinstance(data, dict):
         return []
     return [[group_id, title] for title, group_id in data.items()]
 
 
-async def get_wo(x: int, page: int) -> tuple[str, int]:
+async def get_wo(group_id: int | str, page: int | str) -> tuple[str, int]:
     """Fetch paginated watch order entries for a Chiaki group_id."""
-    page_idx = max(0, int(page))
-    data = await _fetch_json("https://chiaki.vercel.app/get2", params={"group_id": x})
+    page_idx = max(0, _safe_int(page, 0) or 0)
+    data = await _fetch_json("https://chiaki.vercel.app/get2", params={"group_id": group_id})
     if not isinstance(data, list):
         return "Failed to fetch watch order from Chiaki.", 0
 
@@ -2434,8 +2450,11 @@ async def get_wo(x: int, page: int) -> tuple[str, int]:
         if isinstance(item, dict)
     ]
     total = len(lines)
-    page_slice = "".join(lines[50 * page_idx : 50 * (page_idx + 1)])
-    return "Watch order for the given query is:\n\n" + page_slice, total
+    page_slice = lines[50 * page_idx : 50 * (page_idx + 1)]
+    if not page_slice:
+        return "No watch order entries on this page.", total
+    body = "".join(page_slice)
+    return truncate_text("Watch order for the given query is:\n\n" + body), total
 
 
 ####     END     ####
@@ -2604,7 +2623,7 @@ async def get_archive(
     page_info = dict(page_data.get("pageInfo") or {})
     if page_num >= 5:
         page_info["hasNextPage"] = False
-    bot_username = (os.environ.get("BOT_NAME") or "").strip().lstrip("@")
+    bot_username = _bot_username()
     lines = [
         f"**Archive: {season_name.capitalize()} {year_num}** "
         f"(Page {page_num}/5, Total: {min(50, int(page_info.get('total') or len(media_items)))})\n"
@@ -2630,6 +2649,17 @@ async def get_archive(
     return "\n".join(lines), page_info
 
 
+def _join_lines_within_limit(lines: list[str], fallback: str, max_chars: int = 950) -> str:
+    """Join lines without splitting HTML/Markdown links past `max_chars`."""
+    text = ""
+    for line in lines:
+        candidate = f"{text}\n{line}" if text else line
+        if len(candidate) > max_chars:
+            break
+        text = candidate
+    return text or fallback
+
+
 def _format_fuzzy_date(fuzzy_date: dict[str, Any] | None) -> str:
     """Format an AniList FuzzyDate dict {year, month, day} into YYYY-M-D or 'Unknown'."""
     if not isinstance(fuzzy_date, dict) or not any(fuzzy_date.values()):
@@ -2640,7 +2670,7 @@ def _format_fuzzy_date(fuzzy_date: dict[str, Any] | None) -> str:
 
 async def get_staff(query: str | int, page: int = 1) -> dict[str, Any] | None:
     """Fetch staff / voice actor bio, production credits, and voiced characters."""
-    page_num = max(1, min(5, int(page)))
+    page_num = max(1, min(5, _safe_int(page, 1) or 1))
     variables: dict[str, Any] = {"page": page_num}
     query_str = str(query).strip()
     if query_str.isdigit():
@@ -2687,7 +2717,7 @@ async def get_staff(query: str | int, page: int = 1) -> dict[str, Any] | None:
     if cleaned_bio:
         details.append(f"\n{cleaned_bio}")
 
-    bot_username = (os.environ.get("BOT_NAME") or "").strip().lstrip("@")
+    bot_username = _bot_username()
     media_edges = ((staff.get("staffMedia") or {}).get("edges")) or []
     credit_lines: list[str] = []
     for edge in media_edges:
@@ -2705,13 +2735,7 @@ async def get_staff(query: str | int, page: int = 1) -> dict[str, Any] | None:
         credit_lines.append(
             f'• <a href="{html.escape(media_url, quote=True)}">{html.escape(media_title)}</a> — {html.escape(role_label)}'
         )
-    media_text = ""
-    for line in credit_lines:
-        candidate = f"{media_text}\n{line}" if media_text else line
-        if len(candidate) > 950:
-            break
-        media_text = candidate
-    media_text = media_text or "No staff credits found."
+    media_text = _join_lines_within_limit(credit_lines, "No staff credits found.")
 
     char_edges = ((staff.get("characters") or {}).get("edges")) or []
     char_lines: list[str] = []
@@ -2737,7 +2761,7 @@ async def get_staff(query: str | int, page: int = 1) -> dict[str, Any] | None:
         char_lines.append(
             f'• <a href="{html.escape(char_url, quote=True)}">{html.escape(char_name)}</a> ({html.escape(char_role)}){media_suffix}'
         )
-    char_text = "\n".join(char_lines) or "No voiced characters found."
+    char_text = _join_lines_within_limit(char_lines, "No voiced characters found.")
 
     return {
         "id": staff_id,

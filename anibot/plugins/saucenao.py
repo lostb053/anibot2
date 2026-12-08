@@ -23,7 +23,6 @@ from pyrogram.types import (
 )
 
 from .. import BOT_NAME, SAUCENAO_API_KEY, TRIGGERS as trg, anibot, get_session
-from ..utils.db import get_collection
 from ..utils.helper import (
     BoundedDict,
     cache_get,
@@ -31,11 +30,11 @@ from ..utils.helper import (
     check_user,
     control_user,
     extract_user_id,
+    is_cmd_disabled,
     media_to_image,
     rand_key,
 )
 
-DC = get_collection("DISABLED_CMDS")
 SAUCENAO_URL = "https://saucenao.com/search.php"
 SAUCE_CACHE: BoundedDict = BoundedDict(maxsize=300)
 MIN_SIMILARITY = 55.0
@@ -44,6 +43,7 @@ _SAUCE_FLT = filters.command(["sauce", f"sauce{BOT_NAME}"], prefixes=trg)
 
 
 def _read_file_bytes(file_path: str) -> bytes:
+    """Read raw image bytes from disk for upload."""
     with open(file_path, "rb") as fp:
         return fp.read()
 
@@ -146,8 +146,7 @@ async def _query_saucenao(file_path: str) -> dict | None:
 async def sauce_cmd(client: Client, message: Message):
     """Reverse search artwork or manga panels via SauceNAO."""
     chat_id = message.chat.id
-    disabled_doc = await DC.find_one({"_id": chat_id})
-    if disabled_doc is not None and "sauce" in disabled_doc.get("cmd_list", "").split():
+    if await is_cmd_disabled(chat_id, "sauce"):
         return
     if not SAUCENAO_API_KEY:
         return await message.reply_text("SAUCENAO_API_KEY is not configured.")
@@ -163,6 +162,8 @@ async def sauce_cmd(client: Client, message: Message):
     try:
         media_path = await media_to_image(client, message, status_msg, replied)
         if not media_path:
+            with suppress(RPCError):
+                await status_msg.delete()
             return
         payload = await _query_saucenao(media_path)
     finally:

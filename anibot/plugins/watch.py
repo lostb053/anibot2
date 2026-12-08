@@ -15,7 +15,6 @@ from pyrogram.types import (
 
 from .. import BOT_NAME, TRIGGERS as trg, anibot
 from ..utils.data_parser import get_wo, get_wols
-from ..utils.db import get_collection
 from ..utils.helper import (
     BoundedDict,
     cache_get,
@@ -23,10 +22,11 @@ from ..utils.helper import (
     check_user,
     control_user,
     extract_user_id,
+    is_cmd_disabled,
     rand_key,
+    truncate_text,
 )
 
-DISABLED_CMDS = get_collection("DISABLED_CMDS")
 WATCH_CACHE: BoundedDict = BoundedDict(maxsize=300)
 _MAX_WATCH_BUTTONS = 45
 
@@ -34,6 +34,7 @@ _WATCH_FILTER = filters.command(["watch", f"watch{BOT_NAME}"], prefixes=trg)
 
 
 def _build_series_buttons(entries: list, user_id: int | str) -> InlineKeyboardMarkup:
+    """Build inline selection buttons for Chiaki search results."""
     buttons = [
         [
             InlineKeyboardButton(
@@ -51,9 +52,7 @@ def _build_series_buttons(entries: list, user_id: int | str) -> InlineKeyboardMa
 @control_user
 async def get_watch_order(client: Client, message: Message):
     """Search series watch order from Chiaki."""
-    chat_id = message.chat.id
-    disabled_doc = await DISABLED_CMDS.find_one({"_id": chat_id})
-    if disabled_doc is not None and "watch" in disabled_doc.get("cmd_list", "").split():
+    if await is_cmd_disabled(message.chat.id, "watch"):
         return
 
     args = (message.text or message.caption or "").split(None, 1)
@@ -82,9 +81,9 @@ async def get_watch_order(client: Client, message: Message):
     )
 
 
-@anibot.on_callback_query(filters.regex(pattern=r"watch_(.*)"))
+@anibot.on_callback_query(filters.regex(pattern=r"^watch_(.*)"))
 @check_user
-async def watch_(client: Client, cq: CallbackQuery):
+async def watch_order_cb(client: Client, cq: CallbackQuery):
     """Render paginated watch-order entries for a selected Chiaki group ID."""
     parts = (cq.data or "").split("_")
     if len(parts) < 4:
@@ -128,7 +127,7 @@ async def watch_(client: Client, cq: CallbackQuery):
                 )
             )
     buttons = [nav_row] if nav_row else []
-    safe_text = watch_text[:4093] + "..." if len(watch_text) > 4096 else watch_text
+    safe_text = truncate_text(watch_text)
     with suppress(MessageNotModified):
         await cq.edit_message_text(
             safe_text, reply_markup=InlineKeyboardMarkup(buttons)
@@ -136,9 +135,9 @@ async def watch_(client: Client, cq: CallbackQuery):
     await cq.answer()
 
 
-@anibot.on_callback_query(filters.regex(pattern=r"wol_(.*)"))
+@anibot.on_callback_query(filters.regex(pattern=r"^wol_(.*)"))
 @check_user
-async def wls(client: Client, cq: CallbackQuery):
+async def watch_search_cb(client: Client, cq: CallbackQuery):
     """Display watch-order search matches for a cached key or query token."""
     parts = (cq.data or "").split("_")
     if len(parts) < 3:

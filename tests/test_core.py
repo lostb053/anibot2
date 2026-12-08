@@ -482,9 +482,9 @@ class TestHelperUtilities(unittest.TestCase):
         )
         char_result = ("https://img/c", ["caption", True], [999999, True])
         markups = [
-            get_btns("ANIME", CHANNEL_ID, anime_result, lsqry="abcdef", lspage=99, auth=True),
-            get_btns("AIRING", CHANNEL_ID, airing_result, lsqry="abcdef", lspage=99, auth=True),
-            get_btns("CHARACTER", CHANNEL_ID, char_result, lsqry="abcdef", lspage=99, auth=True),
+            get_btns("ANIME", CHANNEL_ID, anime_result, list_query="abcdef", list_page=99, auth=True),
+            get_btns("AIRING", CHANNEL_ID, airing_result, list_query="abcdef", list_page=99, auth=True),
+            get_btns("CHARACTER", CHANNEL_ID, char_result, list_query="abcdef", list_page=99, auth=True),
             get_btns("SCHEDULED", CHANNEL_ID, [3]),
         ]
         for markup in markups:
@@ -519,15 +519,15 @@ class TestHelperUtilities(unittest.TestCase):
         self.assertRegex(key, r"^[0-9a-f]{6}$")
 
     def test_ordinals_and_durations(self):
-        from anibot.utils.helper import make_it_rw, pos_no
+        from anibot.utils.helper import format_duration_ms, ordinal_suffix
 
-        self.assertEqual([pos_no(n) for n in (1, 2, 3, 4, 11, 12, 13, 21, 22, 101)],
+        self.assertEqual([ordinal_suffix(n) for n in (1, 2, 3, 4, 11, 12, 13, 21, 22, 101)],
                          ["st", "nd", "rd", "th", "th", "th", "th", "st", "nd", "st"])
-        self.assertEqual(pos_no(""), "th")
-        self.assertEqual(make_it_rw(0), "0 Seconds")
-        self.assertEqual(make_it_rw(-5), "0 Seconds")
+        self.assertEqual(ordinal_suffix(""), "th")
+        self.assertEqual(format_duration_ms(0), "0 Seconds")
+        self.assertEqual(format_duration_ms(-5), "0 Seconds")
         self.assertEqual(
-            make_it_rw(((1 * 24 + 1) * 60 + 1) * 60 * 1000 + 1000 + 1),
+            format_duration_ms(((1 * 24 + 1) * 60 + 1) * 60 * 1000 + 1000 + 1),
             "1 Days, 1 Hours, 1 Minutes, 1 Seconds, 1 ms",
         )
 

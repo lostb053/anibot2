@@ -1,3 +1,5 @@
+"""Application entrypoint running the Telegram client, OAuth callback server, and schedulers."""
+
 import asyncio
 import logging
 import os
@@ -16,28 +18,45 @@ logger = logging.getLogger(__name__)
 
 
 async def _oauth_home(_request: web.Request) -> web.Response:
+    """Health-check endpoint for the built-in OAuth callback server."""
     return web.Response(text="API is working fine")
 
 
 async def _oauth_anilist(request: web.Request) -> web.Response:
+    """Store pending AniList OAuth code and redirect back to Telegram bot start deep-link."""
     code = request.query.get("code", "").strip()
     if not code:
         return web.Response(text="Missing 'code' parameter", status=400)
-    inserted = await AUTH_USERS.insert_one({"code": code, "id": "pending"})
     bot_username = BOT_NAME.lstrip("@")
+    if not bot_username:
+        return web.Response(text="BOT_NAME is not configured", status=500)
+    inserted = await AUTH_USERS.insert_one({"code": code, "id": "pending"})
     raise web.HTTPFound(
         f"https://telegram.me/{bot_username}?start=code_{inserted.inserted_id}"
     )
 
 
+def _parse_port(raw_port: str | None) -> int:
+    """Parse HTTP server port from env with a clear error on invalid values."""
+    text = (raw_port or "").strip() or "5000"
+    try:
+        port = int(text)
+    except ValueError as exc:
+        raise RuntimeError(f"Invalid PORT value: {raw_port!r}") from exc
+    if not (1 <= port <= 65535):
+        raise RuntimeError(f"PORT out of valid range (1-65535): {port}")
+    return port
+
+
 async def _start_oauth_server() -> web.AppRunner:
+    """Start the aiohttp web server serving AniList OAuth callbacks."""
     app = web.Application()
     app.router.add_get("/", _oauth_home)
     app.router.add_get("/anilist", _oauth_anilist)
     app.router.add_get("/anilist/", _oauth_anilist)
     runner = web.AppRunner(app)
     await runner.setup()
-    port = int(os.environ.get("PORT", "5000"))
+    port = _parse_port(os.environ.get("PORT", "5000"))
     site = web.TCPSite(runner, "0.0.0.0", port)
     await site.start()
     logger.info("OAuth callback server listening on 0.0.0.0:%s", port)
@@ -45,6 +64,7 @@ async def _start_oauth_server() -> web.AppRunner:
 
 
 async def main() -> None:
+    """Initialize database, web server, Telegram clients, schedulers, and idle loop."""
     bot_started = False
     user_started = False
     oauth_runner: web.AppRunner | None = None

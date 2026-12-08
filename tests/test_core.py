@@ -715,6 +715,7 @@ class TestTraceMoeFrames(unittest.TestCase):
 
         self.assertEqual(frame_timestamps(0.0), [0.0])
         self.assertEqual(frame_timestamps(0.8), [0.4])
+        self.assertEqual(frame_timestamps(0.1), [0.05])  # midpoint, not clamped to 0
         self.assertEqual(frame_timestamps(3.0), [0.0, 1.0, 2.0, 2.9])
         self.assertEqual(frame_timestamps(1.0), [0.0, 0.33, 0.67, 0.9])
         self.assertEqual(frame_timestamps(10.0), [0.0, 2.0, 4.0, 6.0, 8.0, 9.9])
@@ -1195,6 +1196,12 @@ class TestGoogleTransNew(unittest.TestCase):
 # ---------------------------------------------------------------------------
 
 
+def _utcnow():
+    from datetime import datetime, timezone
+
+    return datetime.now(timezone.utc)
+
+
 class TestBotPlugin(unittest.TestCase):
     def setUp(self):
         from anibot.plugins import bot
@@ -1245,7 +1252,7 @@ class TestBotPlugin(unittest.TestCase):
     @async_test
     async def test_code_deeplink_rejects_other_telegram_account(self):
         self.message.reply_text = mock.AsyncMock()
-        doc = {"_id": "507f1f77bcf86cd799439011", "code": "abc", "id": "pending", "owner": 111}
+        doc = {"code": "abc", "id": "pending", "owner": 111, "created_at": _utcnow()}
         with mock.patch.object(self.bot.AUTH_USERS, "find_one", mock.AsyncMock(return_value=doc)), \
                 mock.patch.object(self.bot, "code_cmd", mock.AsyncMock()) as code_cmd:
             handled = await self.bot._handle_start_deeplink(
@@ -1257,7 +1264,7 @@ class TestBotPlugin(unittest.TestCase):
 
     @async_test
     async def test_code_deeplink_accepts_owner(self):
-        doc = {"_id": "507f1f77bcf86cd799439011", "code": "abc", "id": "pending", "owner": 111}
+        doc = {"code": "abc", "id": "pending", "owner": 111, "created_at": _utcnow()}
         with mock.patch.object(self.bot.AUTH_USERS, "find_one", mock.AsyncMock(return_value=doc)), \
                 mock.patch.object(self.bot, "code_cmd", mock.AsyncMock()) as code_cmd:
             await self.bot._handle_start_deeplink(
@@ -1266,9 +1273,24 @@ class TestBotPlugin(unittest.TestCase):
         code_cmd.assert_awaited_once_with("abc", self.message)
 
     @async_test
+    async def test_code_deeplink_rejects_stale_pending_record(self):
+        from datetime import timedelta
+
+        self.message.reply_text = mock.AsyncMock()
+        doc = {"code": "abc", "id": "pending", "owner": 111,
+               "created_at": (_utcnow() - timedelta(minutes=11)).replace(tzinfo=None)}
+        with mock.patch.object(self.bot.AUTH_USERS, "find_one", mock.AsyncMock(return_value=doc)), \
+                mock.patch.object(self.bot, "code_cmd", mock.AsyncMock()) as code_cmd:
+            await self.bot._handle_start_deeplink(
+                self.client, self.message, 111, "code_507f1f77bcf86cd799439011"
+            )
+        code_cmd.assert_not_awaited()
+        self.assertIn("expired", self.message.reply_text.await_args.args[0])
+
+    @async_test
     async def test_code_deeplink_rejects_legacy_doc_without_owner(self):
         self.message.reply_text = mock.AsyncMock()
-        doc = {"_id": "507f1f77bcf86cd799439011", "code": "abc", "id": "pending"}
+        doc = {"code": "abc", "id": "pending", "created_at": _utcnow()}
         with mock.patch.object(self.bot.AUTH_USERS, "find_one", mock.AsyncMock(return_value=doc)), \
                 mock.patch.object(self.bot, "code_cmd", mock.AsyncMock()) as code_cmd:
             await self.bot._handle_start_deeplink(

@@ -8,6 +8,7 @@ import re
 import sys
 import time
 import traceback
+from datetime import datetime, timezone
 
 import aiohttp
 from natsort import natsorted
@@ -76,6 +77,20 @@ CONNECTED_CHANNELS = get_collection("CONNECTED_CHANNELS")
 
 # Random, URL-safe token issued by the OAuth callback server (secrets.token_urlsafe).
 _LOGIN_LINK_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{20,64}$")
+
+_LOGIN_LINK_TTL_SECONDS = 600
+
+
+def _is_stale_login(auth_doc: dict) -> bool:
+    """Return True if a pending login record is older than the link lifetime."""
+    created_at = auth_doc.get("created_at")
+    if not isinstance(created_at, datetime):
+        return True
+    if created_at.tzinfo is None:  # PyMongo returns naive UTC datetimes by default
+        created_at = created_at.replace(tzinfo=timezone.utc)
+    age_seconds = (datetime.now(timezone.utc) - created_at).total_seconds()
+    return age_seconds > _LOGIN_LINK_TTL_SECONDS
+
 
 CHAT_OWNER = ChatMemberStatus.OWNER
 MEMBER = ChatMemberStatus.MEMBER
@@ -404,7 +419,7 @@ async def _handle_start_deeplink(
             await message.reply_text("Invalid authorization link. Please retry /auth.")
             return True
         auth_doc = await AUTH_USERS.find_one({"link_token": link_token, "id": "pending"})
-        if not auth_doc or not auth_doc.get("code"):
+        if not auth_doc or not auth_doc.get("code") or _is_stale_login(auth_doc):
             await message.reply_text(
                 "Authorization link expired or already used. Please retry /auth."
             )

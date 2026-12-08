@@ -1053,7 +1053,10 @@ async def _exchange_oauth_code(clean_code: str, user_id: int, message: Message) 
 
     access_token = response_data.get("access_token") if isinstance(response_data, dict) else None
     if access_token:
-        await AUTH_USERS.insert_one({"id": user_id, "token": access_token})
+        # Upsert keeps one token document per user even if two logins race.
+        await AUTH_USERS.update_one(
+            {"id": user_id}, {"$set": {"token": access_token}}, upsert=True
+        )
         await message.reply_text("Authorization Successfull!!!")
     else:
         await message.reply_text(

@@ -129,7 +129,8 @@ def frame_timestamps(duration: float) -> list[float]:
     - 1s to 5s: 0%, 33%, 66%, 100%
     - over 5s: 0%, 20%, 40%, 60%, 80%, 100%
 
-    "100%" is taken 0.1s before the end, since ffmpeg returns nothing at the exact end.
+    "100%" is taken 0.1s before the end (ffmpeg returns nothing at the exact end);
+    other points are never clamped, so short clips keep their true midpoint.
     """
     if duration <= 0:
         return [0.0]
@@ -140,7 +141,7 @@ def frame_timestamps(duration: float) -> list[float]:
     else:
         fractions = [0.0, 0.2, 0.4, 0.6, 0.8, 1.0]
     last_frame = max(0.0, duration - 0.1)
-    stamps = (min(fraction * duration, last_frame) for fraction in fractions)
+    stamps = (last_frame if fraction == 1.0 else fraction * duration for fraction in fractions)
     return list(dict.fromkeys(round(stamp, 2) for stamp in stamps))
 
 
@@ -291,7 +292,12 @@ async def reverse_search_cmd(client: Client, message: Message):
     frame_paths: list[str] = []
     frames_results: list[list[dict]] = []
     try:
-        frame_paths = await _extract_frames(client, message, status_msg, replied)
+        try:
+            frame_paths = await _extract_frames(client, message, status_msg, replied)
+        except Exception:
+            with suppress(RPCError):
+                await status_msg.edit_text("Failed to process this media. Try again later.")
+            raise  # control_user reports the traceback to LOG_CHANNEL_ID
         if not frame_paths:
             return
 

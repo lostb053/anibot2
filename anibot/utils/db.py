@@ -39,6 +39,12 @@ async def init_db() -> None:
     try:
         await _DATABASE["AUTH_USERS"].create_index("id")
         await _DATABASE["AUTH_USERS"].create_index("link_token", sparse=True)
+        # Only pending login records carry created_at; linked accounts never expire.
+        await _DATABASE["AUTH_USERS"].create_index(
+            "created_at",
+            expireAfterSeconds=600,
+            partialFilterExpression={"id": "pending"},
+        )
     except PyMongoError as exc:
         logger.warning("Could not ensure index on AUTH_USERS.id: %s", exc)
 

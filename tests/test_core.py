@@ -783,6 +783,121 @@ class TestOAuthCodeExchange(unittest.TestCase):
         self.anilist.PIC_LS.clear()
 
 
+class _FakeCollection:
+    """Tiny in-memory async stand-in for a Motor collection (only what the RSS code uses)."""
+
+    def __init__(self, docs=None):
+        self.docs = {doc["_id"]: dict(doc) for doc in (docs or [])}
+
+    def find(self, *_args, **_kwargs):
+        docs = [dict(d) for d in self.docs.values()]
+
+        async def _iter():
+            for doc in docs:
+                yield doc
+
+        return _iter()
+
+    async def insert_one(self, doc):
+        self.docs[doc["_id"]] = dict(doc)
+
+    async def replace_one(self, query, doc, upsert=False):
+        self.docs[query["_id"]] = dict(doc)
+
+    async def delete_one(self, query):
+        self.docs.pop(query["_id"], None)
+
+
+def _subsplease_feed(items):
+    """Build a SubsPlease-like RSS feed from (title, quality, link, minutes_ago) tuples."""
+    from email.utils import format_datetime
+    from datetime import timedelta
+    from bs4 import BeautifulSoup
+
+    now = _utcnow()
+    rows = "".join(
+        f"<item><title>[SubsPlease] {title} ({quality}) [ABCD1234].mkv</title>"
+        f"<link>{link}</link><pubDate>{format_datetime(now - timedelta(minutes=ago))}</pubDate></item>"
+        for title, quality, link, ago in items
+    )
+    return BeautifulSoup(f"<rss><channel>{rows}</channel></rss>", features="xml")
+
+
+class TestSubsPleaseTracking(unittest.TestCase):
+    def setUp(self):
+        from anibot.plugins import livechartme
+
+        self.lc = livechartme
+        self.releases = _FakeCollection()
+        self.groups = _FakeCollection([{"_id": -1001}])
+        self.bot = mock.MagicMock()
+        self.next_id = iter(range(100, 1000))
+        self.bot.send_message = mock.AsyncMock(
+            side_effect=lambda *a, **k: SimpleNamespace(id=next(self.next_id))
+        )
+        self.bot.edit_message_text = mock.AsyncMock()
+        self.patches = [
+            mock.patch.object(self.lc, "SUBSPLEASE_RELEASES_COLL", self.releases),
+            mock.patch.object(self.lc, "SUBSPLEASE_GROUPS", self.groups),
+            mock.patch.object(self.lc, "anibot", self.bot),
+            mock.patch.object(self.lc, "_get_topic_id", mock.AsyncMock(return_value=None)),
+            mock.patch.object(self.lc.asyncio, "sleep", mock.AsyncMock()),
+        ]
+        for patcher in self.patches:
+            patcher.start()
+
+    def tearDown(self):
+        for patcher in self.patches:
+            patcher.stop()
+
+    def run_feed(self, items):
+        _drive(self.lc._process_subsplease(_subsplease_feed(items)))
+
+    def test_first_run_seeds_without_posting(self):
+        self.run_feed([("Show A - 01", q, f"a{q}", 5) for q in ("480p", "720p", "1080p")])
+        self.bot.send_message.assert_not_awaited()
+        self.assertIn("Show A - 01", self.releases.docs)
+
+    def test_complete_release_posts_once_and_partial_one_waits(self):
+        self.run_feed([("Old - 01", "1080p", "o", 60)])  # seed
+        feed = [("Old - 01", "1080p", "o", 60)]
+        feed += [("New - 02", q, f"n{q}", 1) for q in ("480p", "720p", "1080p")]
+        feed += [("Partial - 03", "1080p", "p1080", 1)]
+        self.run_feed(feed)
+        self.run_feed(feed)  # second poll must not repost
+        self.assertEqual(self.bot.send_message.await_count, 1)
+        self.assertIn("New - 02", self.bot.send_message.await_args.args[1])
+        self.assertEqual(self.releases.docs["New - 02"]["messages"], [[-1001, 100]])
+        self.assertFalse(self.releases.docs["Partial - 03"]["posted"])
+
+    def test_partial_release_posts_after_grace_then_edits(self):
+        from datetime import timedelta
+
+        self.run_feed([("Old - 01", "1080p", "o", 60)])  # seed
+        self.run_feed([("Partial - 03", "1080p", "p1080", 1)])
+        self.bot.send_message.assert_not_awaited()
+        self.releases.docs["Partial - 03"]["first_seen"] = _utcnow() - timedelta(minutes=31)
+        self.run_feed([("Partial - 03", "1080p", "p1080", 1)])
+        self.assertEqual(self.bot.send_message.await_count, 1)
+        self.run_feed([("Partial - 03", q, f"p{q}", 1) for q in ("480p", "720p", "1080p")])
+        self.assertEqual(self.bot.send_message.await_count, 1)
+        chat_id, message_id, text = self.bot.edit_message_text.await_args.args
+        self.assertEqual((chat_id, message_id), (-1001, 100))
+        self.assertIn("480p", text)
+        self.assertIn("720p", text)
+
+    def test_items_older_than_tracked_window_are_ignored_and_state_is_pruned(self):
+        self.run_feed([(f"Seed - {i:02}", "1080p", f"s{i}", 100 - i) for i in range(12)])
+        self.assertEqual(len(self.releases.docs), self.lc._SUBSPLEASE_TRACKED_RELEASES)
+        self.run_feed([("Ancient - 01", q, f"x{q}", 500) for q in ("480p", "720p", "1080p")])
+        self.bot.send_message.assert_not_awaited()
+        self.run_feed([(f"Fresh - {i:02}", q, f"f{i}{q}", 1)
+                       for i in range(3) for q in ("480p", "720p", "1080p")])
+        self.assertEqual(self.bot.send_message.await_count, 3)
+        self.assertEqual(len(self.releases.docs), self.lc._SUBSPLEASE_TRACKED_RELEASES)
+        self.assertTrue(all(f"Fresh - {i:02}" in self.releases.docs for i in range(3)))
+
+
 class TestTraceMoeFrames(unittest.TestCase):
     def test_frame_timestamps_scale_with_duration(self):
         from anibot.plugins.tracemoepy import frame_timestamps

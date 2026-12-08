@@ -2,6 +2,8 @@
 
 import asyncio
 from collections import defaultdict
+from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from io import BytesIO
 import logging
 import os
@@ -12,7 +14,7 @@ from urllib.parse import quote, urlparse
 import aiohttp
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from bs4 import BeautifulSoup
-from pyrogram.errors import FloodWait, WebpageCurlFailed, WebpageMediaEmpty
+from pyrogram.errors import FloodWait, MessageNotModified, RPCError, WebpageCurlFailed, WebpageMediaEmpty
 from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from .. import anibot, get_session
@@ -31,7 +33,8 @@ MAL_NEWS_RSS_URL = "https://myanimelist.net/rss/news.xml"
 
 AIRING_TITLE_COLL = get_collection("AIRING_TITLE")
 CRUNCHY_TITLE_COLL = get_collection("CRUNCHY_TITLE")
-SUBSPLEASE_TITLE_COLL = get_collection("SUBSPLEASE_TITLE")
+# Recent SubsPlease releases: quality links, publish time, and the message sent to each group.
+SUBSPLEASE_RELEASES_COLL = get_collection("SUBSPLEASE_RELEASES")
 HEADLINES_TITLE_COLL = get_collection("HEADLINES_TITLE")
 MAL_HEADLINES_TITLE_COLL = get_collection("MAL_HEADLINES_TITLE")
 
@@ -162,56 +165,74 @@ async def _prune_dead_group(grps_coll, chat_id: int) -> None:
     await TOPIC_GROUPS.delete_one({"_id": chat_id})
 
 
+async def _send_text_to_group(
+    grps_coll, chat_id: int, text: str, markup: InlineKeyboardMarkup, log_tag: str
+) -> tuple[object | None, bool]:
+    """Send one feed message to a group with FloodWait/topic retry.
+
+    Returns (sent_message_or_None, chat_is_dead). Dead chats are pruned from grps_coll.
+    """
+    thread_id = await _get_topic_id(chat_id)
+    for attempt in range(2):
+        try:
+            sent = await anibot.send_message(
+                chat_id,
+                text,
+                reply_markup=markup,
+                message_thread_id=thread_id,
+            )
+            await asyncio.sleep(1.5)
+            return sent, False
+        except FloodWait as flood_err:
+            wait_secs = getattr(flood_err, "value", 5) + 1
+            await asyncio.sleep(wait_secs)
+            if attempt == 1:
+                await clog(
+                    "ANIBOT",
+                    f"Group: {chat_id} FloodWait exceeded\n\n```{format_exc()}```",
+                    log_tag,
+                )
+        except Exception as exc:
+            if thread_id is not None and _is_stale_topic_error(exc) and attempt == 0:
+                await TOPIC_GROUPS.delete_one({"_id": chat_id})
+                thread_id = None
+                continue
+            if _is_dead_chat_error(exc):
+                await _prune_dead_group(grps_coll, chat_id)
+                return None, True
+            await clog(
+                "ANIBOT",
+                f"Group: {chat_id}\n\n```{format_exc()}```",
+                log_tag,
+            )
+            return None, False
+    return None, False
+
+
 async def _broadcast_text_feed(
     grps_coll, messages: list[tuple[str, str]], btn_label: str, log_tag: str
-) -> None:
-    """Broadcast (text, url) notifications to subscribed groups with FloodWait retry."""
+) -> dict[int, list[int]]:
+    """Broadcast (text, url) notifications to subscribed groups with FloodWait retry.
+
+    Returns {chat_id: [message_id per sent message, in order]} for later edits.
+    """
+    sent_ids: dict[int, list[int]] = {}
     if not messages:
-        return
+        return sent_ids
     group_ids = [doc["_id"] async for doc in grps_coll.find()]
     for chat_id in group_ids:
-        thread_id = await _get_topic_id(chat_id)
-        chat_dead = False
         for text, link_url in messages:
-            if chat_dead:
-                break
             markup = InlineKeyboardMarkup(
                 [[InlineKeyboardButton(btn_label, url=link_url)]]
             )
-            for attempt in range(2):
-                try:
-                    await anibot.send_message(
-                        chat_id,
-                        text,
-                        reply_markup=markup,
-                        message_thread_id=thread_id,
-                    )
-                    await asyncio.sleep(1.5)
-                    break
-                except FloodWait as flood_err:
-                    wait_secs = getattr(flood_err, "value", 5) + 1
-                    await asyncio.sleep(wait_secs)
-                    if attempt == 1:
-                        await clog(
-                            "ANIBOT",
-                            f"Group: {chat_id} FloodWait exceeded\n\n```{format_exc()}```",
-                            log_tag,
-                        )
-                except Exception as exc:
-                    if thread_id is not None and _is_stale_topic_error(exc) and attempt == 0:
-                        await TOPIC_GROUPS.delete_one({"_id": chat_id})
-                        thread_id = None
-                        continue
-                    if _is_dead_chat_error(exc):
-                        await _prune_dead_group(grps_coll, chat_id)
-                        chat_dead = True
-                    else:
-                        await clog(
-                            "ANIBOT",
-                            f"Group: {chat_id}\n\n```{format_exc()}```",
-                            log_tag,
-                        )
-                    break
+            sent, chat_dead = await _send_text_to_group(
+                grps_coll, chat_id, text, markup, log_tag
+            )
+            if chat_dead:
+                break
+            if sent is not None:
+                sent_ids.setdefault(chat_id, []).append(sent.id)
+    return sent_ids
 
 
 async def _send_photo_with_fallback(
@@ -459,60 +480,157 @@ async def _process_crunchyroll(crunchyroll_feed: BeautifulSoup | None) -> None:
         await _update_seed(CRUNCHY_TITLE_COLL, crunchyroll_feed)
 
 
+# How many recent SubsPlease releases keep their state (links + sent message IDs).
+# SubsPlease often drops several shows within minutes, so this is kept above a handful.
+_SUBSPLEASE_TRACKED_RELEASES = 10
+# Post a release that still lacks some qualities after this long; edit it as they arrive.
+_SUBSPLEASE_PARTIAL_GRACE = timedelta(minutes=30)
+_SUBSPLEASE_QUALITIES = 3
+_SUBSPLEASE_TITLE_RE = re.compile(r"^\[[^\]]+\]\s+(.+?)\s+\((\d+p)\)\s+\[[^\]]+\]")
+
+
+def _parse_subsplease_feed(feed: BeautifulSoup) -> dict[str, dict]:
+    """Group feed items by release: {title: {"links": {quality: url}, "published": datetime}}."""
+    releases: dict[str, dict] = {}
+    for item in feed.find_all("item"):
+        title_tag, link_tag, date_tag = item.find("title"), item.find("link"), item.find("pubDate")
+        if not (title_tag and link_tag and date_tag):
+            continue
+        match = _SUBSPLEASE_TITLE_RE.match(title_tag.get_text(strip=True))
+        link = link_tag.get_text(strip=True)
+        try:
+            published = parsedate_to_datetime(date_tag.get_text(strip=True))
+        except (TypeError, ValueError):
+            continue
+        if not (match and link):
+            continue
+        if published.tzinfo is None:
+            published = published.replace(tzinfo=timezone.utc)
+        release_title, quality = match.group(1), match.group(2)
+        entry = releases.setdefault(release_title, {"links": {}, "published": published})
+        entry["links"].setdefault(quality, link)
+        entry["published"] = max(entry["published"], published)
+    return releases
+
+
+def _subsplease_message(release_title: str, links: dict[str, str]) -> tuple[str, str]:
+    """Build the SubsPlease announcement text and its nyaa.si Download URL."""
+    ordered = sorted(links.items(), key=lambda kv: int(kv[0].rstrip("p") or 0))
+    formatted_links = "".join(f"\n__{quality}__: [Link]({url})" for quality, url in ordered)
+    clean_query = re.sub(r"\(.*?\)", "", release_title).strip()
+    download_url = f"https://nyaa.si/?q={quote(clean_query)}"
+    return f"**New anime uploaded on Subsplease**\n\n{release_title}{formatted_links}", download_url
+
+
+async def _edit_subsplease_messages(
+    sent_messages: list[list[int]], text: str, markup: InlineKeyboardMarkup
+) -> None:
+    """Edit every group's announcement for a release after its quality links changed."""
+    for chat_id, message_id in sent_messages:
+        try:
+            await anibot.edit_message_text(chat_id, message_id, text, reply_markup=markup)
+        except MessageNotModified:
+            pass
+        except FloodWait as flood_err:
+            await asyncio.sleep(getattr(flood_err, "value", 5) + 1)
+        except RPCError as exc:
+            logger.debug("Could not edit SubsPlease message %s/%s: %s", chat_id, message_id, exc)
+        await asyncio.sleep(1.5)
+
+
+def _as_utc(value) -> datetime | None:
+    """Normalize a stored datetime (PyMongo returns naive UTC) to aware UTC."""
+    if not isinstance(value, datetime):
+        return None
+    return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+
+
 async def _process_subsplease(subsplease_feed: BeautifulSoup | None) -> None:
-    if not await _ensure_seed(SUBSPLEASE_TITLE_COLL, subsplease_feed, with_guid=False):
+    """Announce new SubsPlease releases and edit earlier announcements as qualities arrive.
+
+    State lives in SUBSPLEASE_RELEASES, one document per recent release. A release is
+    announced once all qualities are out (or after a grace period with what exists),
+    and its sent messages are edited when more qualities show up. Only the newest
+    `_SUBSPLEASE_TRACKED_RELEASES` are kept; anything published before the oldest kept
+    release is treated as already handled.
+    """
+    if subsplease_feed is None:
         return
-    last_seen = await SUBSPLEASE_TITLE_COLL.find_one()
-    quality_map: dict[str, list[tuple[str, str]]] = defaultdict(list)
-    outgoing_msgs: list[tuple[str, str]] = []
+    feed_releases = _parse_subsplease_feed(subsplease_feed)
+    if not feed_releases:
+        return
+    tracked = {doc["_id"]: doc async for doc in SUBSPLEASE_RELEASES_COLL.find()}
+    now = datetime.now(timezone.utc)
 
-    try:
-        for item in subsplease_feed.find_all("item"):
-            title_tag = item.find("title")
-            link_tag = item.find("link")
-            if not (title_tag and link_tag):
-                continue
-            # A fresh seed (see _ensure_seed) stores the raw <title> tag, not the parsed name.
-            if str(title_tag) == last_seen["_id"]:
-                break
-            raw_title = title_tag.get_text(strip=True)
-            magnet_or_link = link_tag.get_text(strip=True)
-            match = re.match(r"^\[[^\]]+\]\s+(.+?)\s+\((\d+p)\)\s+\[[^\]]+\]", raw_title)
-            if match:
-                release_title, resolution = match.group(1), match.group(2)
-                if release_title == last_seen["_id"]:
-                    break
-                if magnet_or_link:
-                    quality_map[release_title].append((resolution, magnet_or_link))
-            elif raw_title == last_seen["_id"]:
-                break
-
-        seed_updated = False
-        for release_title, quality_links in quality_map.items():
-            if len(quality_links) == 3:
-                if not seed_updated:
-                    if last_seen and last_seen.get("_id") != release_title:
-                        await SUBSPLEASE_TITLE_COLL.insert_one({"_id": release_title})
-                        await SUBSPLEASE_TITLE_COLL.delete_one({"_id": last_seen["_id"]})
-                    elif last_seen is None:
-                        await SUBSPLEASE_TITLE_COLL.insert_one({"_id": release_title})
-                    seed_updated = True
-                formatted_links = "".join(
-                    f"\n__{quality}__: [Link]({url})"
-                    for quality, url in quality_links
-                )
-                clean_query = re.sub(r"\(.*?\)", "", release_title).strip()
-                outgoing_msgs.append(
-                    (
-                        f"**New anime uploaded on Subsplease**\n\n{release_title}{formatted_links}",
-                        f"https://nyaa.si/?q={quote(clean_query)}",
-                    )
-                )
-    except Exception:
-        await clog("ANIBOT", f"```{format_exc()}```", "RSS")
+    if not tracked:
+        # First run: remember the current feed without announcing it (avoids a flood).
+        newest = sorted(feed_releases.items(), key=lambda kv: kv[1]["published"], reverse=True)
+        for title, entry in newest[:_SUBSPLEASE_TRACKED_RELEASES]:
+            await SUBSPLEASE_RELEASES_COLL.insert_one(
+                {
+                    "_id": title,
+                    "links": entry["links"],
+                    "published": entry["published"],
+                    "first_seen": now,
+                    "posted": True,
+                    "messages": [],
+                }
+            )
         return
 
-    await _broadcast_text_feed(SUBSPLEASE_GROUPS, outgoing_msgs, "Download", "SUBSPLEASE")
+    tracked_times = [t for t in (_as_utc(d.get("published")) for d in tracked.values()) if t]
+    cutoff = min(tracked_times) if tracked_times else None
+
+    for title, entry in sorted(feed_releases.items(), key=lambda kv: kv[1]["published"]):
+        doc = tracked.get(title)
+        if doc is None and cutoff is not None and entry["published"] < cutoff:
+            continue  # older than everything we track: handled (or dropped) earlier
+        links = dict((doc or {}).get("links") or {})
+        links_changed = False
+        for quality, url in entry["links"].items():
+            if links.get(quality) != url:
+                links[quality] = url
+                links_changed = True
+        first_seen = _as_utc((doc or {}).get("first_seen")) or now
+        posted = bool((doc or {}).get("posted"))
+        messages = list((doc or {}).get("messages") or [])
+        text, download_url = _subsplease_message(title, links)
+
+        if posted and links_changed and messages:
+            markup = InlineKeyboardMarkup([[InlineKeyboardButton("Download", url=download_url)]])
+            await _edit_subsplease_messages(messages, text, markup)
+        elif not posted and (
+            len(links) >= _SUBSPLEASE_QUALITIES or now - first_seen >= _SUBSPLEASE_PARTIAL_GRACE
+        ):
+            sent_ids = await _broadcast_text_feed(
+                SUBSPLEASE_GROUPS, [(text, download_url)], "Download", "SUBSPLEASE"
+            )
+            messages = [[chat_id, ids[0]] for chat_id, ids in sent_ids.items() if ids]
+            posted = True
+
+        if doc is None or links_changed or posted != bool(doc.get("posted")):
+            await SUBSPLEASE_RELEASES_COLL.replace_one(
+                {"_id": title},
+                {
+                    "_id": title,
+                    "links": links,
+                    "published": entry["published"],
+                    "first_seen": first_seen,
+                    "posted": posted,
+                    "messages": messages,
+                },
+                upsert=True,
+            )
+            tracked[title] = {"_id": title, "published": entry["published"]}
+
+    # Keep only the newest releases; older ones can no longer change.
+    by_age = sorted(
+        tracked.values(),
+        key=lambda d: _as_utc(d.get("published")) or now,
+        reverse=True,
+    )
+    for stale in by_age[_SUBSPLEASE_TRACKED_RELEASES:]:
+        await SUBSPLEASE_RELEASES_COLL.delete_one({"_id": stale["_id"]})
 
 
 async def _collect_livechart_headlines(

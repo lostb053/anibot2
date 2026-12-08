@@ -64,3 +64,14 @@ python -m anibot
 python -W error -m compileall -q anibot tests
 python -W error -m unittest discover -s tests -v
 ```
+
+## Credits
+
+- **[lostb053](https://github.com/lostb053)** — Author and maintainer ([Ani-Info](https://github.com/lostb053/Ani-Info))
+- **Antigravity (Google Deepmind)** — Python 3.15 / Kurigram modernization, refactoring, and built-in OAuth server
+- **Userge-X / @deleteduser420 & Phyco-Ninja** — Original plugin inspirations
+- **APIs & Libraries** — [Kurigram](https://github.com/KurimuzonAkuma/kurigram), [AniList](https://anilist.co), [trace.moe](https://trace.moe), [SauceNAO](https://saucenao.com), [Chiaki](https://chiaki.vercel.app), [Jikan](https://jikan.moe), [AnimeChan](https://animechan.io), [AnimeFillerList](https://www.animefillerlist.com)
+
+## License
+
+Licensed under the [MIT License](LICENSE) — free to use, modify, and distribute, provided the copyright and license notices are preserved.

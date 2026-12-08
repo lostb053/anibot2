@@ -138,6 +138,7 @@ ANIME_TEMPLATE = """{name}
 
 🎬 {trailer_link}
 📖 <a href="{synopsis_url}">Synopsis</a>
+📺 <a href="https://t.me/{bot_username}?start=watchlinks_{media_id}">Where to watch</a>
 📖 <a href="{site_url}">Official Site</a>
 <a href="https://t.me/{bot_username}?start=anirec_{media_id}">Recommendations</a>
 
@@ -747,6 +748,59 @@ query {
     MediaTagCollection {
         name
         isAdult
+    }
+}
+"""
+
+WATCH_LINKS_QUERY = """
+query ($id: Int) {
+    Media (id: $id) {
+        id
+        title {
+            romaji
+            english
+        }
+        siteUrl
+        externalLinks {
+            site
+            url
+            type
+            language
+            isDisabled
+        }
+    }
+}
+"""
+
+BIRTHDAY_CHARACTERS_QUERY = """
+query {
+    Page (page: 1, perPage: 25) {
+        characters (isBirthday: true, sort: FAVOURITES_DESC) {
+            id
+            name {
+                full
+            }
+            favourites
+            media (perPage: 1, sort: POPULARITY_DESC) {
+                nodes {
+                    title {
+                        romaji
+                        english
+                    }
+                    isAdult
+                }
+            }
+        }
+    }
+}
+"""
+
+SCORE_MUTATION = """
+mutation ($id: Int, $scoreRaw: Int) {
+    SaveMediaListEntry (mediaId: $id, scoreRaw: $scoreRaw) {
+        id
+        status
+        score (format: POINT_10_DECIMAL)
     }
 }
 """
@@ -2793,3 +2847,104 @@ async def get_staff(query: str | int, page: int = 1) -> dict[str, Any] | None:
         "char_text": f"<b>Characters Voiced by {html.escape(full_name)}:</b>\n\n{char_text}",
         "page_info": page_data.get("pageInfo") or {},
     }
+
+
+async def get_watch_links(id_: int | str) -> str:
+    """List official streaming sites AniList records for an anime (HTML)."""
+    media_id = _safe_int(id_)
+    if media_id is None:
+        return "Invalid anime ID."
+    response = await _query_anilist(WATCH_LINKS_QUERY, {"id": media_id}, auth=False)
+    media_data = (response.get("data") or {}).get("Media")
+    if not isinstance(media_data, dict):
+        # AniList answers a missing id with a "Not Found." error, so only other errors are failures.
+        error = _extract_error_message(response)
+        if error and "not found" not in error.lower():
+            return f"Couldn't load streaming links: {html.escape(error)}"
+        return "Anime not found."
+    title = html.escape(_pick_title(media_data.get("title"), prefer_english=True))
+    site_url = media_data.get("siteUrl") or f"https://anilist.co/anime/{media_id}"
+
+    lines: list[str] = []
+    seen_urls: set[str] = set()
+    for link in media_data.get("externalLinks") or []:
+        if not isinstance(link, dict) or link.get("type") != "STREAMING" or link.get("isDisabled"):
+            continue
+        url = link.get("url")
+        if not url or url in seen_urls:
+            continue
+        seen_urls.add(url)
+        language = f" ({html.escape(link['language'])})" if link.get("language") else ""
+        site = html.escape(link.get("site") or "Link")
+        lines.append(f'• <a href="{html.escape(url, quote=True)}">{site}</a>{language}')
+
+    if not lines:
+        return (
+            f"No official streaming links are listed on AniList for <b>{title}</b>.\n"
+            f'<a href="{html.escape(site_url, quote=True)}">AniList page</a>'
+        )
+    return f"<b>Where to watch {title}</b>\n\n" + "\n".join(lines)
+
+
+async def get_birthday_characters(sfw: bool = False) -> str:
+    """Most-favourited characters whose birthday is today on AniList (HTML)."""
+    response = await _query_anilist(BIRTHDAY_CHARACTERS_QUERY, {}, auth=False)
+    page = (response.get("data") or {}).get("Page")
+    error = _extract_error_message(response)
+    if error and not isinstance(page, dict):
+        return f"Couldn't load today's birthdays: {html.escape(error)}"
+    characters = (page or {}).get("characters") or []
+    bot_user = _bot_username()
+    lines: list[str] = []
+    for char in characters:
+        if not isinstance(char, dict) or not char.get("id"):
+            continue
+        nodes = ((char.get("media") or {}).get("nodes")) or []
+        top_media = nodes[0] if nodes and isinstance(nodes[0], dict) else {}
+        if sfw and top_media.get("isAdult"):
+            continue
+        name = html.escape((char.get("name") or {}).get("full") or "Unknown")
+        char_url = (
+            f"https://t.me/{bot_user}?start=char_{char['id']}"
+            if bot_user
+            else f"https://anilist.co/character/{char['id']}"
+        )
+        show = _pick_title(top_media.get("title"), prefer_english=True) if top_media else ""
+        show_part = f" — <i>{html.escape(show)}</i>" if show else ""
+        favourites = char.get("favourites") or 0
+        lines.append(f'• <a href="{html.escape(char_url, quote=True)}">{name}</a>{show_part} (❤ {favourites:,})')
+    if not lines:
+        return "No character birthdays found for today."
+    return "🎂 <b>Characters born today</b>\n\n" + "\n".join(lines)
+
+
+async def set_media_score(
+    media_id: int,
+    media_type: str,
+    score_out_of_10: float,
+    user: int,
+) -> dict[str, Any] | None:
+    """Set the user's score (0-10, 0 clears it) on an entry already in their list.
+
+    Uses scoreRaw (0-100) so it works whatever score format the user picked on AniList.
+    Returns the progress info dict plus "score", with "not_in_list" set when the entry
+    is missing from the user's list, or None when AniList rejects the request.
+    """
+    info = await get_media_progress(media_id, media_type, user)
+    if not info:
+        return None
+    if not info.get("status"):
+        info["not_in_list"] = True
+        return info
+    score_raw = round(max(0.0, min(10.0, float(score_out_of_10))) * 10)
+    response = await _query_anilist(
+        SCORE_MUTATION,
+        {"id": int(media_id), "scoreRaw": score_raw},
+        auth=True,
+        user=int(user),
+    )
+    saved = (response.get("data") or {}).get("SaveMediaListEntry")
+    if not isinstance(saved, dict):
+        return None
+    info["score"] = saved.get("score", score_raw / 10)
+    return info

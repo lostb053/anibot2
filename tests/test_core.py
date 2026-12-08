@@ -921,7 +921,124 @@ class TestMediaToImage(unittest.TestCase):
                 self.assertEqual(self._run(replied, **kwargs), expected)
 
 
+class TestNewAniListFeatures(unittest.TestCase):
+    def setUp(self):
+        from anibot.plugins import anilist
+        from anibot.utils import data_parser
+
+        self.dp = data_parser
+        self.anilist = anilist
+
+    def _query(self, payload):
+        return mock.patch.object(self.dp, "_query_anilist", mock.AsyncMock(return_value=payload))
+
+    def test_watch_links_lists_enabled_streaming_sites_once(self):
+        links = [
+            {"site": "Crunchyroll", "url": "https://cr/x", "type": "STREAMING", "language": "English"},
+            {"site": "Crunchyroll", "url": "https://cr/x", "type": "STREAMING"},
+            {"site": "Netflix", "url": "https://nf/x?a=1&b=2", "type": "STREAMING", "isDisabled": True},
+            {"site": "HIDIVE", "url": "https://hd/x", "type": "STREAMING"},
+            {"site": "Twitter", "url": "https://tw/x", "type": "SOCIAL"},
+        ]
+        payload = {"data": {"Media": {"id": 1, "title": {"romaji": "R", "english": "E & F"}, "externalLinks": links}}}
+        with self._query(payload):
+            text = _drive(self.dp.get_watch_links("1"))
+        self.assertEqual(
+            text,
+            "<b>Where to watch E &amp; F</b>\n\n"
+            '• <a href="https://cr/x">Crunchyroll</a> (English)\n'
+            '• <a href="https://hd/x">HIDIVE</a>',
+        )
+        payload["data"]["Media"]["externalLinks"] = links[4:]
+        with self._query(payload):
+            self.assertEqual(
+                _drive(self.dp.get_watch_links(1)),
+                "No official streaming links are listed on AniList for <b>E &amp; F</b>.\n"
+                '<a href="https://anilist.co/anime/1">AniList page</a>',
+            )
+        self.assertEqual(_drive(self.dp.get_watch_links("abc")), "Invalid anime ID.")
+
+    def test_birthdays_hide_adult_media_in_sfw_chats(self):
+        chars = [
+            {"id": 1, "name": {"full": "A"}, "favourites": 1234, "media": {"nodes": [{"title": {"romaji": "Show"}}]}},
+            {"id": 2, "name": {"full": "B"}, "favourites": 5, "media": {"nodes": [{"title": {"romaji": "H"}, "isAdult": True}]}},
+            {"id": 3, "name": {"full": "C"}, "media": {"nodes": []}},
+        ]
+        payload = {"data": {"Page": {"characters": chars}}}
+        with self._query(payload), mock.patch.object(self.dp, "_bot_username", return_value="bot"):
+            full = _drive(self.dp.get_birthday_characters())
+            sfw = _drive(self.dp.get_birthday_characters(sfw=True))
+        self.assertIn('<a href="https://t.me/bot?start=char_1">A</a> — <i>Show</i> (❤ 1,234)', full)
+        self.assertIn(">B</a>", full)
+        self.assertNotIn(">B</a>", sfw)
+        self.assertIn(">A</a> — <i>Show</i>", sfw)
+        self.assertIn(">C</a> (❤ 0)", sfw)
+
+    def test_feature_lookups_report_anilist_failures(self):
+        down = {"errors": [{"message": "AniList API is temporarily unreachable."}]}
+        missing = {"errors": [{"message": "Not Found.", "status": 404}], "data": {"Media": None}}
+        with self._query(down):
+            self.assertEqual(
+                _drive(self.dp.get_watch_links(1)),
+                "Couldn't load streaming links: AniList API is temporarily unreachable.",
+            )
+            self.assertEqual(
+                _drive(self.dp.get_birthday_characters()),
+                "Couldn't load today's birthdays: AniList API is temporarily unreachable.",
+            )
+        with self._query(missing):
+            self.assertEqual(_drive(self.dp.get_watch_links(1)), "Anime not found.")
+
+    def test_set_score_uses_raw_scale_and_requires_list_entry(self):
+        info = {"id": 9, "type": "ANIME", "title": "T", "total": 12, "progress": 3, "status": None}
+        progress = mock.AsyncMock(return_value=dict(info))
+        with mock.patch.object(self.dp, "get_media_progress", progress), self._query({}) as query:
+            result = _drive(self.dp.set_media_score(9, "ANIME", 8.5, 1))
+        self.assertTrue(result["not_in_list"])
+        query.assert_not_awaited()
+
+        progress.return_value = dict(info, status="CURRENT")
+        saved = {"data": {"SaveMediaListEntry": {"score": 8.5}}}
+        with mock.patch.object(self.dp, "get_media_progress", progress), self._query(saved) as query:
+            result = _drive(self.dp.set_media_score(9, "ANIME", 8.5, 1))
+        self.assertEqual(query.await_args.args[1], {"id": 9, "scoreRaw": 85})
+        self.assertEqual(result["score"], 8.5)
+        self.assertEqual(self.anilist._format_score_result(result), "Scored **T** `8.5/10`.")
+        self.assertIn("Cleared", self.anilist._format_score_result(dict(result, score=0)))
+
+    def test_parse_score(self):
+        parse = self.anilist._parse_score
+        self.assertEqual([parse(v) for v in ("0", "7", "8.5", "10")], [0, 7, 8.5, 10])
+        self.assertEqual([parse(v) for v in ("-1", "10.5", "8.25", "x")], [None] * 4)
+
+    def test_score_button_only_for_listed_entries(self):
+        from anibot.utils.helper import get_auth_btns
+
+        listed = [b.callback_data for b in get_auth_btns("ANIME", 5, [101, True, 9, False])]
+        unlisted = [b.callback_data for b in get_auth_btns("ANIME", 5, [101, False, "", False])]
+        self.assertIn("scoremenu_ANIME_101_5", listed)
+        self.assertFalse(any(d.startswith("scoremenu_") for d in unlisted))
+
+    def test_score_keypad_fits_callback_limit(self):
+        keypad = self.anilist._score_keypad("MANGA", 123456789, CHANNEL_ID)
+        data = _all_callback_data(keypad)
+        self.assertEqual(len(data), 12)
+        self.assertTrue(all(len(d.encode()) <= MAX_CALLBACK_BYTES for d in data))
+
+
 class TestTraceMoeFrames(unittest.TestCase):
+    def test_caption_links_anilist_id_to_bot_card(self):
+        from anibot.plugins import tracemoepy as tm
+
+        entry = {"anilist": {"id": 21, "title": {"romaji": "One Piece"}}, "similarity": 0.9, "episode": 5}
+        with mock.patch.object(tm, "BOT_NAME", "@bot"):
+            caption = tm._extract_entry_details(entry)[0]
+        self.assertIn("**Anilist ID:** [21](https://t.me/bot?start=anime_21)", caption)
+        with mock.patch.object(tm, "BOT_NAME", ""):
+            caption = tm._extract_entry_details(entry)[0]
+        self.assertIn("[21](https://anilist.co/anime/21)", caption)
+        self.assertIn("**Anilist ID:** `N/A`", tm._extract_entry_details({"filename": "x"})[0])
+
     def test_search_frames_retries_server_error_once(self):
         from anibot.plugins import tracemoepy as tm
 
@@ -1657,6 +1774,7 @@ class TestSourceHygiene(unittest.TestCase):
             "help_Anilist_123", "hlplist_123", "fill_abc123_0_123", "quoteref_123",
             "sauce_1_abc123_123", "tracech_1_abc123_123", "watch_5_0_123", "wol_abc123_123",
             "sched_2_123", "authok_abc123def456_123", "authno_abc123def456_123",
+            "scoremenu_ANIME_101_123", "scoreset_MANGA_101_7_123", "progclose_123",
         ]
         patterns = self._callback_patterns()
         self.assertGreater(len(patterns), 20)

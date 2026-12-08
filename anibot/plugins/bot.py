@@ -46,6 +46,7 @@ from ..utils.data_parser import (
     get_additional_info,
     get_anime,
     get_recommendations,
+    get_watch_links,
 )
 from ..utils.db import get_collection
 from ..utils.helper import (
@@ -125,6 +126,8 @@ CMD = [
     "archive",
     "staff",
     "progress",
+    "score",
+    "birthdays",
 ]
 
 _HELP_INTRO_TEXT = (
@@ -488,6 +491,14 @@ async def _handle_start_deeplink(
             else ""
         )
         await client.send_message(user_id, (cleaned[:4096] or "No character description found."))
+        return True
+
+    if prefix == "watchlinks" and len(parts) >= 2 and parts[1].isdigit():
+        await client.send_message(
+            user_id,
+            await get_watch_links(parts[1]),
+            link_preview_options=LinkPreviewOptions(is_disabled=True),
+        )
         return True
 
     if prefix == "anirec" and len(parts) >= 2 and parts[1].isdigit():

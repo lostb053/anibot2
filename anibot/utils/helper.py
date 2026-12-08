@@ -1044,6 +1044,13 @@ def get_auth_btns(
                     callback_data=_checked_cb(f"progmenu_{media}_{data[0]}_{user}"),
                 )
             )
+            if data[1] is True:  # AniList only scores entries already in the user's list
+                buttons.append(
+                    InlineKeyboardButton(
+                        text="Score",
+                        callback_data=_checked_cb(f"scoremenu_{media}_{data[0]}_{user}"),
+                    )
+                )
     return buttons
 
 

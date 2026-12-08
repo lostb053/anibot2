@@ -90,11 +90,21 @@ def _extract_entry_details(entry: dict) -> tuple[str, int | None, str | None, bo
 
     episode = entry.get("episode")
     episode_str = str(episode) if episode is not None else "?"
-    id_str = str(anilist_id) if anilist_id is not None else "N/A"
+    if anilist_id is None:
+        id_str = "`N/A`"
+    else:
+        # Deep link opens the bot's own anime card; fall back to AniList when BOT_NAME is unset.
+        bot_username = BOT_NAME.lstrip("@")
+        card_url = (
+            f"https://t.me/{bot_username}?start=anime_{anilist_id}"
+            if bot_username
+            else f"https://anilist.co/anime/{anilist_id}"
+        )
+        id_str = f"[{anilist_id}]({card_url})"
 
     caption = (
         f"**Title**: {title_line}\n"
-        f"**Anilist ID:** `{id_str}`\n"
+        f"**Anilist ID:** {id_str}\n"
         f"**Similarity**: `{similarity_str}`\n"
         f"**Episode**: `{episode_str}`"
     )

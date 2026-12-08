@@ -6,21 +6,68 @@
 [![Live Bot](https://img.shields.io/badge/Bot-%40klein__anibot-26A5E4?logo=telegram&logoColor=white)](https://t.me/klein_anibot)
 [![Codacy Badge](https://app.codacy.com/project/badge/Grade/2403bbb5cd3642918727e065b3d17544)](https://app.codacy.com/gh/lostb053/anibot2/dashboard?utm_source=gh&utm_medium=referral&utm_content=&utm_campaign=Badge_grade)
 
-Modern Telegram bot for anime, manga, characters, staff, seasonal archives, reverse scene/artwork search, and AniList account management.
+**AniList, inside Telegram.** Search anything, read everything, and manage your own list without ever leaving the chat.
+
+Anibot2 aims to be a near-complete AniList client for Telegram: anime, manga, characters, staff, studios, seasons, rankings, airing times and user profiles on one side, and your own AniList account (list status, progress, scores, favourites, stats, activity) on the other. On top of that it does reverse scene search, artwork source lookup, watch orders, filler guides, and anime news feeds for groups.
 
 Built on **Python 3.15+**, **Kurigram** (MTProto), **MongoDB** (`motor`), and **aiohttp** (with a built-in AniList OAuth callback server).
 
 Live bot: [@klein_anibot](https://t.me/klein_anibot)
 
+## Why use it
+
+- **Everything is one tap away.** Every card links onward: anime to its characters, relations, recommendations, synopsis and streaming sites; characters to their appearances and voice actors; staff to their credits and roles. You can explore AniList's graph without typing another command.
+- **Your list, right where you talk about anime.** Link your AniList account once and every search result gets buttons to favourite, set list status, update progress, and score it.
+- **Works everywhere.** Private chat, groups, forum topics, channels and inline mode (`@klein_anibot anime <query>` in any chat).
+- **Group-friendly.** Per-group 18+ filter, per-command disabling, forum-topic binding for alerts, and a choice of title styles.
+
 ## Features
 
-- **AniList Search & Info**: `/anime`, `/anilist`, `/manga`, `/character`, `/staff`, `/archive`, `/airing`, `/top`, `/browse`, `/user`, `/studio`, `/getgenres`, `/gettags`
-- **AniList Account & Tracking**: `/auth`, `/logout`, `/progress`, `/flex`, `/me`, `/activity`, `/favourites`, plus inline `Add to Favs`, `Add to List` / `Update in List`, and `Progress` buttons
-- **Telegram Inline Mode**: `@your_bot anime|manga|character|staff|flex|user <query>`
-- **Reverse Search**: `/reverse` (multi-frame `trace.moe` scene search for videos, GIFs, stickers, and images) and `/sauce` (SauceNAO artwork/manga search)
-- **Schedules, Watch Order & Fillers**: `/schedule`, `/watch`, `/fillers`, `/quote`
-- **Group & Forum Topics**: `/settings`, `/settopic`, `/disable`, `/enable`, `/disabled`
-- **Built-in OAuth Callback Server**: Serves `/` and `/anilist` on `0.0.0.0:${PORT:-5000}` inside the same process
+### Search and browse AniList
+- `/anime <name or id>`: full anime card with score, status, genres, tags, trailer, relations (prequel/sequel buttons), recommendations, and a **Where to watch** link that lists the official streaming sites AniList records.
+- `/anilist <name>`: browse several matches for a query.
+- `/manga`, `/character`, `/staff <name or id>`, `/studio <name>`: detailed cards. Staff cards show credits and voiced characters; character cards show appearances and voice actors.
+- `/archive [season] [year]`: everything from a season (e.g. `/archive spring 2020`).
+- `/airing <name>`: countdown to the next episode.
+- `/browse`: trending, upcoming, or currently airing anime.
+- `/top <genre or tag>`: top anime by genre or tag. `/getgenres` and `/gettags` list what's available.
+- `/birthdays`: the most-favourited characters whose birthday is today (adult titles hidden in SFW groups).
+- `/user <username>`: an AniList user's profile and stats.
+
+### Your AniList account
+- `/auth` links your account through AniList OAuth (with a confirm step), and `/logout` unlinks it. In a channel, `/connect` lets the channel act as your account.
+- Linked accounts get **Favourite**, **List status**, **Progress** and **Score** buttons on search results.
+- `/progress <anime|manga> <id> <num>`: set episodes watched or chapters read.
+- `/score <anime|manga> <id> <0-10>`: set your score (works with any AniList score format; `0` clears it).
+- `/flex`: your AniList stats card. `/me` or `/activity`: recent activity. `/favourites`: your favourites.
+
+### Inline mode
+Type `@klein_anibot anime|manga|character|staff|flex|user <query>` in any chat to search and share cards without adding the bot.
+
+### Reverse search
+- `/reverse`: reply to a screenshot, GIF, sticker or video to find the anime and episode via trace.moe. Videos are sampled at several frames, and the result links straight to the bot's anime card.
+- `/sauce`: reply to an image to find artwork or manga sources via SauceNAO.
+
+### Watching guides
+- `/schedule`: what airs on each weekday.
+- `/watch <anime>`: watch order for a franchise.
+- `/fillers <anime>`: canon and filler episode lists.
+- `/quote`: a random anime quote.
+
+### News feeds and alerts for groups
+Turn these on from `/settings` in a group:
+- **Airing notifications** when new episodes air.
+- **Crunchyroll news**.
+- **Headlines** from LiveChart.me and MyAnimeList news.
+
+`/settopic` sends alerts to a specific forum topic (`/settopic clear` resets it).
+
+### Group controls
+- `/settings`: 18+ filter, feed toggles, and title style.
+- `/disable <cmd...>`, `/enable <cmd...>`, `/disabled`: manage commands per group.
+
+### Built-in OAuth callback server
+Serves `/` and `/anilist` on `0.0.0.0:${PORT:-5000}` inside the same process, so no separate web service is needed for AniList login.
 
 ## Quick Start (Docker)
 

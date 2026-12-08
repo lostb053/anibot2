@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import os
+import secrets
 from datetime import datetime, timezone
 from aiohttp import web
 from pyrogram import idle
@@ -46,16 +47,18 @@ async def _oauth_anilist(request: web.Request) -> web.Response:
             text="This login link has expired or was already used. Send /auth to the bot again.",
             status=400,
         )
-    inserted = await AUTH_USERS.insert_one(
+    link_token = secrets.token_urlsafe(24)
+    await AUTH_USERS.insert_one(
         {
             "code": code,
             "id": "pending",
             "owner": owner_id,
+            "link_token": link_token,
             "created_at": datetime.now(timezone.utc),
         }
     )
     raise web.HTTPFound(
-        f"https://telegram.me/{bot_username}?start=code_{inserted.inserted_id}"
+        f"https://telegram.me/{bot_username}?start=code_{link_token}"
     )
 
 

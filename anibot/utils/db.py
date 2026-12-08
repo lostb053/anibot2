@@ -38,6 +38,7 @@ async def init_db() -> None:
         logger.warning("Could not ensure TTL index on OAUTH_STATES: %s", exc)
     try:
         await _DATABASE["AUTH_USERS"].create_index("id")
+        await _DATABASE["AUTH_USERS"].create_index("link_token", sparse=True)
     except PyMongoError as exc:
         logger.warning("Could not ensure index on AUTH_USERS.id: %s", exc)
 

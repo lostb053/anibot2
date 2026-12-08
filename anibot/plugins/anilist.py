@@ -1011,7 +1011,16 @@ async def code_cmd(code: str, message: Message):
     """Exchange an AniList OAuth authorization `code` for a bearer access token."""
     if not message.from_user:
         return
-    user_id = message.from_user.id
+    clean_code = code.strip()
+    try:
+        await _exchange_oauth_code(clean_code, message.from_user.id, message)
+    finally:
+        # OAuth codes are single-use: always drop the pending callback record.
+        await AUTH_USERS.find_one_and_delete({"code": clean_code, "id": "pending"})
+
+
+async def _exchange_oauth_code(clean_code: str, user_id: int, message: Message) -> None:
+    """Swap an AniList authorization code for a token and store it for user_id."""
     if await _is_user_authorized(user_id):
         await message.reply_text(
             "You have already authorized yourself\n"
@@ -1019,7 +1028,6 @@ async def code_cmd(code: str, message: Message):
         )
         return
 
-    clean_code = code.strip()
     headers = {
         "Content-Type": "application/json",
         "Accept": "application/json",
@@ -1052,8 +1060,6 @@ async def code_cmd(code: str, message: Message):
             "Please retry authorization process!!!\n"
             "Something unexpected happened"
         )
-    # OAuth codes are single-use: always drop the pending callback record.
-    await AUTH_USERS.find_one_and_delete({"code": clean_code, "id": "pending"})
 
 
 _ACTIVITY_FLT = _command_filter("me", "activity")

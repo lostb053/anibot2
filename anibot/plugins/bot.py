@@ -4,13 +4,12 @@ import asyncio
 from contextlib import suppress
 import html
 import io
+import re
 import sys
 import time
 import traceback
 
 import aiohttp
-from bson.errors import InvalidId
-from bson.objectid import ObjectId
 from natsort import natsorted
 from pyrogram import Client, filters
 from pyrogram.enums import ChatMemberStatus, ChatType, ParseMode
@@ -74,6 +73,9 @@ TOPIC_GROUPS = get_collection("TOPIC_GROUPS")
 MAL_HEADLINES_GROUPS = get_collection("MAL_HEADLINES_GROUPS")
 SUBSPLEASE_GROUPS = get_collection("SUBSPLEASE_GROUPS")
 CONNECTED_CHANNELS = get_collection("CONNECTED_CHANNELS")
+
+# Random, URL-safe token issued by the OAuth callback server (secrets.token_urlsafe).
+_LOGIN_LINK_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{20,64}$")
 
 CHAT_OWNER = ChatMemberStatus.OWNER
 MEMBER = ChatMemberStatus.MEMBER
@@ -397,13 +399,11 @@ async def _handle_start_deeplink(
         return True
 
     if payload.startswith("code_"):
-        token_id = payload.split("_", 1)[1]
-        try:
-            obj_id = ObjectId(token_id)
-        except InvalidId:
+        link_token = payload.split("_", 1)[1]
+        if not _LOGIN_LINK_TOKEN_RE.fullmatch(link_token):
             await message.reply_text("Invalid authorization link. Please retry /auth.")
             return True
-        auth_doc = await AUTH_USERS.find_one({"_id": obj_id})
+        auth_doc = await AUTH_USERS.find_one({"link_token": link_token, "id": "pending"})
         if not auth_doc or not auth_doc.get("code"):
             await message.reply_text(
                 "Authorization link expired or already used. Please retry /auth."

@@ -640,6 +640,74 @@ class TestOAuthState(unittest.TestCase):
         self.assertEqual(response.status, 400)
         auth_users.insert_one.assert_not_awaited()
 
+    @async_test
+    async def test_callback_server_stores_owner_and_random_link_token(self):
+        import anibot.__main__ as entry
+        from aiohttp import web
+
+        request = mock.MagicMock()
+        request.query = {"code": "abc", "state": "good"}
+        with mock.patch.object(entry, "BOT_NAME", "@testbot"), \
+                mock.patch.object(entry, "consume_oauth_state", mock.AsyncMock(return_value=4242)), \
+                mock.patch.object(entry, "AUTH_USERS") as auth_users:
+            auth_users.insert_one = mock.AsyncMock()
+            with self.assertRaises(web.HTTPFound) as redirect:
+                await entry._oauth_anilist(request)
+        doc = auth_users.insert_one.await_args.args[0]
+        self.assertEqual((doc["code"], doc["id"], doc["owner"]), ("abc", "pending", 4242))
+        self.assertGreaterEqual(len(doc["link_token"]), 32)
+        self.assertEqual(
+            redirect.exception.location,
+            f"https://telegram.me/testbot?start=code_{doc['link_token']}",
+        )
+
+
+class TestOAuthCodeExchange(unittest.TestCase):
+    def setUp(self):
+        from anibot.plugins import anilist
+
+        self.anilist = anilist
+        self.message = mock.MagicMock()
+        self.message.from_user.id = 4242
+        self.message.reply_text = mock.AsyncMock()
+
+    @async_test
+    async def test_already_authorized_still_consumes_pending_code(self):
+        with mock.patch.object(self.anilist, "_is_user_authorized", mock.AsyncMock(return_value=True)), \
+                mock.patch.object(self.anilist, "AUTH_USERS") as auth_users:
+            auth_users.find_one_and_delete = mock.AsyncMock()
+            await self.anilist.code_cmd(" abc ", self.message)
+        self.assertIn("already authorized", self.message.reply_text.await_args.args[0])
+        auth_users.find_one_and_delete.assert_awaited_once_with({"code": "abc", "id": "pending"})
+
+    @async_test
+    async def test_timeout_shows_retry_and_consumes_pending_code(self):
+        import asyncio
+
+        session = mock.MagicMock()
+        session.post.side_effect = asyncio.TimeoutError
+        with mock.patch.object(self.anilist, "_is_user_authorized", mock.AsyncMock(return_value=False)), \
+                mock.patch.object(self.anilist, "get_session", mock.AsyncMock(return_value=session)), \
+                mock.patch.object(self.anilist, "AUTH_USERS") as auth_users:
+            auth_users.find_one_and_delete = mock.AsyncMock()
+            auth_users.insert_one = mock.AsyncMock()
+            await self.anilist.code_cmd("abc", self.message)
+        self.assertIn("retry", self.message.reply_text.await_args.args[0])
+        auth_users.insert_one.assert_not_awaited()
+        auth_users.find_one_and_delete.assert_awaited_once_with({"code": "abc", "id": "pending"})
+
+    def test_cover_urls_not_queued_without_user_session(self):
+        url = "https://img.anili.st/media/1"
+        self.anilist.PIC_LS.clear()
+        with mock.patch.object(self.anilist, "has_user", False):
+            self.anilist._track_pic_url(url)
+        self.assertEqual(self.anilist.PIC_LS, [])
+        with mock.patch.object(self.anilist, "has_user", True):
+            self.anilist._track_pic_url(url)
+            self.anilist._track_pic_url(url)
+        self.assertEqual(self.anilist.PIC_LS, [url])
+        self.anilist.PIC_LS.clear()
+
 
 class TestTraceMoeFrames(unittest.TestCase):
     def test_frame_timestamps_scale_with_duration(self):

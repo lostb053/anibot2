@@ -4,13 +4,13 @@ import asyncio
 from contextlib import suppress
 import html
 import io
+import re
 import sys
 import time
 import traceback
+from datetime import datetime, timezone
 
 import aiohttp
-from bson.errors import InvalidId
-from bson.objectid import ObjectId
 from natsort import natsorted
 from pyrogram import Client, filters
 from pyrogram.enums import ChatMemberStatus, ChatType, ParseMode
@@ -72,8 +72,24 @@ CRUNCHY_GROUPS = get_collection("CRUNCHY_GROUPS")
 HEADLINES_GROUPS = get_collection("HEADLINES_GROUPS")
 TOPIC_GROUPS = get_collection("TOPIC_GROUPS")
 MAL_HEADLINES_GROUPS = get_collection("MAL_HEADLINES_GROUPS")
-SUBSPLEASE_GROUPS = get_collection("SUBSPLEASE_GROUPS")
 CONNECTED_CHANNELS = get_collection("CONNECTED_CHANNELS")
+
+# Random, URL-safe token issued by the OAuth callback server (secrets.token_urlsafe).
+_LOGIN_LINK_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{20,64}$")
+
+_LOGIN_LINK_TTL_SECONDS = 600
+
+
+def _is_stale_login(auth_doc: dict) -> bool:
+    """Return True if a pending login record is older than the link lifetime."""
+    created_at = auth_doc.get("created_at")
+    if not isinstance(created_at, datetime):
+        return True
+    if created_at.tzinfo is None:  # PyMongo returns naive UTC datetimes by default
+        created_at = created_at.replace(tzinfo=timezone.utc)
+    age_seconds = (datetime.now(timezone.utc) - created_at).total_seconds()
+    return age_seconds > _LOGIN_LINK_TTL_SECONDS
+
 
 CHAT_OWNER = ChatMemberStatus.OWNER
 MEMBER = ChatMemberStatus.MEMBER
@@ -305,7 +321,6 @@ async def db_cleanup(client: Client, message: Message):
                 await AIRING_GROUPS.delete_one({"_id": group_id})
                 await HEADLINES_GROUPS.delete_one({"_id": group_id})
                 await MAL_HEADLINES_GROUPS.delete_one({"_id": group_id})
-                await SUBSPLEASE_GROUPS.delete_one({"_id": group_id})
                 await CRUNCHY_GROUPS.delete_one({"_id": group_id})
                 await TOPIC_GROUPS.delete_one({"_id": group_id})
                 break
@@ -397,16 +412,20 @@ async def _handle_start_deeplink(
         return True
 
     if payload.startswith("code_"):
-        token_id = payload.split("_", 1)[1]
-        try:
-            obj_id = ObjectId(token_id)
-        except InvalidId:
+        link_token = payload.split("_", 1)[1]
+        if not _LOGIN_LINK_TOKEN_RE.fullmatch(link_token):
             await message.reply_text("Invalid authorization link. Please retry /auth.")
             return True
-        auth_doc = await AUTH_USERS.find_one({"_id": obj_id})
-        if not auth_doc or not auth_doc.get("code"):
+        auth_doc = await AUTH_USERS.find_one({"link_token": link_token, "id": "pending"})
+        if not auth_doc or not auth_doc.get("code") or _is_stale_login(auth_doc):
             await message.reply_text(
                 "Authorization link expired or already used. Please retry /auth."
+            )
+            return True
+        if auth_doc.get("owner") != user_id:
+            await message.reply_text(
+                "This login link was started from a different Telegram account.\n"
+                "Send /auth here to link your own AniList account."
             )
             return True
         await code_cmd(auth_doc["code"], message)
@@ -746,7 +765,6 @@ async def stats_(client: Client, message: Message):
         sfw_groups_count,
         lc_headlines_count,
         mal_headlines_count,
-        subsplease_count,
         airing_count,
         crunchyroll_count,
     ) = await asyncio.gather(
@@ -756,7 +774,6 @@ async def stats_(client: Client, message: Message):
         SFW_GROUPS.estimated_document_count(),
         HEADLINES_GROUPS.estimated_document_count(),
         MAL_HEADLINES_GROUPS.estimated_document_count(),
-        SUBSPLEASE_GROUPS.estimated_document_count(),
         AIRING_GROUPS.estimated_document_count(),
         CRUNCHY_GROUPS.estimated_document_count(),
     )
@@ -785,7 +802,6 @@ async def stats_(client: Client, message: Message):
             f"**Groups:** {groups_count}\n"
             f"**Airing Groups:** {airing_count}\n"
             f"**Crunchyroll Groups:** {crunchyroll_count}\n"
-            f"**Subsplease Groups:** {subsplease_count}\n"
             f"**LC Headline Groups:** {lc_headlines_count}\n"
             f"**MAL Headline Groups:** {mal_headlines_count}\n"
             f"**SFW Groups:** {sfw_groups_count}\n"

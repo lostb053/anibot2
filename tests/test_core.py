@@ -39,6 +39,7 @@ os.environ.setdefault("OWNER_ID", "12345")
 
 CHANNEL_ID = -1002147483647  # worst-case realistic owner token in callback_data
 MAX_CALLBACK_BYTES = 64
+FAKE_BEARER = "fake-anilist-bearer"  # dummy OAuth value used by the auth tests
 
 
 # ---------------------------------------------------------------------------
@@ -591,6 +592,282 @@ class TestHelperUtilities(unittest.TestCase):
 # ---------------------------------------------------------------------------
 
 
+class TestOAuthState(unittest.TestCase):
+    def setUp(self):
+        from anibot.utils import helper
+
+        self.helper = helper
+
+    @async_test
+    async def test_create_and_consume_once(self):
+        from datetime import datetime, timezone
+
+        store = {}
+
+        async def insert_one(doc):
+            store[doc["_id"]] = doc
+
+        async def find_one_and_delete(query):
+            return store.pop(query["_id"], None)
+
+        coll = mock.MagicMock(insert_one=insert_one, find_one_and_delete=find_one_and_delete)
+        with mock.patch.object(self.helper, "OAUTH_STATES", coll):
+            token = await self.helper.create_oauth_state(4242)
+            self.assertGreaterEqual(len(token), 32)
+            self.assertRegex(token, r"^[A-Za-z0-9_-]+$")  # safe in a URL without encoding
+            self.assertEqual(await self.helper.consume_oauth_state(token), 4242)
+            self.assertIsNone(await self.helper.consume_oauth_state(token))
+            self.assertIsNone(await self.helper.consume_oauth_state(""))
+
+            token = await self.helper.create_oauth_state(4242)
+            store[token]["created_at"] = datetime(2000, 1, 1, tzinfo=timezone.utc)
+            self.assertIsNone(await self.helper.consume_oauth_state(token))
+
+            token = await self.helper.create_oauth_state(4242)
+            store[token]["created_at"] = store[token]["created_at"].replace(tzinfo=None)
+            self.assertEqual(await self.helper.consume_oauth_state(token), 4242)
+
+    @async_test
+    async def test_callback_server_requires_valid_state(self):
+        import anibot.__main__ as entry
+
+        request = mock.MagicMock()
+        request.query = {"code": "abc", "state": "bogus"}
+        with mock.patch.object(entry, "BOT_NAME", "@testbot"), \
+                mock.patch.object(entry, "consume_oauth_state", mock.AsyncMock(return_value=None)), \
+                mock.patch.object(entry, "AUTH_USERS") as auth_users:
+            auth_users.insert_one = mock.AsyncMock()
+            response = await entry._oauth_anilist(request)
+        self.assertEqual(response.status, 400)
+        auth_users.insert_one.assert_not_awaited()
+
+    @async_test
+    async def test_callback_server_stores_owner_and_random_link_token(self):
+        from aiohttp import web
+
+        import anibot.__main__ as entry
+
+        request = mock.MagicMock()
+        request.query = {"code": "abc", "state": "good"}
+        with mock.patch.object(entry, "BOT_NAME", "@testbot"), \
+                mock.patch.object(entry, "consume_oauth_state", mock.AsyncMock(return_value=4242)), \
+                mock.patch.object(entry, "AUTH_USERS") as auth_users:
+            auth_users.insert_one = mock.AsyncMock()
+            with self.assertRaises(web.HTTPFound) as redirect:
+                await entry._oauth_anilist(request)
+        doc = auth_users.insert_one.await_args.args[0]
+        self.assertEqual((doc["code"], doc["id"], doc["owner"]), ("abc", "pending", 4242))
+        self.assertGreaterEqual(len(doc["link_token"]), 32)
+        self.assertEqual(
+            redirect.exception.location,
+            f"https://telegram.me/testbot?start=code_{doc['link_token']}",
+        )
+
+
+class TestOAuthCodeExchange(unittest.TestCase):
+    def setUp(self):
+        from anibot.plugins import anilist
+
+        self.anilist = anilist
+        self.message = mock.MagicMock()
+        self.message.from_user.id = 4242
+        self.message.reply_text = mock.AsyncMock()
+
+    @async_test
+    async def test_already_authorized_still_consumes_pending_code(self):
+        with mock.patch.object(self.anilist, "_is_user_authorized", mock.AsyncMock(return_value=True)), \
+                mock.patch.object(self.anilist, "AUTH_USERS") as auth_users:
+            auth_users.find_one_and_delete = mock.AsyncMock()
+            await self.anilist.code_cmd(" abc ", self.message)
+        self.assertIn("/logout first", self.message.reply_text.await_args.args[0])
+        auth_users.find_one_and_delete.assert_awaited_once_with({"code": "abc", "id": "pending"})
+
+    @async_test
+    async def test_timeout_shows_retry_and_consumes_pending_code(self):
+        import asyncio
+
+        session = mock.MagicMock()
+        session.post.side_effect = asyncio.TimeoutError
+        with mock.patch.object(self.anilist, "_is_user_authorized", mock.AsyncMock(return_value=False)), \
+                mock.patch.object(self.anilist, "get_session", mock.AsyncMock(return_value=session)), \
+                mock.patch.object(self.anilist, "AUTH_USERS") as auth_users:
+            auth_users.find_one_and_delete = mock.AsyncMock()
+            auth_users.insert_one = mock.AsyncMock()
+            await self.anilist.code_cmd("abc", self.message)
+        self.assertIn("retry", self.message.reply_text.await_args.args[0])
+        auth_users.insert_one.assert_not_awaited()
+        auth_users.find_one_and_delete.assert_awaited_once_with({"code": "abc", "id": "pending"})
+
+    @async_test
+    async def test_successful_exchange_asks_for_confirmation_first(self):
+        response = mock.MagicMock()
+        response.json = mock.AsyncMock(return_value={"access_token": FAKE_BEARER})
+        ctx = mock.MagicMock()
+        ctx.__aenter__ = mock.AsyncMock(return_value=response)
+        ctx.__aexit__ = mock.AsyncMock(return_value=False)
+        session = mock.MagicMock()
+        session.post.return_value = ctx
+        profile = {"name": "SomeUser", "siteUrl": "https://anilist.co/user/SomeUser"}
+        with mock.patch.object(self.anilist, "_is_user_authorized", mock.AsyncMock(return_value=False)), \
+                mock.patch.object(self.anilist, "get_session", mock.AsyncMock(return_value=session)), \
+                mock.patch.object(self.anilist, "_fetch_viewer_profile", mock.AsyncMock(return_value=profile)), \
+                mock.patch.object(self.anilist, "OAUTH_PENDING_LINKS") as pending, \
+                mock.patch.object(self.anilist, "AUTH_USERS") as auth_users:
+            pending.insert_one = mock.AsyncMock()
+            auth_users.find_one_and_delete = mock.AsyncMock()
+            auth_users.update_one = mock.AsyncMock()
+            await self.anilist.code_cmd("abc", self.message)
+        auth_users.update_one.assert_not_awaited()
+        doc = pending.insert_one.await_args.args[0]
+        self.assertEqual((doc["user"], doc["token"], doc["name"]), (4242, FAKE_BEARER, "SomeUser"))
+        reply = self.message.reply_text.await_args
+        self.assertIn("SomeUser", reply.args[0])
+        buttons = reply.kwargs["reply_markup"].inline_keyboard[0]
+        self.assertEqual(
+            [b.callback_data for b in buttons],
+            [f"authok_{doc['_id']}_4242", f"authno_{doc['_id']}_4242"],
+        )
+
+    def _confirm_cq(self, data):
+        cq = mock.MagicMock()
+        cq.data = data
+        cq.from_user.id = 4242
+        cq.answer = mock.AsyncMock()
+        cq.edit_message_text = mock.AsyncMock()
+        return cq
+
+    @async_test
+    async def test_confirm_button_saves_token(self):
+        doc = {"_id": "k1", "user": 4242, "token": FAKE_BEARER, "name": "SomeUser", "created_at": _utcnow()}
+        cq = self._confirm_cq("authok_k1_4242")
+        with mock.patch.object(self.anilist, "OAUTH_PENDING_LINKS") as pending, \
+                mock.patch.object(self.anilist, "AUTH_USERS") as auth_users:
+            pending.find_one_and_delete = mock.AsyncMock(return_value=doc)
+            auth_users.find_one = mock.AsyncMock(return_value=None)
+            auth_users.update_one = mock.AsyncMock()
+            await self.anilist.auth_confirm_btn.__wrapped__(None, cq)
+        pending.find_one_and_delete.assert_awaited_once_with({"_id": "k1", "user": 4242})
+        auth_users.update_one.assert_awaited_once_with(
+            {"id": 4242}, {"$set": {"token": FAKE_BEARER}}, upsert=True
+        )
+        self.assertIn("SomeUser", cq.edit_message_text.await_args.args[0])
+
+    @async_test
+    async def test_cancel_or_stale_button_saves_nothing(self):
+        from datetime import timedelta
+
+        fresh = {"_id": "k1", "user": 4242, "token": FAKE_BEARER, "name": "X", "created_at": _utcnow()}
+        stale = dict(fresh, created_at=_utcnow() - timedelta(minutes=11))
+        for data, doc, expected in (
+            ("authno_k1_4242", fresh, "Cancelled"),
+            ("authok_k1_4242", stale, "expired"),
+            ("authok_k1_4242", None, "expired"),
+        ):
+            cq = self._confirm_cq(data)
+            with self.subTest(data=data, doc=bool(doc)), \
+                    mock.patch.object(self.anilist, "OAUTH_PENDING_LINKS") as pending, \
+                    mock.patch.object(self.anilist, "AUTH_USERS") as auth_users:
+                pending.find_one_and_delete = mock.AsyncMock(return_value=doc)
+                auth_users.update_one = mock.AsyncMock()
+                await self.anilist.auth_confirm_btn.__wrapped__(None, cq)
+                auth_users.update_one.assert_not_awaited()
+                self.assertIn(expected, cq.edit_message_text.await_args.args[0])
+
+    @async_test
+    async def test_confirm_refuses_when_already_linked(self):
+        doc = {"_id": "k1", "user": 4242, "token": FAKE_BEARER, "name": "Other", "created_at": _utcnow()}
+        cq = self._confirm_cq("authok_k1_4242")
+        with mock.patch.object(self.anilist, "OAUTH_PENDING_LINKS") as pending, \
+                mock.patch.object(self.anilist, "AUTH_USERS") as auth_users:
+            pending.find_one_and_delete = mock.AsyncMock(return_value=doc)
+            auth_users.find_one = mock.AsyncMock(return_value={"id": 4242, "token": FAKE_BEARER})
+            auth_users.update_one = mock.AsyncMock()
+            await self.anilist.auth_confirm_btn.__wrapped__(None, cq)
+        auth_users.update_one.assert_not_awaited()
+        self.assertIn("/logout first", cq.edit_message_text.await_args.args[0])
+
+    @async_test
+    async def test_auth_cmd_refuses_when_already_linked(self):
+        for chat_id in (4242, -100123):  # private chat and group
+            self.message.reset_mock()
+            self.message.chat.id = chat_id
+            with self.subTest(chat_id=chat_id), \
+                    mock.patch.object(self.anilist, "_is_user_authorized", mock.AsyncMock(return_value=True)), \
+                    mock.patch.object(self.anilist, "create_oauth_state", mock.AsyncMock()) as create_state:
+                await self.anilist.auth_link_cmd.__wrapped__(None, self.message)
+                create_state.assert_not_awaited()
+                self.assertEqual(
+                    self.message.reply_text.await_args.args[0],
+                    "Please /logout first to connect a different account with /auth",
+                )
+
+    @async_test
+    async def test_manual_code_rejects_callback_code_of_another_user(self):
+        self.message.text = "/code abc"
+        self.message.caption = None
+        with mock.patch.object(self.anilist, "AUTH_USERS") as auth_users, \
+                mock.patch.object(self.anilist, "code_cmd", mock.AsyncMock()) as code_cmd:
+            auth_users.find_one = mock.AsyncMock(return_value={"code": "abc", "id": "pending", "owner": 111})
+            await self.anilist.man_code_cmd.__wrapped__(None, self.message)
+            code_cmd.assert_not_awaited()
+            self.assertIn("different Telegram account", self.message.reply_text.await_args.args[0])
+
+            auth_users.find_one = mock.AsyncMock(return_value={"code": "abc", "id": "pending"})
+            await self.anilist.man_code_cmd.__wrapped__(None, self.message)
+            code_cmd.assert_not_awaited()  # pre-deploy record with no owner
+
+            auth_users.find_one = mock.AsyncMock(return_value={"code": "abc", "id": "pending", "owner": 4242})
+            await self.anilist.man_code_cmd.__wrapped__(None, self.message)
+            code_cmd.assert_awaited_once_with("abc", self.message)
+
+    def test_cover_urls_not_queued_without_user_session(self):
+        url = "https://img.anili.st/media/1"
+        self.anilist.PIC_LS.clear()
+        with mock.patch.object(self.anilist, "has_user", False):
+            self.anilist._track_pic_url(url)
+        self.assertEqual(self.anilist.PIC_LS, [])
+        with mock.patch.object(self.anilist, "has_user", True):
+            self.anilist._track_pic_url(url)
+            self.anilist._track_pic_url(url)
+        self.assertEqual(self.anilist.PIC_LS, [url])
+        self.anilist.PIC_LS.clear()
+
+
+class TestTraceMoeFrames(unittest.TestCase):
+    def test_frame_timestamps_scale_with_duration(self):
+        from anibot.plugins.tracemoepy import frame_timestamps
+
+        self.assertEqual(frame_timestamps(0.0), [0.0])
+        self.assertEqual(frame_timestamps(0.8), [0.4])
+        self.assertEqual(frame_timestamps(0.1), [0.05])  # midpoint, not clamped to 0
+        self.assertEqual(frame_timestamps(3.0), [0.0, 1.0, 2.0, 2.9])
+        self.assertEqual(frame_timestamps(1.0), [0.0, 0.33, 0.67, 0.9])
+        self.assertEqual(frame_timestamps(10.0), [0.0, 2.0, 4.0, 6.0, 8.0, 9.9])
+        self.assertEqual(len(frame_timestamps(5.0)), 4)
+        self.assertEqual(len(frame_timestamps(5.01)), 6)
+
+
+class TestInlineThrottle(unittest.TestCase):
+    def test_soft_limit_without_ban(self):
+        from anibot.utils import helper
+
+        user_id = 987654321
+        helper.INLINE_RATE_LIMITS.pop(user_id, None)
+        with mock.patch.object(helper, "monotonic", return_value=1000.0):
+            results = [helper.is_inline_throttled(user_id) for _ in range(helper._INLINE_MAX_QUERIES + 5)]
+        self.assertEqual(results.count(False), helper._INLINE_MAX_QUERIES)
+        self.assertTrue(all(results[helper._INLINE_MAX_QUERIES:]))
+        self.assertNotIn(user_id, helper.USER_RATE_LIMITS)
+        with mock.patch.object(helper, "monotonic", return_value=1000.0 + helper._INLINE_WINDOW_SECONDS + 1):
+            self.assertFalse(helper.is_inline_throttled(user_id))
+
+    def test_owner_never_throttled(self):
+        from anibot.utils import helper
+
+        owner = helper.OWNER[0]
+        self.assertFalse(any(helper.is_inline_throttled(owner) for _ in range(100)))
+
+
 class TestSauceNaoFormatting(unittest.TestCase):
     PAYLOAD = {
         "header": {"short_remaining": 4, "long_remaining": 95},
@@ -1043,6 +1320,12 @@ class TestGoogleTransNew(unittest.TestCase):
 # ---------------------------------------------------------------------------
 
 
+def _utcnow():
+    from datetime import datetime, timezone
+
+    return datetime.now(timezone.utc)
+
+
 class TestBotPlugin(unittest.TestCase):
     def setUp(self):
         from anibot.plugins import bot
@@ -1089,6 +1372,55 @@ class TestBotPlugin(unittest.TestCase):
         self.assertTrue(handled)
         self.message.reply_text.assert_awaited_once()
         self.assertIn("Invalid", self.message.reply_text.await_args.args[0])
+
+    @async_test
+    async def test_code_deeplink_rejects_other_telegram_account(self):
+        self.message.reply_text = mock.AsyncMock()
+        doc = {"code": "abc", "id": "pending", "owner": 111, "created_at": _utcnow()}
+        with mock.patch.object(self.bot.AUTH_USERS, "find_one", mock.AsyncMock(return_value=doc)), \
+                mock.patch.object(self.bot, "code_cmd", mock.AsyncMock()) as code_cmd:
+            handled = await self.bot._handle_start_deeplink(
+                self.client, self.message, 222, "code_507f1f77bcf86cd799439011"
+            )
+        self.assertTrue(handled)
+        code_cmd.assert_not_awaited()
+        self.assertIn("different Telegram account", self.message.reply_text.await_args.args[0])
+
+    @async_test
+    async def test_code_deeplink_accepts_owner(self):
+        doc = {"code": "abc", "id": "pending", "owner": 111, "created_at": _utcnow()}
+        with mock.patch.object(self.bot.AUTH_USERS, "find_one", mock.AsyncMock(return_value=doc)), \
+                mock.patch.object(self.bot, "code_cmd", mock.AsyncMock()) as code_cmd:
+            await self.bot._handle_start_deeplink(
+                self.client, self.message, 111, "code_507f1f77bcf86cd799439011"
+            )
+        code_cmd.assert_awaited_once_with("abc", self.message)
+
+    @async_test
+    async def test_code_deeplink_rejects_stale_pending_record(self):
+        from datetime import timedelta
+
+        self.message.reply_text = mock.AsyncMock()
+        doc = {"code": "abc", "id": "pending", "owner": 111,
+               "created_at": (_utcnow() - timedelta(minutes=11)).replace(tzinfo=None)}
+        with mock.patch.object(self.bot.AUTH_USERS, "find_one", mock.AsyncMock(return_value=doc)), \
+                mock.patch.object(self.bot, "code_cmd", mock.AsyncMock()) as code_cmd:
+            await self.bot._handle_start_deeplink(
+                self.client, self.message, 111, "code_507f1f77bcf86cd799439011"
+            )
+        code_cmd.assert_not_awaited()
+        self.assertIn("expired", self.message.reply_text.await_args.args[0])
+
+    @async_test
+    async def test_code_deeplink_rejects_legacy_doc_without_owner(self):
+        self.message.reply_text = mock.AsyncMock()
+        doc = {"code": "abc", "id": "pending", "created_at": _utcnow()}
+        with mock.patch.object(self.bot.AUTH_USERS, "find_one", mock.AsyncMock(return_value=doc)), \
+                mock.patch.object(self.bot, "code_cmd", mock.AsyncMock()) as code_cmd:
+            await self.bot._handle_start_deeplink(
+                self.client, self.message, 111, "code_507f1f77bcf86cd799439011"
+            )
+        code_cmd.assert_not_awaited()
 
     @async_test
     async def test_unknown_deeplink_not_handled(self):
@@ -1222,7 +1554,7 @@ class TestSourceHygiene(unittest.TestCase):
             "stf_char_abc123_1_123", "progmenu_ANIME_101_123", "prog_ANIME_101_5_123",
             "help_Anilist_123", "hlplist_123", "fill_abc123_0_123", "quoteref_123",
             "sauce_1_abc123_123", "tracech_1_abc123_123", "watch_5_0_123", "wol_abc123_123",
-            "sched_2_123",
+            "sched_2_123", "authok_abc123def456_123", "authno_abc123def456_123",
         ]
         patterns = self._callback_patterns()
         self.assertGreater(len(patterns), 20)
@@ -1230,6 +1562,29 @@ class TestSourceHygiene(unittest.TestCase):
             matches = [f"{f}:{ln} {p}" for f, ln, p in patterns if re.search(p, data)]
             with self.subTest(callback=data):
                 self.assertEqual(len(matches), 1, f"{data!r} matched {matches}")
+
+    def test_callback_patterns_are_anchored(self):
+        # Unanchored patterns can steal callbacks whose payload embeds user text
+        # (e.g. an /anilist query containing "sauce_").
+        for filename, lineno, pattern in self._callback_patterns():
+            with self.subTest(handler=f"{filename}:{lineno}"):
+                self.assertTrue(pattern.startswith("^"), pattern)
+
+    def test_handlers_do_not_shadow_imported_names(self):
+        # A handler named like an imported helper rebinds the module global, so later
+        # calls to the helper silently hit the decorated handler instead.
+        for path in sorted((PACKAGE_ROOT / "plugins").glob("*.py")):
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            imported = {
+                alias.asname or alias.name
+                for node in tree.body
+                if isinstance(node, ast.ImportFrom)
+                for alias in node.names
+            }
+            for node in tree.body:
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    with self.subTest(handler=f"{path.name}:{node.name}"):
+                        self.assertNotIn(node.name, imported)
 
 
 if __name__ == "__main__":

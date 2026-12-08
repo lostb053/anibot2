@@ -1,13 +1,12 @@
-"""Scheduled RSS feed poller and broadcaster for LiveChart, Crunchyroll, SubsPlease, and MAL."""
+"""Scheduled RSS feed poller and broadcaster for LiveChart, Crunchyroll, and MAL."""
 
 import asyncio
 from collections import defaultdict
 from io import BytesIO
 import logging
 import os
-import re
 from traceback import format_exc
-from urllib.parse import quote, urlparse
+from urllib.parse import urlparse
 
 import aiohttp
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
@@ -25,19 +24,16 @@ failed_pic = "https://telegra.ph/file/09733b49f3a9d5b147d21.png"
 
 LIVECHART_EPISODES_URL = "https://www.livechart.me/feeds/episodes"
 CRUNCHYROLL_RSS_URL = "https://cr-news-api-service.prd.crunchyrollsvc.com/v1/en-US/rss"
-SUBSPLEASE_RSS_URL = "https://subsplease.org/rss/?t"
 LIVECHART_HEADLINES_URL = "https://www.livechart.me/feeds/headlines"
 MAL_NEWS_RSS_URL = "https://myanimelist.net/rss/news.xml"
 
 AIRING_TITLE_COLL = get_collection("AIRING_TITLE")
 CRUNCHY_TITLE_COLL = get_collection("CRUNCHY_TITLE")
-SUBSPLEASE_TITLE_COLL = get_collection("SUBSPLEASE_TITLE")
 HEADLINES_TITLE_COLL = get_collection("HEADLINES_TITLE")
 MAL_HEADLINES_TITLE_COLL = get_collection("MAL_HEADLINES_TITLE")
 
 AIRING_GROUPS = get_collection("AIRING_GROUPS")
 CRUNCHY_GROUPS = get_collection("CRUNCHY_GROUPS")
-SUBSPLEASE_GROUPS = get_collection("SUBSPLEASE_GROUPS")
 HEADLINES_GROUPS = get_collection("HEADLINES_GROUPS")
 MAL_HEADLINES_GROUPS = get_collection("MAL_HEADLINES_GROUPS")
 TOPIC_GROUPS = get_collection("TOPIC_GROUPS")
@@ -162,6 +158,50 @@ async def _prune_dead_group(grps_coll, chat_id: int) -> None:
     await TOPIC_GROUPS.delete_one({"_id": chat_id})
 
 
+async def _send_text_to_group(
+    grps_coll, chat_id: int, text: str, markup: InlineKeyboardMarkup, log_tag: str
+) -> bool:
+    """Send one feed message to a group with FloodWait/topic retry.
+
+    Returns True when the chat is dead (it is then pruned from grps_coll).
+    """
+    thread_id = await _get_topic_id(chat_id)
+    for attempt in range(2):
+        try:
+            await anibot.send_message(
+                chat_id,
+                text,
+                reply_markup=markup,
+                message_thread_id=thread_id,
+            )
+            await asyncio.sleep(1.5)
+            return False
+        except FloodWait as flood_err:
+            wait_secs = getattr(flood_err, "value", 5) + 1
+            await asyncio.sleep(wait_secs)
+            if attempt == 1:
+                await clog(
+                    "ANIBOT",
+                    f"Group: {chat_id} FloodWait exceeded\n\n```{format_exc()}```",
+                    log_tag,
+                )
+        except Exception as exc:
+            if thread_id is not None and _is_stale_topic_error(exc) and attempt == 0:
+                await TOPIC_GROUPS.delete_one({"_id": chat_id})
+                thread_id = None
+                continue
+            if _is_dead_chat_error(exc):
+                await _prune_dead_group(grps_coll, chat_id)
+                return True
+            await clog(
+                "ANIBOT",
+                f"Group: {chat_id}\n\n```{format_exc()}```",
+                log_tag,
+            )
+            return False
+    return False
+
+
 async def _broadcast_text_feed(
     grps_coll, messages: list[tuple[str, str]], btn_label: str, log_tag: str
 ) -> None:
@@ -170,48 +210,12 @@ async def _broadcast_text_feed(
         return
     group_ids = [doc["_id"] async for doc in grps_coll.find()]
     for chat_id in group_ids:
-        thread_id = await _get_topic_id(chat_id)
-        chat_dead = False
         for text, link_url in messages:
-            if chat_dead:
-                break
             markup = InlineKeyboardMarkup(
                 [[InlineKeyboardButton(btn_label, url=link_url)]]
             )
-            for attempt in range(2):
-                try:
-                    await anibot.send_message(
-                        chat_id,
-                        text,
-                        reply_markup=markup,
-                        message_thread_id=thread_id,
-                    )
-                    await asyncio.sleep(1.5)
-                    break
-                except FloodWait as flood_err:
-                    wait_secs = getattr(flood_err, "value", 5) + 1
-                    await asyncio.sleep(wait_secs)
-                    if attempt == 1:
-                        await clog(
-                            "ANIBOT",
-                            f"Group: {chat_id} FloodWait exceeded\n\n```{format_exc()}```",
-                            log_tag,
-                        )
-                except Exception as exc:
-                    if thread_id is not None and _is_stale_topic_error(exc) and attempt == 0:
-                        await TOPIC_GROUPS.delete_one({"_id": chat_id})
-                        thread_id = None
-                        continue
-                    if _is_dead_chat_error(exc):
-                        await _prune_dead_group(grps_coll, chat_id)
-                        chat_dead = True
-                    else:
-                        await clog(
-                            "ANIBOT",
-                            f"Group: {chat_id}\n\n```{format_exc()}```",
-                            log_tag,
-                        )
-                    break
+            if await _send_text_to_group(grps_coll, chat_id, text, markup, log_tag):
+                break
 
 
 async def _send_photo_with_fallback(
@@ -459,59 +463,6 @@ async def _process_crunchyroll(crunchyroll_feed: BeautifulSoup | None) -> None:
         await _update_seed(CRUNCHY_TITLE_COLL, crunchyroll_feed)
 
 
-async def _process_subsplease(subsplease_feed: BeautifulSoup | None) -> None:
-    if not await _ensure_seed(SUBSPLEASE_TITLE_COLL, subsplease_feed, with_guid=False):
-        return
-    last_seen = await SUBSPLEASE_TITLE_COLL.find_one()
-    quality_map: dict[str, list[tuple[str, str]]] = defaultdict(list)
-    outgoing_msgs: list[tuple[str, str]] = []
-
-    try:
-        for item in subsplease_feed.find_all("item"):
-            title_tag = item.find("title")
-            link_tag = item.find("link")
-            if not (title_tag and link_tag):
-                continue
-            raw_title = title_tag.get_text(strip=True)
-            magnet_or_link = link_tag.get_text(strip=True)
-            match = re.match(r"^\[[^\]]+\]\s+(.+?)\s+\((\d+p)\)\s+\[[^\]]+\]", raw_title)
-            if match:
-                release_title, resolution = match.group(1), match.group(2)
-                if release_title == last_seen["_id"]:
-                    break
-                if magnet_or_link:
-                    quality_map[release_title].append((resolution, magnet_or_link))
-            elif raw_title == last_seen["_id"]:
-                break
-
-        seed_updated = False
-        for release_title, quality_links in quality_map.items():
-            if len(quality_links) == 3:
-                if not seed_updated:
-                    if last_seen and last_seen.get("_id") != release_title:
-                        await SUBSPLEASE_TITLE_COLL.insert_one({"_id": release_title})
-                        await SUBSPLEASE_TITLE_COLL.delete_one({"_id": last_seen["_id"]})
-                    elif last_seen is None:
-                        await SUBSPLEASE_TITLE_COLL.insert_one({"_id": release_title})
-                    seed_updated = True
-                formatted_links = "".join(
-                    f"\n__{quality}__: [Link]({url})"
-                    for quality, url in quality_links
-                )
-                clean_query = re.sub(r"\(.*?\)", "", release_title).strip()
-                outgoing_msgs.append(
-                    (
-                        f"**New anime uploaded on Subsplease**\n\n{release_title}{formatted_links}",
-                        f"https://nyaa.si/?q={quote(clean_query)}",
-                    )
-                )
-    except Exception:
-        await clog("ANIBOT", f"```{format_exc()}```", "RSS")
-        return
-
-    await _broadcast_text_feed(SUBSPLEASE_GROUPS, outgoing_msgs, "Download", "SUBSPLEASE")
-
-
 async def _collect_livechart_headlines(
     lc_headlines_feed: BeautifulSoup | None,
 ) -> list[dict]:
@@ -594,24 +545,32 @@ async def livechart_parser() -> None:
     (
         episodes_feed,
         crunchyroll_feed,
-        subsplease_feed,
         lc_headlines_feed,
         mal_headlines_feed,
     ) = await asyncio.gather(
         _fetch_feed(LIVECHART_EPISODES_URL),
         _fetch_feed(CRUNCHYROLL_RSS_URL),
-        _fetch_feed(SUBSPLEASE_RSS_URL),
         _fetch_feed(LIVECHART_HEADLINES_URL),
         _fetch_feed(MAL_NEWS_RSS_URL),
     )
 
-    await _process_livechart_episodes(episodes_feed)
-    await _process_crunchyroll(crunchyroll_feed)
-    await _process_subsplease(subsplease_feed)
+    await _run_isolated("LiveChart episodes", _process_livechart_episodes(episodes_feed))
+    await _run_isolated("Crunchyroll", _process_crunchyroll(crunchyroll_feed))
+    await _run_isolated("LiveChart headlines", _broadcast_livechart_headlines(lc_headlines_feed))
+    await _run_isolated("MAL headlines", _broadcast_mal_headlines(mal_headlines_feed))
 
+
+async def _run_isolated(feed_name: str, coro) -> None:
+    """Await one feed processor, logging failures so other feeds still run this cycle."""
+    try:
+        await coro
+    except Exception:
+        logger.exception("RSS processing failed for %s", feed_name)
+
+
+async def _broadcast_livechart_headlines(lc_headlines_feed: BeautifulSoup | None) -> None:
+    """Collect unseen LiveChart.me headlines, broadcast them, and advance the seed."""
     lc_headlines = await _collect_livechart_headlines(lc_headlines_feed)
-    mal_headlines = await _collect_mal_headlines(mal_headlines_feed)
-
     if lc_headlines:
         logger.info("Broadcasting %d LiveChart.me headline(s)...", len(lc_headlines))
         await _broadcast_photo_headlines(
@@ -625,6 +584,10 @@ async def livechart_parser() -> None:
         if lc_headlines_feed is not None:
             await _update_seed(HEADLINES_TITLE_COLL, lc_headlines_feed)
 
+
+async def _broadcast_mal_headlines(mal_headlines_feed: BeautifulSoup | None) -> None:
+    """Collect unseen MyAnimeList news, broadcast them, and advance the seed."""
+    mal_headlines = await _collect_mal_headlines(mal_headlines_feed)
     if mal_headlines:
         logger.info("Broadcasting %d MyAnimeList.net headline(s)...", len(mal_headlines))
         await _broadcast_photo_headlines(

@@ -172,7 +172,7 @@ async def sauce_cmd(client: Client, message: Message):
                 os.remove(media_path)
 
     if not payload or not payload.get("results"):
-        api_err = (payload or {}).get("header", {}).get("message")
+        api_err = ((payload or {}).get("header") or {}).get("message")
         err_text = (
             f"SauceNAO error: {api_err}"
             if api_err
@@ -202,7 +202,7 @@ async def sauce_cmd(client: Client, message: Message):
     )
 
 
-@anibot.on_callback_query(filters.regex(pattern=r"sauce_(.*)"))
+@anibot.on_callback_query(filters.regex(pattern=r"^sauce_(.*)"))
 @check_user
 async def sauce_cb(client: Client, cq: CallbackQuery):
     """Paginate through cached SauceNAO matches."""
@@ -245,7 +245,7 @@ async def sauce_cb(client: Client, cq: CallbackQuery):
         else:
             await cq.edit_message_text(
                 caption,
-            reply_markup=markup,
-            link_preview_options=LinkPreviewOptions(is_disabled=True),
+                reply_markup=markup,
+                link_preview_options=LinkPreviewOptions(is_disabled=True),
             )
     await cq.answer()

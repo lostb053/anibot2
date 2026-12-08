@@ -6,10 +6,11 @@
 import asyncio
 import html
 import inspect
-import os
 import random
 import re
+import secrets
 import time
+from datetime import datetime, timezone
 from typing import Any
 
 import aiohttp
@@ -45,6 +46,7 @@ from .. import (
     TRIGGERS,
     anibot,
     get_session,
+    has_user,
 )
 from ..utils.data_parser import (
     AIRING_DB,
@@ -88,12 +90,14 @@ from ..utils.helper import (
     check_user,
     clog,
     control_user,
+    create_oauth_state,
     extract_user_id,
     get_btns,
     get_current_season,
     get_progress_buttons,
     get_user_from_channel,
     is_cmd_disabled,
+    is_inline_throttled,
     is_user_ignored,
     format_duration_ms,
     ordinal_suffix,
@@ -107,9 +111,10 @@ SFW_GROUPS = get_collection("SFW_GROUPS")
 DISABLED_CMDS = get_collection("DISABLED_CMDS")
 AIRING_GROUPS = get_collection("AIRING_GROUPS")
 CRUNCHY_GROUPS = get_collection("CRUNCHY_GROUPS")
-SUBSPLEASE_GROUPS = get_collection("SUBSPLEASE_GROUPS")
 HEADLINES_GROUPS = get_collection("HEADLINES_GROUPS")
 MAL_HEADLINES_GROUPS = get_collection("MAL_HEADLINES_GROUPS")
+# Tokens waiting for the user to confirm which AniList account to link (10-minute TTL).
+OAUTH_PENDING_LINKS = get_collection("OAUTH_PENDING_LINKS")
 
 CHAT_OWNER = ChatMemberStatus.OWNER
 MEMBER = ChatMemberStatus.MEMBER
@@ -133,8 +138,6 @@ NSFW toggle switches on filtering of 18+ marked content
 Airing notifications notifies about airing of anime in recent
 
 Crunchyroll updates will toggle notifications about release of animes on crunchyroll site
-
-Subsplease updates will toggle notifications about release of animes on subsplease site
 
 Click Headlines button to enable headlines. You can choose from given sources"""
 
@@ -174,7 +177,6 @@ _SETTINGS_TOGGLE_COLLECTIONS = {
     "sfw": (SFW_GROUPS, "_id"),
     "notif": (AIRING_GROUPS, "_id"),
     "cr": (CRUNCHY_GROUPS, "_id"),
-    "sp": (SUBSPLEASE_GROUPS, "_id"),
 }
 
 
@@ -300,9 +302,14 @@ def _sanitize_photo_url(photo_url: str | None) -> str:
 
 
 def _track_pic_url(photo_url: str | None) -> None:
-    """Queue a cover image URL for @webpagebot cache refresh if not already queued."""
+    """Queue a cover image URL for @webpagebot cache refresh if not already queued.
+
+    The queue is only drained by the USER_SESSION preview-cache job, so skip it
+    entirely when no user session is configured to avoid unbounded growth.
+    """
     if (
-        photo_url
+        has_user
+        and photo_url
         and photo_url not in (failed_pic, "None")
         and photo_url not in no_pic
         and photo_url not in PIC_LS
@@ -452,7 +459,7 @@ async def _require_callback_admin(
 
 
 async def _build_settings_keyboard(chat_id: int) -> InlineKeyboardMarkup:
-    """Build the 6-row group `/settings` inline keyboard reflecting live DB state."""
+    """Build the 5-row group `/settings` inline keyboard reflecting live DB state."""
     sfw_label = (
         "NSFW: Not Allowed"
         if await SFW_GROUPS.find_one({"_id": int(chat_id)})
@@ -468,17 +475,11 @@ async def _build_settings_keyboard(chat_id: int) -> InlineKeyboardMarkup:
         if await CRUNCHY_GROUPS.find_one({"_id": chat_id})
         else "Crunchyroll Updates: OFF"
     )
-    subsplease_label = (
-        "Subsplease Updates: ON"
-        if await SUBSPLEASE_GROUPS.find_one({"_id": chat_id})
-        else "Subsplease Updates: OFF"
-    )
     return InlineKeyboardMarkup(
         [
             [InlineKeyboardButton(text=sfw_label, callback_data=f"settogl_sfw_{chat_id}")],
             [InlineKeyboardButton(text=notif_label, callback_data=f"settogl_notif_{chat_id}")],
             [InlineKeyboardButton(text=crunchy_label, callback_data=f"settogl_cr_{chat_id}")],
-            [InlineKeyboardButton(text=subsplease_label, callback_data=f"settogl_sp_{chat_id}")],
             [InlineKeyboardButton(text="Headlines", callback_data=f"headlines_call_{chat_id}")],
             [InlineKeyboardButton(text="Change UI", callback_data=f"cui_call_{chat_id}")],
         ]
@@ -921,6 +922,7 @@ async def airing_cmd(client: Client, message: Message):
 
 
 _AUTH_FLT = _command_filter("auth")
+_ALREADY_LINKED_TEXT = "Please /logout first to connect a different account with /auth"
 
 
 @anibot.on_message(_AUTH_FLT)
@@ -929,12 +931,17 @@ _AUTH_FLT = _command_filter("auth")
 async def auth_link_cmd(client: Client, message: Message):
     """Send AniList OAuth authorization link in PM or redirect from groups."""
     user_id = (message.from_user.id if message.from_user else 0)
+    if user_id and await _is_user_authorized(user_id):
+        await message.reply_text(_ALREADY_LINKED_TEXT)
+        return
     if message.chat.id == user_id and user_id != 0:
+        oauth_state = await create_oauth_state(user_id)
         oauth_url = (
             "https://anilist.co/api/v2/oauth/authorize"
             f"?client_id={ANILIST_CLIENT}"
             f"&redirect_uri={ANILIST_REDIRECT_URL}"
             "&response_type=code"
+            f"&state={oauth_state}"
         )
         await message.reply_text(
             text="Click the below button to authorize yourself",
@@ -995,22 +1002,36 @@ async def man_code_cmd(client: Client, message: Message):
             "Send the code you obtained from website along with the cmd"
         )
         return
-    await code_cmd(parts[1].strip(), message)
+    manual_code = parts[1].strip()
+    callback_doc = await AUTH_USERS.find_one({"code": manual_code, "id": "pending"})
+    if callback_doc and message.from_user and callback_doc.get("owner") != message.from_user.id:
+        # A code the callback server received belongs to whoever ran /auth.
+        await message.reply_text(
+            "This login code was started from a different Telegram account.\n"
+            "Send /auth here to link your own AniList account."
+        )
+        return
+    await code_cmd(manual_code, message)
 
 
 async def code_cmd(code: str, message: Message):
     """Exchange an AniList OAuth authorization `code` for a bearer access token."""
     if not message.from_user:
         return
-    user_id = message.from_user.id
+    clean_code = code.strip()
+    try:
+        await _exchange_oauth_code(clean_code, message.from_user.id, message)
+    finally:
+        # OAuth codes are single-use: always drop the pending callback record.
+        await AUTH_USERS.find_one_and_delete({"code": clean_code, "id": "pending"})
+
+
+async def _exchange_oauth_code(clean_code: str, user_id: int, message: Message) -> None:
+    """Swap an AniList authorization code for a token and store it for user_id."""
     if await _is_user_authorized(user_id):
-        await message.reply_text(
-            "You have already authorized yourself\n"
-            "If you wish to logout send /logout"
-        )
+        await message.reply_text(_ALREADY_LINKED_TEXT)
         return
 
-    clean_code = code.strip()
     headers = {
         "Content-Type": "application/json",
         "Accept": "application/json",
@@ -1031,20 +1052,106 @@ async def code_cmd(code: str, message: Message):
             json=payload,
         ) as resp:
             response_data = await resp.json(content_type=None)
-    except (aiohttp.ClientError, ValueError, TypeError):
+    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, TypeError):
         response_data = {}
 
     access_token = response_data.get("access_token") if isinstance(response_data, dict) else None
-    if access_token:
-        await AUTH_USERS.insert_one({"id": user_id, "token": access_token})
-        await message.reply_text("Authorization Successfull!!!")
-    else:
+    profile = await _fetch_viewer_profile(access_token) if access_token else None
+    if not profile:
         await message.reply_text(
             "Please retry authorization process!!!\n"
             "Something unexpected happened"
         )
-    if os.environ.get("ANILIST_REDIRECT_URL"):
-        await AUTH_USERS.find_one_and_delete({"code": clean_code})
+        return
+
+    # Ask before saving: whoever approved on AniList might not be this Telegram user.
+    link_key = secrets.token_hex(6)
+    await OAUTH_PENDING_LINKS.insert_one(
+        {
+            "_id": link_key,
+            "user": user_id,
+            "token": access_token,
+            "name": profile["name"],
+            "created_at": datetime.now(timezone.utc),
+        }
+    )
+    await message.reply_text(
+        f"Link AniList account **{profile['name']}** to this Telegram account?\n"
+        f"{profile.get('siteUrl') or ''}\n\n"
+        "If this isn't your AniList account, tap Cancel.",
+        reply_markup=InlineKeyboardMarkup(
+            [[
+                InlineKeyboardButton("Confirm", callback_data=f"authok_{link_key}_{user_id}"),
+                InlineKeyboardButton("Cancel", callback_data=f"authno_{link_key}_{user_id}"),
+            ]]
+        ),
+    )
+
+
+_VIEWER_PROFILE_QUERY = "query { Viewer { name siteUrl } }"
+_PENDING_LINK_TTL_SECONDS = 600
+
+
+async def _fetch_viewer_profile(access_token: str) -> dict | None:
+    """Return the AniList Viewer's {name, siteUrl} for access_token, or None on failure."""
+    try:
+        http_session = await get_session()
+        async with http_session.post(
+            "https://graphql.anilist.co",
+            json={"query": _VIEWER_PROFILE_QUERY},
+            headers={
+                "Authorization": f"Bearer {access_token}",
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+            },
+        ) as resp:
+            data = await resp.json(content_type=None)
+    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, TypeError):
+        return None
+    viewer = ((data or {}).get("data") or {}).get("Viewer") if isinstance(data, dict) else None
+    if isinstance(viewer, dict) and viewer.get("name"):
+        return viewer
+    return None
+
+
+@anibot.on_callback_query(filters.regex(pattern=r"^auth(ok|no)_(.*)"))
+@check_user
+async def auth_confirm_btn(client: Client, cq: CallbackQuery):
+    """Save (Confirm) or discard (Cancel) a pending AniList account link."""
+    parts = (cq.data or "").split("_")
+    if len(parts) != 3:
+        return await cq.answer("Invalid callback data.", show_alert=True)
+    action, link_key = parts[0], parts[1]
+    # Bind to the clicker too: bot owners pass check_user for any button.
+    pending = await OAUTH_PENDING_LINKS.find_one_and_delete(
+        {"_id": link_key, "user": cq.from_user.id}
+    )
+    if not pending or _is_pending_link_stale(pending):
+        await _edit_text_safe(cq, "This link request expired. Send /auth to start again.")
+        return await cq.answer()
+    if action == "authno":
+        await _edit_text_safe(cq, "Cancelled. No AniList account was linked.")
+        return await cq.answer()
+    if await _is_user_authorized(pending["user"]):
+        # An older prompt must not silently replace a link confirmed since.
+        await _edit_text_safe(cq, _ALREADY_LINKED_TEXT)
+        return await cq.answer()
+    # Upsert keeps one token document per user even if two logins race.
+    await AUTH_USERS.update_one(
+        {"id": pending["user"]}, {"$set": {"token": pending["token"]}}, upsert=True
+    )
+    await _edit_text_safe(cq, f"Linked AniList account **{pending.get('name', '')}**.")
+    await cq.answer("Authorization successful!")
+
+
+def _is_pending_link_stale(pending: dict) -> bool:
+    """Return True if a pending AniList link is older than its 10-minute lifetime."""
+    created_at = pending.get("created_at")
+    if not isinstance(created_at, datetime):
+        return True
+    if created_at.tzinfo is None:  # PyMongo returns naive UTC datetimes by default
+        created_at = created_at.replace(tzinfo=timezone.utc)
+    return (datetime.now(timezone.utc) - created_at).total_seconds() > _PENDING_LINK_TTL_SECONDS
 
 
 _ACTIVITY_FLT = _command_filter("me", "activity")
@@ -1415,7 +1522,7 @@ async def top_tags_btn(client: Client, cq: CallbackQuery):
 
 @anibot.on_callback_query(filters.regex(pattern=r"^settogl_(.*)"))
 async def nsfw_toggle_btn(client: Client, cq: CallbackQuery):
-    """Toggle group NSFW filter, airing alerts, Crunchyroll, or SubsPlease feeds."""
+    """Toggle group NSFW filter, airing alerts, or Crunchyroll feeds."""
     parts = cq.data.split("_")
     action = parts[1]
     chat_id = int(parts[2])
@@ -3029,7 +3136,7 @@ async def _inline_user_card(
 async def inline_cmd(client: Client, inline_query: InlineQuery):
     """Handle Telegram inline search across anime, manga, character, staff, flex, and user."""
     caller_id = inline_query.from_user.id if inline_query.from_user else 0
-    if caller_id and await is_user_ignored(caller_id):
+    if caller_id and (is_inline_throttled(caller_id) or await is_user_ignored(caller_id)):
         try:
             await inline_query.answer(results=[], cache_time=5, is_personal=True)
         except (QueryIdInvalid, RPCError):

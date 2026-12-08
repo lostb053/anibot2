@@ -121,6 +121,29 @@ async def _is_blocked_nsfw(
 _FRAME_ORDINALS = ("1st Frame", "2nd Frame", "3rd Frame", "4th Frame", "5th Frame", "6th Frame")
 
 
+def frame_timestamps(duration: float) -> list[float]:
+    """Pick frame timestamps (seconds) to search, scaled to clip length.
+
+    - unknown length: first frame only
+    - under 1s: one frame at 50%
+    - 1s to 5s: 0%, 33%, 66%, 100%
+    - over 5s: 0%, 20%, 40%, 60%, 80%, 100%
+
+    "100%" is taken 0.1s before the end (ffmpeg returns nothing at the exact end);
+    other points are never clamped, so short clips keep their true midpoint.
+    If none of these yield a frame, `_extract_frames` falls back to the first frame.
+    """
+    if duration <= 0:
+        return [0.0]
+    if duration < 1.0:
+        stamps = [duration / 2]
+    else:
+        inner = (1 / 3, 2 / 3) if duration <= 5.0 else (0.2, 0.4, 0.6, 0.8)
+        last_frame = max(0.0, duration - 0.1)
+        stamps = [0.0, *(fraction * duration for fraction in inner), last_frame]
+    return list(dict.fromkeys(round(stamp, 2) for stamp in stamps))
+
+
 async def _probe_duration(video_path: str) -> float:
     """Return video duration in seconds via ffprobe, or 0.0 on failure."""
     try:
@@ -145,7 +168,7 @@ async def _probe_duration(video_path: str) -> float:
 async def _extract_frames(
     client: Client, message: Message, status_msg: Message, replied: Message
 ) -> list[str]:
-    """Extract 0/20/40/60/80/100% frames for videos/GIFs, or 1 image for static media."""
+    """Extract frames for videos/GIFs (see `frame_timestamps`), or 1 image for static media."""
     is_video_media = bool(
         replied.video
         or replied.animation
@@ -160,20 +183,25 @@ async def _extract_frames(
         replied, file_name=os.path.join(DOWN_PATH, f"{rand_key()}_{replied.id}")
     )
     if not downloaded or not os.path.exists(downloaded):
+        with suppress(RPCError):
+            await status_msg.edit_text("Failed to download media.")
         return []
 
     frames: list[str] = []
     try:
-        dur = await _probe_duration(downloaded)
-        if dur > 1.0:
-            raw_stamps = [0.0, 0.2 * dur, 0.4 * dur, 0.6 * dur, 0.8 * dur, max(0.0, dur - 0.1)]
-            timestamps = list(dict.fromkeys(round(t, 2) for t in raw_stamps))
-        else:
-            timestamps = [0.0]
-
+        timestamps = frame_timestamps(await _probe_duration(downloaded))
         for ts in timestamps:
             out_jpg = os.path.join(DOWN_PATH, f"{rand_key()}.jpg")
             await take_screen_shot(downloaded, ts, out_jpg)
+            if os.path.exists(out_jpg) and os.path.getsize(out_jpg) > 0:
+                frames.append(out_jpg)
+            elif os.path.exists(out_jpg):
+                with suppress(OSError):
+                    os.remove(out_jpg)
+        if not frames and timestamps != [0.0]:
+            # e.g. a one-frame clip: seeking to its midpoint skips the only frame.
+            out_jpg = os.path.join(DOWN_PATH, f"{rand_key()}.jpg")
+            await take_screen_shot(downloaded, 0.0, out_jpg)
             if os.path.exists(out_jpg) and os.path.getsize(out_jpg) > 0:
                 frames.append(out_jpg)
             elif os.path.exists(out_jpg):
@@ -183,6 +211,9 @@ async def _extract_frames(
         if os.path.exists(downloaded):
             with suppress(OSError):
                 os.remove(downloaded)
+    if not frames:
+        with suppress(RPCError):
+            await status_msg.edit_text("Failed to extract image frames from media.")
     return frames
 
 
@@ -269,7 +300,12 @@ async def reverse_search_cmd(client: Client, message: Message):
     frame_paths: list[str] = []
     frames_results: list[list[dict]] = []
     try:
-        frame_paths = await _extract_frames(client, message, status_msg, replied)
+        try:
+            frame_paths = await _extract_frames(client, message, status_msg, replied)
+        except Exception:
+            with suppress(RPCError):
+                await status_msg.edit_text("Failed to process this media. Try again later.")
+            raise  # control_user reports the traceback to LOG_CHANNEL_ID
         if not frame_paths:
             return
 

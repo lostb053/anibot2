@@ -31,7 +31,23 @@ async def init_db() -> None:
         "created_at", expireAfterSeconds=86400
     )
     try:
+        await _DATABASE["OAUTH_STATES"].create_index(
+            "created_at", expireAfterSeconds=600
+        )
+        await _DATABASE["OAUTH_PENDING_LINKS"].create_index(
+            "created_at", expireAfterSeconds=600
+        )
+    except PyMongoError as exc:
+        logger.warning("Could not ensure TTL indexes for OAuth login: %s", exc)
+    try:
         await _DATABASE["AUTH_USERS"].create_index("id")
+        await _DATABASE["AUTH_USERS"].create_index("link_token", sparse=True)
+        # Only pending login records carry created_at; linked accounts never expire.
+        await _DATABASE["AUTH_USERS"].create_index(
+            "created_at",
+            expireAfterSeconds=600,
+            partialFilterExpression={"id": "pending"},
+        )
     except PyMongoError as exc:
         logger.warning("Could not ensure index on AUTH_USERS.id: %s", exc)
 

@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import os
+import secrets
 import shlex
 import aiofiles
 from collections import OrderedDict, deque
@@ -46,6 +47,9 @@ PIC_DB = get_collection("PIC_DB")
 GROUPS = get_collection("GROUPS")
 CONNECTED_CHANNELS = get_collection("CONNECTED_CHANNELS")
 QUERY_CACHE = get_collection("QUERY_CACHE")
+OAUTH_STATES = get_collection("OAUTH_STATES")
+
+OAUTH_STATE_TTL_SECONDS = 600
 
 _MAX_TG_TEXT_LEN = 4096
 _MAX_CALLBACK_BYTES = 64
@@ -72,6 +76,34 @@ async def cache_get(key: str) -> Any:
     """Fetch persisted callback query state from MongoDB if evicted from RAM."""
     doc = await QUERY_CACHE.find_one({"_id": key})
     return doc.get("value") if doc else None
+
+
+async def create_oauth_state(user_id: int) -> str:
+    """Create a single-use AniList OAuth `state` token bound to a Telegram user."""
+    token = secrets.token_urlsafe(24)
+    await OAUTH_STATES.insert_one(
+        {"_id": token, "user": int(user_id), "created_at": datetime.now(timezone.utc)}
+    )
+    return token
+
+
+async def consume_oauth_state(token: str) -> Optional[int]:
+    """Redeem an OAuth `state` token once, returning its Telegram user ID if still valid."""
+    if not token:
+        return None
+    doc = await OAUTH_STATES.find_one_and_delete({"_id": token})
+    if not doc:
+        return None
+    created_at = doc.get("created_at")
+    if not isinstance(created_at, datetime):
+        return None
+    if created_at.tzinfo is None:  # PyMongo returns naive UTC datetimes by default
+        created_at = created_at.replace(tzinfo=timezone.utc)
+    age_seconds = (datetime.now(timezone.utc) - created_at).total_seconds()
+    if age_seconds > OAUTH_STATE_TTL_SECONDS:
+        return None
+    user_id = doc.get("user")
+    return int(user_id) if user_id is not None else None
 
 
 class BoundedDict(OrderedDict):
@@ -102,6 +134,7 @@ class BoundedDict(OrderedDict):
 
 
 USER_RATE_LIMITS: BoundedDict = BoundedDict(maxsize=2000)
+INLINE_RATE_LIMITS: BoundedDict = BoundedDict(maxsize=2000)
 _IGNORED_TTL_CACHE: BoundedDict = BoundedDict(maxsize=2000)
 _DISABLED_CMDS_TTL_CACHE: BoundedDict = BoundedDict(maxsize=2000)
 
@@ -226,6 +259,31 @@ async def _record_spam_and_check_ban(user_id: int) -> Optional[str]:
         await clog("ANIBOT", f"UserID: {user_id}", "SPAM")
         return "warn"
     return None
+
+
+# Telegram sends an inline query on (almost) every keystroke, so typing a long title
+# legitimately produces bursts. This limit only answers with nothing for a moment;
+# it never bans, logs, or touches the command spam counter.
+_INLINE_WINDOW_SECONDS = 10.0
+_INLINE_MAX_QUERIES = 30
+
+
+def is_inline_throttled(user_id: int) -> bool:
+    """Return True if user_id sent more than _INLINE_MAX_QUERIES inline queries in the window."""
+    if not user_id or user_id in OWNER:
+        return False
+    now = monotonic()
+    history = INLINE_RATE_LIMITS.get(user_id)
+    if not isinstance(history, deque):
+        history = deque()
+    while history and now - history[0] > _INLINE_WINDOW_SECONDS:
+        history.popleft()
+    if len(history) >= _INLINE_MAX_QUERIES:
+        INLINE_RATE_LIMITS[user_id] = history
+        return True
+    history.append(now)
+    INLINE_RATE_LIMITS[user_id] = history
+    return False
 
 
 async def _safe_delete(message: Optional[Message]) -> None:

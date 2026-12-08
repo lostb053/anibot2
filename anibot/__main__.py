@@ -3,11 +3,18 @@
 import asyncio
 import logging
 import os
+import secrets
+from datetime import datetime, timezone
 from aiohttp import web
 from pyrogram import idle
 from . import BOT_NAME, anibot, has_user, user, close_session
 from .utils.db import init_db, _close_db
-from .utils.helper import AUTH_USERS, start_helper_scheduler, stop_helper_scheduler
+from .utils.helper import (
+    AUTH_USERS,
+    consume_oauth_state,
+    start_helper_scheduler,
+    stop_helper_scheduler,
+)
 from .plugins.livechartme import start_livechart_scheduler, stop_livechart_scheduler
 
 logging.basicConfig(
@@ -23,16 +30,35 @@ async def _oauth_home(_request: web.Request) -> web.Response:
 
 
 async def _oauth_anilist(request: web.Request) -> web.Response:
-    """Store pending AniList OAuth code and redirect back to Telegram bot start deep-link."""
+    """Store pending AniList OAuth code for the user who started /auth, then redirect to the bot.
+
+    The `state` query value was issued by /auth and is bound to one Telegram user, so a
+    forwarded login link can only finish logging in that same user.
+    """
     code = request.query.get("code", "").strip()
     if not code:
         return web.Response(text="Missing 'code' parameter", status=400)
     bot_username = BOT_NAME.lstrip("@")
     if not bot_username:
         return web.Response(text="BOT_NAME is not configured", status=500)
-    inserted = await AUTH_USERS.insert_one({"code": code, "id": "pending"})
+    owner_id = await consume_oauth_state(request.query.get("state", "").strip())
+    if owner_id is None:
+        return web.Response(
+            text="This login link has expired or was already used. Send /auth to the bot again.",
+            status=400,
+        )
+    link_token = secrets.token_urlsafe(24)
+    await AUTH_USERS.insert_one(
+        {
+            "code": code,
+            "id": "pending",
+            "owner": owner_id,
+            "link_token": link_token,
+            "created_at": datetime.now(timezone.utc),
+        }
+    )
     raise web.HTTPFound(
-        f"https://telegram.me/{bot_username}?start=code_{inserted.inserted_id}"
+        f"https://telegram.me/{bot_username}?start=code_{link_token}"
     )
 
 

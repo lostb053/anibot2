@@ -30,6 +30,7 @@ _RATE_WINDOW_SECONDS = 10.0
 _RATE_MAX_CALLS = 20
 _calls: dict[int, deque[float]] = defaultdict(deque)
 _SWEEP_AT = 1000  # past this many tracked users, forget the ones idle for a full window
+_last_sweep = float("-inf")
 
 MEDIA_TYPES = ("ANIME", "MANGA")
 FORMATS = ("TV", "TV_SHORT", "MOVIE", "SPECIAL", "OVA", "ONA", "MUSIC", "MANGA", "NOVEL", "ONE_SHOT")
@@ -85,8 +86,11 @@ def _sweep_idle_users(current: float) -> None:
 
 
 def _rate_limited(user_id: int, now: float | None = None) -> bool:
+    global _last_sweep
     current = time.monotonic() if now is None else now
-    if len(_calls) >= _SWEEP_AT:
+    # At most one sweep per window, so a crowd of active users can't make every call O(n).
+    if len(_calls) >= _SWEEP_AT and current - _last_sweep >= _RATE_WINDOW_SECONDS:
+        _last_sweep = current
         _sweep_idle_users(current)
     calls = _calls[user_id]
     while calls and current - calls[0] > _RATE_WINDOW_SECONDS:
@@ -342,7 +346,7 @@ async def op_schedule(body: dict, user_id: int, query: QueryFn, adult: bool = Fa
     if start is None:
         raise ApiError("Invalid start")
     # The page sends its next local midnight, which is 23 or 25 hours away on DST change days.
-    end = _int(body, "end", start + 1, start + 90000, start + 86400)
+    end = _int(body, "end", start + 1, start + 90000) or start + 86400
     schedules: list = []
     for page in range(1, 5):
         data = _data_or_raise(

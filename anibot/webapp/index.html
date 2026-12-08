@@ -288,7 +288,11 @@ function renderDiscover(view) {
   let timer;
   const input = h("input", { type: "search", placeholder: d.type === "ANIME" ? "Search anime" : "Search manga",
     value: d.search, enterkeyhint: "search",
-    oninput: (e) => { clearTimeout(timer); timer = setTimeout(() => { d.search = e.target.value.trim(); refresh(); }, 350); } });
+    oninput: (e) => {
+      clearTimeout(timer);
+      const nav = state.nav;
+      timer = setTimeout(() => { if (nav !== state.nav) return; d.search = e.target.value.trim(); refresh(); }, 350);
+    } });
   const n = activeFilterCount(d.filters);
   const filterBtn = h("button", { class: "btn ghost", onclick: openFilters }, "Filters", n ? h("span", { class: "filter-count" }, n) : null);
   const seg = h("div", { class: "seg", style: "margin-top:10px" },
@@ -690,7 +694,7 @@ function settingsPage(view) {
     try {
       state.settings = (await api("set_settings", { adult: want })).settings;
       state.settingsLoaded = true;
-      state.taxonomy = null; state.taxonomyGen += 1; state.discover.loaded = false;
+      state.taxonomy = null; state.taxonomyGen += 1; state.searchSeq += 1; state.discover.loaded = false;
       toast(want ? "Adult content on" : "Adult content off");
     } catch (err) { e.target.checked = !want; toast(err.message); }
     box.disabled = false;
@@ -708,7 +712,10 @@ function settingsPage(view) {
   view.append(page);
   if (!state.settingsLoaded) {
     box.disabled = true;
-    loadSettings().then(() => { box.checked = !!state.settings.adult; box.disabled = false; });
+    loadSettings().then(() => {
+      if (state.settingsLoaded) { box.checked = !!state.settings.adult; box.disabled = false; }
+      else linked.after(h("div", { class: "hint" }, "Couldn't load your settings. Reopen this page to try again."));
+    });
   }
 }
 settingsPage.label = "Settings";

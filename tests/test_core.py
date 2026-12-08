@@ -1999,6 +1999,7 @@ class TestWebApp(unittest.TestCase):
 
         self.wa = webapp
         self.wa._calls.clear()
+        self.wa._last_sweep = float("-inf")
         self.now = 1_800_000_000
         self.init = _signed_init_data(self.SIGNING_KEY, {"id": 42, "first_name": "A"}, self.now, query_id="q")
 
@@ -2138,6 +2139,8 @@ class TestWebApp(unittest.TestCase):
         self.assertEqual(query.await_args.args[1]["end"], 1_800_086_400)
         self.call("schedule", {"start": 1_800_000_000, "end": 1_800_082_800}, query)  # 23-hour DST day
         self.assertEqual(query.await_args.args[1]["end"], 1_800_082_800)
+        self.call("schedule", {"start": 1_800_000_000, "end": None}, query)
+        self.assertEqual(query.await_args.args[1]["end"], 1_800_086_400)
         self.assertEqual(self.call("schedule", {}, query), (400, {"error": "Invalid start"}))
         self.assertEqual(self.call("schedule", {"start": 1_800_000_000, "end": 1_700_000_000}, query)[0], 400)
         tax = {"data": {"GenreCollection": ["Action", "Hentai"], "MediaTagCollection": [
@@ -2194,6 +2197,10 @@ class TestWebApp(unittest.TestCase):
             self.wa._rate_limited(uid, now=100.0)
         self.wa._rate_limited(-1, now=200.0)
         self.assertEqual(list(self.wa._calls), [-1])
+        for uid in range(self.wa._SWEEP_AT):
+            self.wa._rate_limited(uid, now=201.0)
+        self.wa._rate_limited(-2, now=205.0)  # within a window of the last sweep: no sweep
+        self.assertEqual(len(self.wa._calls), self.wa._SWEEP_AT + 2)
 
     def test_index_page_never_injects_html_from_data(self):
         page = Path("anibot/webapp/index.html").read_text(encoding="utf-8")

@@ -998,7 +998,16 @@ async def man_code_cmd(client: Client, message: Message):
             "Send the code you obtained from website along with the cmd"
         )
         return
-    await code_cmd(parts[1].strip(), message)
+    manual_code = parts[1].strip()
+    callback_doc = await AUTH_USERS.find_one({"code": manual_code, "id": "pending"})
+    if callback_doc and message.from_user and callback_doc.get("owner") not in (None, message.from_user.id):
+        # A code the callback server received belongs to whoever ran /auth.
+        await message.reply_text(
+            "This login code was started from a different Telegram account.\n"
+            "Send /auth here to link your own AniList account."
+        )
+        return
+    await code_cmd(manual_code, message)
 
 
 async def code_cmd(code: str, message: Message):
@@ -1121,6 +1130,12 @@ async def auth_confirm_btn(client: Client, cq: CallbackQuery):
         return await cq.answer()
     if action == "authno":
         await _edit_text_safe(cq, "Cancelled. No AniList account was linked.")
+        return await cq.answer()
+    if await _is_user_authorized(pending["user"]):
+        # An older prompt must not silently replace a link confirmed since.
+        await _edit_text_safe(
+            cq, "You already have a linked AniList account. Send /logout first to switch."
+        )
         return await cq.answer()
     # Upsert keeps one token document per user even if two logins race.
     await AUTH_USERS.update_one(

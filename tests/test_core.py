@@ -743,6 +743,7 @@ class TestOAuthCodeExchange(unittest.TestCase):
         with mock.patch.object(self.anilist, "OAUTH_PENDING_LINKS") as pending, \
                 mock.patch.object(self.anilist, "AUTH_USERS") as auth_users:
             pending.find_one_and_delete = mock.AsyncMock(return_value=doc)
+            auth_users.find_one = mock.AsyncMock(return_value=None)
             auth_users.update_one = mock.AsyncMock()
             await self.anilist.auth_confirm_btn.__wrapped__(None, cq)
         pending.find_one_and_delete.assert_awaited_once_with({"_id": "k1", "user": 4242})
@@ -771,6 +772,34 @@ class TestOAuthCodeExchange(unittest.TestCase):
                 await self.anilist.auth_confirm_btn.__wrapped__(None, cq)
                 auth_users.update_one.assert_not_awaited()
                 self.assertIn(expected, cq.edit_message_text.await_args.args[0])
+
+    @async_test
+    async def test_confirm_refuses_when_already_linked(self):
+        doc = {"_id": "k1", "user": 4242, "token": FAKE_BEARER, "name": "Other", "created_at": _utcnow()}
+        cq = self._confirm_cq("authok_k1_4242")
+        with mock.patch.object(self.anilist, "OAUTH_PENDING_LINKS") as pending, \
+                mock.patch.object(self.anilist, "AUTH_USERS") as auth_users:
+            pending.find_one_and_delete = mock.AsyncMock(return_value=doc)
+            auth_users.find_one = mock.AsyncMock(return_value={"id": 4242, "token": "x"})
+            auth_users.update_one = mock.AsyncMock()
+            await self.anilist.auth_confirm_btn.__wrapped__(None, cq)
+        auth_users.update_one.assert_not_awaited()
+        self.assertIn("/logout", cq.edit_message_text.await_args.args[0])
+
+    @async_test
+    async def test_manual_code_rejects_callback_code_of_another_user(self):
+        self.message.text = "/code abc"
+        self.message.caption = None
+        with mock.patch.object(self.anilist, "AUTH_USERS") as auth_users, \
+                mock.patch.object(self.anilist, "code_cmd", mock.AsyncMock()) as code_cmd:
+            auth_users.find_one = mock.AsyncMock(return_value={"code": "abc", "id": "pending", "owner": 111})
+            await self.anilist.man_code_cmd.__wrapped__(None, self.message)
+            code_cmd.assert_not_awaited()
+            self.assertIn("different Telegram account", self.message.reply_text.await_args.args[0])
+
+            auth_users.find_one = mock.AsyncMock(return_value={"code": "abc", "id": "pending", "owner": 4242})
+            await self.anilist.man_code_cmd.__wrapped__(None, self.message)
+            code_cmd.assert_awaited_once_with("abc", self.message)
 
     def test_cover_urls_not_queued_without_user_session(self):
         url = "https://img.anili.st/media/1"

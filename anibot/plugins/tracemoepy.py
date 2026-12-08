@@ -131,6 +131,7 @@ def frame_timestamps(duration: float) -> list[float]:
 
     "100%" is taken 0.1s before the end (ffmpeg returns nothing at the exact end);
     other points are never clamped, so short clips keep their true midpoint.
+    If none of these yield a frame, `_extract_frames` falls back to the first frame.
     """
     if duration <= 0:
         return [0.0]
@@ -192,6 +193,15 @@ async def _extract_frames(
         for ts in timestamps:
             out_jpg = os.path.join(DOWN_PATH, f"{rand_key()}.jpg")
             await take_screen_shot(downloaded, ts, out_jpg)
+            if os.path.exists(out_jpg) and os.path.getsize(out_jpg) > 0:
+                frames.append(out_jpg)
+            elif os.path.exists(out_jpg):
+                with suppress(OSError):
+                    os.remove(out_jpg)
+        if not frames and timestamps != [0.0]:
+            # e.g. a one-frame clip: seeking to its midpoint skips the only frame.
+            out_jpg = os.path.join(DOWN_PATH, f"{rand_key()}.jpg")
+            await take_screen_shot(downloaded, 0.0, out_jpg)
             if os.path.exists(out_jpg) and os.path.getsize(out_jpg) > 0:
                 frames.append(out_jpg)
             elif os.path.exists(out_jpg):

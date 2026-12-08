@@ -4,13 +4,14 @@
 # (originally authored by Phyco-Ninja, https://github.com/Phyco-Ninja).
 
 import asyncio
-from contextlib import suppress
 import logging
 import os
-import random
+import secrets
+from contextlib import suppress
 from traceback import format_exc
 
 import aiohttp
+import tracemoepy
 from pyrogram import Client, filters
 from pyrogram.errors import (
     MessageNotModified,
@@ -26,7 +27,6 @@ from pyrogram.types import (
     InputMediaVideo,
     Message,
 )
-import tracemoepy
 from tracemoepy.errors import ServerError
 
 from .. import BOT_NAME, DOWN_PATH, TRIGGERS, anibot, get_session
@@ -324,7 +324,7 @@ async def _send_trace_result(
     """Reply with the match: NSFW placeholder, the preview clip, or text when there is no preview."""
     if is_nsfw_blocked:
         await message.reply_photo(
-            random.choice(no_pic),
+            secrets.choice(no_pic),
             caption="The results seems to be 18+ and not allowed in this group",
             reply_markup=markup,
         )
@@ -422,25 +422,56 @@ async def reverse_search_cmd(client: Client, message: Message):
         await status_msg.delete()
 
 
-@anibot.on_callback_query(filters.regex(pattern=r"^tracech_(.*)"))
-@check_user
-async def tracemoe_btn(client: Client, cq: CallbackQuery):
-    """Paginate through cached trace.moe search matches."""
-    parts = (cq.data or "").split("_")
+def _parse_trace_callback(data: str | None) -> tuple[str, str, str, str] | None:
+    """Split `tracech_<page>[_<frame>]_<cache_key>_<user_id>` into its parts."""
+    parts = (data or "").split("_")
     if len(parts) < 4:
-        return await cq.answer("Invalid callback data.", show_alert=True)
-
+        return None
     if len(parts) >= 5:
-        _, page_str, frame_str, cache_key, user_id = parts[0], parts[1], parts[2], parts[3], parts[-1]
-    else:
-        _, page_str, cache_key, user_id = parts[0], parts[1], parts[2], parts[-1]
-        frame_str = "0"
+        return parts[1], parts[2], parts[3], parts[-1]
+    return parts[1], "0", parts[2], parts[-1]
 
+
+async def _load_trace_cache(cache_key: str):
+    """Return cached trace.moe results from memory, falling back to the shared cache."""
     cached = TRACE_MOE.get(cache_key)
     if not cached:
         cached = await cache_get(f"tracemoe:{cache_key}")
         if cached:
             TRACE_MOE[cache_key] = cached
+    return cached
+
+
+def _frame_caption(caption: str, frame_idx: int, total_frames: int) -> str:
+    """Prefix the caption with the frame label when several frames were searched."""
+    if total_frames <= 1:
+        return caption
+    label = _FRAME_ORDINALS[frame_idx] if frame_idx < len(_FRAME_ORDINALS) else f"Frame {frame_idx + 1}"
+    return f"**{label}**\n\n{caption}"
+
+
+def _trace_media_item(is_nsfw_blocked: bool, preview_url: str | None, caption: str):
+    """Pick the media shown for a result: NSFW notice, video preview, or fallback picture."""
+    if is_nsfw_blocked:
+        return InputMediaPhoto(
+            secrets.choice(no_pic),
+            caption="The results seems to be 18+ and not allowed in this group",
+        )
+    if preview_url:
+        return InputMediaVideo(preview_url, caption=caption)
+    return InputMediaPhoto(failed_pic, caption=caption)
+
+
+@anibot.on_callback_query(filters.regex(pattern=r"^tracech_(.*)"))
+@check_user
+async def tracemoe_btn(client: Client, cq: CallbackQuery):
+    """Paginate through cached trace.moe search matches."""
+    parsed = _parse_trace_callback(cq.data)
+    if parsed is None:
+        return await cq.answer("Invalid callback data.", show_alert=True)
+    page_str, frame_str, cache_key, user_id = parsed
+
+    cached = await _load_trace_cache(cache_key)
     if not cached:
         return await cq.answer(
             "Query Expired!!!\nCreate new one", show_alert=True
@@ -459,11 +490,8 @@ async def tracemoe_btn(client: Client, cq: CallbackQuery):
     if not (0 <= page_idx < len(results)):
         return await cq.answer("No more results available.", show_alert=True)
 
-    entry = results[page_idx]
-    caption, anilist_id, preview_url, inline_adult = _extract_entry_details(entry)
-    if len(frames_results) > 1:
-        label = _FRAME_ORDINALS[frame_idx] if frame_idx < len(_FRAME_ORDINALS) else f"Frame {frame_idx + 1}"
-        caption = f"**{label}**\n\n{caption}"
+    caption, anilist_id, preview_url, inline_adult = _extract_entry_details(results[page_idx])
+    caption = _frame_caption(caption, frame_idx, len(frames_results))
     chat_id = cq.message.chat.id if cq.message and cq.message.chat else 0
     is_nsfw_blocked = await _is_blocked_nsfw(chat_id, anilist_id, inline_adult)
 
@@ -477,16 +505,7 @@ async def tracemoe_btn(client: Client, cq: CallbackQuery):
         frame_idx=frame_idx,
         total_frames=len(frames_results),
     )
-
-    if is_nsfw_blocked:
-        media_item = InputMediaPhoto(
-            random.choice(no_pic),
-            caption="The results seems to be 18+ and not allowed in this group",
-        )
-    elif preview_url:
-        media_item = InputMediaVideo(preview_url, caption=caption)
-    else:
-        media_item = InputMediaPhoto(failed_pic, caption=caption)
+    media_item = _trace_media_item(is_nsfw_blocked, preview_url, caption)
 
     try:
         await cq.edit_message_media(media_item, reply_markup=markup)

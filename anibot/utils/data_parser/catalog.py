@@ -1,0 +1,507 @@
+"""Studios, tags, genres, top lists, characters, staff, watch links and birthdays."""
+
+from __future__ import annotations
+
+import html
+from typing import Any
+
+from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+
+from ._core import (
+    _FALLBACK_IMAGE_URL,
+    _NOT_FOUND,
+    CHAR_DB,
+    STUDIO_DB,
+    _bot_or_anilist_url,
+    _bot_username,
+    _build_page_nav_row,
+    _clean_description,
+    _extract_error_message,
+    _fetch_tag_catalog,
+    _format_fuzzy_date,
+    _is_sfw_chat,
+    _join_lines_within_limit,
+    _pick_title,
+    _query_anilist,
+    _resolve_cached_query,
+    _safe_int,
+)
+from .catalog_queries import (
+    ALLTOP_QUERY,
+    BIRTHDAY_CHARACTERS_QUERY,
+    CHARACTER_QUERY,
+    GET_GENRES,
+    STAFF_QUERY,
+    STUDIO_ANI_QUERY,
+    STUDIO_QUERY,
+    TOP_QUERY,
+    TOPT_QUERY,
+)
+from .queries import WATCH_LINKS_QUERY
+
+
+async def get_studios(
+    query: str,
+    page: int | str,
+    user: int,
+    display_user: int | None = None,
+    auth: bool = False,
+):
+    """Search AniList studios with pagination and optional favourite toggle button."""
+    page_num = max(1, min(5, int(page)))
+    search_term = await _resolve_cached_query(STUDIO_DB, query, "studio")
+    if not search_term:
+        return ["Not Found"]
+
+    response = await _query_anilist(
+        STUDIO_QUERY,
+        {"search": search_term, "page": page_num},
+        auth=auth,
+        user=user,
+    )
+    page_data = (response.get("data") or {}).get("Page") or {}
+    studios = page_data.get("studios") or []
+    if not studios:
+        return ["Not Found"]
+
+    studio = studios[0]
+    studio_id = studio.get("id")
+    studio_name = studio.get("name") or "Unknown Studio"
+    is_fav = bool(studio.get("isFavourite"))
+    site_url = studio.get("siteUrl") or f"https://anilist.co/studio/{studio_id}"
+    fav_badge = ", ♥️" if is_fav else ""
+    message_text = (
+        f"**{studio_name}**{fav_badge}\n\n"
+        f"**ID:** {studio_id}\n"
+        f"[Website]({site_url})"
+    )
+
+    target_user = display_user if display_user else user
+    button_rows: list[list[InlineKeyboardButton]] = [
+        [
+            InlineKeyboardButton(
+                "List Animes",
+                callback_data=f"stuani_1_{studio_id}_{page_num}_{query}_{auth}_{target_user}",
+            )
+        ]
+    ]
+    if auth:
+        button_rows.append(
+            [
+                InlineKeyboardButton(
+                    "Remove from Favs" if is_fav else "Add To Favs",
+                    callback_data=f"fav_STUDIO_{studio_id}_{query}_{page_num}_{target_user}",
+                )
+            ]
+        )
+
+    has_next = bool((page_data.get("pageInfo") or {}).get("hasNextPage"))
+    nav_row = _build_page_nav_row(
+        page_num,
+        has_next,
+        prev_callback=f"pgstudio_{page_num - 1}_{query}_{auth}_{target_user}",
+        next_callback=f"pgstudio_{page_num + 1}_{query}_{auth}_{target_user}",
+    )
+    if nav_row:
+        button_rows.append(nav_row)
+
+    return message_text, InlineKeyboardMarkup(button_rows)
+
+
+async def get_studio_animes(
+    studio_id_arg: int | str,
+    page: int | str,
+    query: str,
+    studio_page: int | str,
+    user: int,
+    display_user: int | None = None,
+    auth: bool = False,
+):
+    """Fetch paginated anime list produced by a specific AniList studio."""
+    studio_id = int(studio_id_arg)
+    page_num = max(1, min(5, int(page)))
+    response = await _query_anilist(
+        STUDIO_ANI_QUERY,
+        {"id": studio_id, "page": page_num},
+        auth=auth,
+        user=user,
+    )
+    studio_data = (response.get("data") or {}).get("Studio") or {}
+    media_conn = studio_data.get("media") or {}
+    edges = media_conn.get("edges") or []
+    if not edges:
+        return ["No results found"]
+
+    studio_name = studio_data.get("name") or "Unknown"
+    lines = [f"List of animes by {studio_name} studio\n"]
+    for edge in edges:
+        node = (edge or {}).get("node") or {}
+        anime_title = _pick_title(node.get("title"))
+        season_year = node.get("seasonYear")
+        year_suffix = f" __({season_year})__" if season_year is not None else ""
+        lines.append(f"⚬ `{anime_title}`{year_suffix}")
+
+    target_user = display_user if display_user else user
+    has_next = bool((media_conn.get("pageInfo") or {}).get("hasNextPage"))
+    button_rows: list[list[InlineKeyboardButton]] = []
+    nav_row = _build_page_nav_row(
+        page_num,
+        has_next,
+        prev_callback=f"stuani_{page_num - 1}_{studio_id}_{studio_page}_{query}_{auth}_{target_user}",
+        next_callback=f"stuani_{page_num + 1}_{studio_id}_{studio_page}_{query}_{auth}_{target_user}",
+    )
+    if nav_row:
+        button_rows.append(nav_row)
+    button_rows.append(
+        [
+            InlineKeyboardButton(
+                "Back",
+                callback_data=f"pgstudio_{studio_page}_{query}_{auth}_{target_user}",
+            )
+        ]
+    )
+    return "\n".join(lines), InlineKeyboardMarkup(button_rows)
+
+
+async def get_all_tags(text: str | None = None) -> str:
+    """Return formatted list of SFW (or NSFW if 'nsfw' in text) AniList media tags."""
+    sfw_tags, nsfw_tags, _ = await _fetch_tag_catalog()
+    want_nsfw = text is not None and "nsfw" in text.lower()
+    selected_tags = nsfw_tags if want_nsfw else sfw_tags
+    if not selected_tags:
+        return "**Tags List:**\n\nNo tags available."
+    return f"**Tags List:**\n\n`{', '.join(selected_tags)}`"
+
+
+async def get_all_genres() -> str:
+    """Return formatted list of all AniList genres."""
+    response = await _query_anilist(GET_GENRES, auth=False)
+    genres = ((response.get("data") or {}).get("GenreCollection")) or []
+    if not genres:
+        return "**Genres List:**\n\nNo genres available."
+    formatted_genres = "\n".join(f"`{genre}`" for genre in genres if genre)
+    return f"**Genres List:**\n\n{formatted_genres}\n"
+
+
+async def get_top_animes(
+    genre_or_tag_arg: str,
+    page: int | str,
+    user: int,
+    sfw: bool = False,
+    cid: int | None = None,
+):
+    """Fetch top-scored anime overall or filtered by genre/tag.
+
+    Returns:
+        1-element `[error_msg]` on failure, or `([caption_text, has_next], image_url)` on success.
+    """
+    page_num = max(1, min(5, _safe_int(page, 1) or 1))
+    genre_or_tag = (genre_or_tag_arg or "None").strip()
+    effective_sfw = bool(sfw) or await _is_sfw_chat(cid)
+    is_nsfw = False
+
+    if genre_or_tag == "None":
+        all_vars: dict[str, Any] = {"page": page_num}
+        if effective_sfw:
+            all_vars["isAdult"] = False
+        response = await _query_anilist(
+            ALLTOP_QUERY,
+            all_vars,
+            auth=False,
+            user=user,
+        )
+        header = "Top animes:\n\n"
+        page_data = (response.get("data") or {}).get("Page") or {}
+        media_items = page_data.get("media") or []
+        if not media_items:
+            return list(_NOT_FOUND)
+    else:
+        variables: dict[str, Any] = {"gnr": genre_or_tag.lower(), "page": page_num}
+        if effective_sfw:
+            variables["isAdult"] = False
+        header = f"Top animes for genre `{genre_or_tag.capitalize()}`:\n\n"
+        response = await _query_anilist(TOP_QUERY, variables, auth=False, user=user)
+        page_data = (response.get("data") or {}).get("Page") or {}
+        media_items = page_data.get("media") or []
+
+        if media_items:
+            is_nsfw = genre_or_tag.lower() == "hentai"
+        else:
+            header = f"Top animes for tag `{genre_or_tag.capitalize()}`:\n\n"
+            response = await _query_anilist(TOPT_QUERY, variables, auth=False, user=user)
+            page_data = (response.get("data") or {}).get("Page") or {}
+            media_items = page_data.get("media") or []
+            if not media_items:
+                return list(_NOT_FOUND)
+            _, _, nsfw_lower_set = await _fetch_tag_catalog()
+            is_nsfw = genre_or_tag.lower() in nsfw_lower_set
+
+    title_lines = [
+        f"⚬ `{_pick_title(item.get('title'))}`"
+        for item in media_items
+        if isinstance(item, dict)
+    ]
+    page_info = page_data.get("pageInfo") or {}
+    total_count = page_info.get("total", len(title_lines))
+    message_text = (
+        f"{header}" + "\n".join(title_lines) + f"\n\nTotal available animes: `{total_count}`"
+    )
+
+    has_next = bool(page_info.get("hasNextPage"))
+    nav_row = _build_page_nav_row(
+        page_num,
+        has_next,
+        prev_callback=f"topanimu_{genre_or_tag}_{page_num - 1}_{user}",
+        next_callback=f"topanimu_{genre_or_tag}_{page_num + 1}_{user}",
+    )
+    markup = InlineKeyboardMarkup([nav_row]) if nav_row else None
+    return [message_text, is_nsfw], markup
+
+
+async def get_character(
+    query: str,
+    page: int | str,
+    auth: bool = False,
+    user: int | None = None,
+):
+    """Fetch paginated character details including Japanese voice actors."""
+    search_term = await _resolve_cached_query(CHAR_DB, query, "character")
+    if not search_term:
+        return list(_NOT_FOUND)
+
+    response = await _query_anilist(
+        CHARACTER_QUERY,
+        {"search": search_term, "page": max(1, int(page))},
+        auth=auth,
+        user=user,
+    )
+    page_data = (response.get("data") or {}).get("Page") or {}
+    characters = page_data.get("characters") or []
+    if not characters:
+        return list(_NOT_FOUND)
+
+    char_data = characters[0]
+    char_id = char_data.get("id")
+    name_info = char_data.get("name") or {}
+    full_name = name_info.get("full") or "Unknown"
+    native_name = name_info.get("native")
+    image_url = (char_data.get("image") or {}).get("large") or _FALLBACK_IMAGE_URL
+    site_url = char_data.get("siteUrl") or f"https://anilist.co/character/{char_id}"
+    is_fav = bool(char_data.get("isFavourite"))
+
+    voice_actors: list[str] = []
+    media_edges = ((char_data.get("media") or {}).get("edges")) or []
+    for edge in media_edges:
+        if not isinstance(edge, dict):
+            continue
+        for actor in edge.get("voiceActors") or []:
+            if not isinstance(actor, dict):
+                continue
+            actor_name = (actor.get("name") or {}).get("full")
+            if not actor_name:
+                continue
+            actor_url = actor.get("siteUrl")
+            formatted_actor = f"[{actor_name}]({actor_url})" if actor_url else actor_name
+            if formatted_actor not in voice_actors:
+                voice_actors.append(formatted_actor)
+
+    displayed_vas = voice_actors[:10]
+    if len(displayed_vas) > 1:
+        va_joined = f"{', '.join(displayed_vas[:-1])} and {displayed_vas[-1]}"
+        va_section = f"\n**Voice Actors:** {va_joined}\n"
+    elif len(displayed_vas) == 1:
+        va_section = f"\n**Voice Actors:** {displayed_vas[0]}\n"
+    else:
+        va_section = ""
+
+    native_line = f"__{native_name}__\n" if native_name else ""
+    caption_text = (
+        f"\n{native_line}"
+        f"(`{full_name}`)\n"
+        f"**ID:** {char_id}\n"
+        f"{va_section}\n"
+        f"<a href='{site_url}'>Visit Website</a>"
+    )
+    has_next = bool((page_data.get("pageInfo") or {}).get("hasNextPage"))
+    return image_url, [caption_text, has_next], [char_id, is_fav]
+
+
+def _staff_detail_lines(staff: dict[str, Any], full_name: str) -> list[str]:
+    """Header, ID, optional personal facts, birth/death dates and a spoiler-free bio."""
+    native_name = (staff.get("name") or {}).get("native")
+    header = f"**{full_name}**" + (f" (`{native_name}`)" if native_name else "")
+    details = [header, f"**ID:** `{staff.get('id')}`"]
+    for label, field in (
+        ("Age", "age"),
+        ("Gender", "gender"),
+        ("Hometown", "homeTown"),
+        ("Blood Type", "bloodType"),
+    ):
+        if staff.get(field):
+            details.append(f"**{label}:** `{staff[field]}`")
+    for label, field in (("Born", "dateOfBirth"), ("Died", "dateOfDeath")):
+        date_text = _format_fuzzy_date(staff.get(field))
+        if date_text != "Unknown":
+            details.append(f"**{label}:** `{date_text}`")
+    cleaned_bio, _ = _clean_description(
+        staff.get("description"),
+        max_length=350,
+        strip_spoilers=True,
+    )
+    if cleaned_bio:
+        details.append(f"\n{cleaned_bio}")
+    return details
+
+
+def _staff_credit_lines(staff: dict[str, Any], bot_username: str) -> list[str]:
+    """HTML "• Title — Role" lines for each production credit."""
+    lines: list[str] = []
+    for edge in ((staff.get("staffMedia") or {}).get("edges")) or []:
+        if not isinstance(edge, dict):
+            continue
+        node = edge.get("node") or {}
+        media_id = node.get("id", "")
+        media_url = _bot_or_anilist_url(
+            bot_username, "anime", media_id,
+            node.get("siteUrl") or f"https://anilist.co/anime/{media_id}",
+        )
+        role_label = edge.get("staffRole") or "Staff"
+        lines.append(
+            f'• <a href="{html.escape(media_url, quote=True)}">{html.escape(_pick_title(node.get("title")))}</a>'
+            f" — {html.escape(role_label)}"
+        )
+    return lines
+
+
+def _voiced_character_lines(staff: dict[str, Any], bot_username: str) -> list[str]:
+    """HTML "• Character (ROLE) — first show" lines for each voiced character."""
+    lines: list[str] = []
+    for edge in ((staff.get("characters") or {}).get("edges")) or []:
+        if not isinstance(edge, dict):
+            continue
+        node = edge.get("node") or {}
+        char_name = (node.get("name") or {}).get("full") or "Unknown"
+        char_id = node.get("id", "")
+        char_url = _bot_or_anilist_url(
+            bot_username, "char", char_id,
+            node.get("siteUrl") or f"https://anilist.co/character/{char_id}",
+        )
+        char_role = edge.get("role") or "?"
+        appearances = edge.get("media") or []
+        first_media_title = (
+            _pick_title(appearances[0].get("title"))
+            if appearances and isinstance(appearances[0], dict)
+            else ""
+        )
+        media_suffix = f" — <i>{html.escape(first_media_title)}</i>" if first_media_title else ""
+        lines.append(
+            f'• <a href="{html.escape(char_url, quote=True)}">{html.escape(char_name)}</a>'
+            f" ({html.escape(char_role)}){media_suffix}"
+        )
+    return lines
+
+
+async def get_staff(query: str | int, page: int = 1) -> dict[str, Any] | None:
+    """Fetch staff / voice actor bio, production credits, and voiced characters."""
+    page_num = max(1, min(5, _safe_int(page, 1) or 1))
+    variables: dict[str, Any] = {"page": page_num}
+    query_str = str(query).strip()
+    if query_str.isdigit():
+        variables["id"] = int(query_str)
+    else:
+        variables["search"] = query_str
+
+    response = await _query_anilist(STAFF_QUERY, variables, auth=False)
+    page_data = (response.get("data") or {}).get("Page") or {}
+    staff_list = page_data.get("staff") or []
+    if not staff_list or not isinstance(staff_list[0], dict):
+        return None
+
+    staff = staff_list[0]
+    staff_id = staff.get("id")
+    full_name = (staff.get("name") or {}).get("full") or "Unknown"
+    bot_username = _bot_username()
+    media_text = _join_lines_within_limit(
+        _staff_credit_lines(staff, bot_username), "No staff credits found."
+    )
+    char_text = _join_lines_within_limit(
+        _voiced_character_lines(staff, bot_username), "No voiced characters found."
+    )
+    return {
+        "id": staff_id,
+        "caption": "\n".join(_staff_detail_lines(staff, full_name)),
+        "image": (staff.get("image") or {}).get("large"),
+        "siteUrl": staff.get("siteUrl") or f"https://anilist.co/staff/{staff_id}",
+        "media_text": f"<b>Staff Credits for {html.escape(full_name)}:</b>\n\n{media_text}",
+        "char_text": f"<b>Characters Voiced by {html.escape(full_name)}:</b>\n\n{char_text}",
+        "page_info": page_data.get("pageInfo") or {},
+    }
+
+
+async def get_watch_links(id_: int | str) -> str:
+    """List official streaming sites AniList records for an anime (HTML)."""
+    media_id = _safe_int(id_)
+    if media_id is None:
+        return "Invalid anime ID."
+    response = await _query_anilist(WATCH_LINKS_QUERY, {"id": media_id}, auth=False)
+    media_data = (response.get("data") or {}).get("Media")
+    if not isinstance(media_data, dict):
+        # AniList answers a missing id with a "Not Found." error, so only other errors are failures.
+        error = _extract_error_message(response)
+        if error and "not found" not in error.lower():
+            return f"Couldn't load streaming links: {html.escape(error)}"
+        return "Anime not found."
+    title = html.escape(_pick_title(media_data.get("title"), prefer_english=True))
+    site_url = media_data.get("siteUrl") or f"https://anilist.co/anime/{media_id}"
+
+    lines: list[str] = []
+    seen_urls: set[str] = set()
+    for link in media_data.get("externalLinks") or []:
+        if not isinstance(link, dict) or link.get("type") != "STREAMING" or link.get("isDisabled"):
+            continue
+        url = link.get("url")
+        if not url or url in seen_urls:
+            continue
+        seen_urls.add(url)
+        language = f" ({html.escape(link['language'])})" if link.get("language") else ""
+        site = html.escape(link.get("site") or "Link")
+        lines.append(f'• <a href="{html.escape(url, quote=True)}">{site}</a>{language}')
+
+    if not lines:
+        return (
+            f"No official streaming links are listed on AniList for <b>{title}</b>.\n"
+            f'<a href="{html.escape(site_url, quote=True)}">AniList page</a>'
+        )
+    return f"<b>Where to watch {title}</b>\n\n" + "\n".join(lines)
+
+
+async def get_birthday_characters(sfw: bool = False) -> str:
+    """Most-favourited characters whose birthday is today on AniList (HTML)."""
+    response = await _query_anilist(BIRTHDAY_CHARACTERS_QUERY, {}, auth=False)
+    page = (response.get("data") or {}).get("Page")
+    error = _extract_error_message(response)
+    if error and not isinstance(page, dict):
+        return f"Couldn't load today's birthdays: {html.escape(error)}"
+    characters = (page or {}).get("characters") or []
+    bot_user = _bot_username()
+    lines: list[str] = []
+    for char in characters:
+        if not isinstance(char, dict) or not char.get("id"):
+            continue
+        nodes = ((char.get("media") or {}).get("nodes")) or []
+        top_media = nodes[0] if nodes and isinstance(nodes[0], dict) else {}
+        if sfw and top_media.get("isAdult"):
+            continue
+        name = html.escape((char.get("name") or {}).get("full") or "Unknown")
+        char_url = (
+            f"https://t.me/{bot_user}?start=char_{char['id']}"
+            if bot_user
+            else f"https://anilist.co/character/{char['id']}"
+        )
+        show = _pick_title(top_media.get("title"), prefer_english=True) if top_media else ""
+        show_part = f" — <i>{html.escape(show)}</i>" if show else ""
+        favourites = char.get("favourites") or 0
+        lines.append(f'• <a href="{html.escape(char_url, quote=True)}">{name}</a>{show_part} (❤ {favourites:,})')
+    if not lines:
+        return "No character birthdays found for today."
+    return "🎂 <b>Characters born today</b>\n\n" + "\n".join(lines)

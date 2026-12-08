@@ -518,6 +518,93 @@ class TestProgressButtons(unittest.TestCase):
             self.assertLessEqual(len(data.encode("utf-8")), MAX_CALLBACK_BYTES, data)
 
 
+class TestCallbackAuthorization(unittest.TestCase):
+    def setUp(self):
+        from anibot.utils import helper
+
+        self.helper = helper
+        self.handler = mock.AsyncMock(__name__="handler")
+        self.dispatch = helper.check_user(self.handler)
+        self.chat = types.SimpleNamespace(id=-1234)
+        self.client = types.SimpleNamespace(get_messages=mock.AsyncMock())
+        self.cq = types.SimpleNamespace(
+            from_user=types.SimpleNamespace(id=42),
+            data="sample_next_42",
+            message=self.message("sample_next_42"),
+            answer=mock.AsyncMock(),
+        )
+        for name, value in (
+            ("OWNER", {12345}),
+            ("is_user_ignored", mock.AsyncMock(return_value=False)),
+            ("_record_spam_and_check_ban", mock.AsyncMock(return_value=None)),
+            ("CONNECTED_CHANNELS", types.SimpleNamespace(find_one=mock.AsyncMock())),
+        ):
+            patch = mock.patch.object(helper, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def message(self, data, *, chat=None, message_id=7):
+        button = self.helper.InlineKeyboardButton("Next", callback_data=data)
+        return types.SimpleNamespace(
+            chat=chat or self.chat,
+            id=message_id,
+            reply_markup=self.helper.InlineKeyboardMarkup([[button]]),
+        )
+
+    @async_test
+    async def test_requires_exact_button_on_current_target(self):
+        for current in (
+            self.message("sample_next_73"),
+            self.message("sample_back_42"),
+            self.message(self.cq.data, chat=types.SimpleNamespace(id=-4321)),
+            self.message(self.cq.data, message_id=8),
+            types.SimpleNamespace(chat=self.chat, id=7, reply_markup=None),
+            None,
+        ):
+            with self.subTest(current=current):
+                self.client.get_messages.return_value = current
+                await self.dispatch(self.client, self.cq)
+                self.handler.assert_not_awaited()
+        self.assertEqual(self.cq.answer.await_count, 6)
+
+    @async_test
+    async def test_requires_a_chat_message_target(self):
+        self.cq.message = None
+        await self.dispatch(self.client, self.cq)
+        self.client.get_messages.assert_not_awaited()
+        self.handler.assert_not_awaited()
+
+    @async_test
+    async def test_dispatched_for_requester_on_matching_message(self):
+        self.client.get_messages.return_value = self.message(self.cq.data)
+        await self.dispatch(self.client, self.cq)
+        self.client.get_messages.assert_awaited_once_with(self.chat.id, 7, replies=0)
+        self.handler.assert_awaited_once_with(self.client, self.cq)
+
+    @async_test
+    async def test_matching_channel_button_requires_connected_account(self):
+        self.cq.data = f"sample_next_{CHANNEL_ID}"
+        self.client.get_messages.return_value = self.message(self.cq.data)
+        connected = self.helper.CONNECTED_CHANNELS.find_one
+        connected.return_value = {"usr": 73}
+        await self.dispatch(self.client, self.cq)
+        self.handler.assert_not_awaited()
+        connected.return_value = {"usr": self.cq.from_user.id}
+        await self.dispatch(self.client, self.cq)
+        connected.assert_awaited_with({"_id": str(CHANNEL_ID)})
+        self.handler.assert_awaited_once_with(self.client, self.cq)
+
+    @async_test
+    async def test_bot_owner_can_only_use_issued_buttons(self):
+        self.cq.from_user.id = 12345
+        self.client.get_messages.return_value = self.message("sample_back_42")
+        await self.dispatch(self.client, self.cq)
+        self.handler.assert_not_awaited()
+        self.client.get_messages.return_value = self.message(self.cq.data)
+        await self.dispatch(self.client, self.cq)
+        self.handler.assert_awaited_once_with(self.client, self.cq)
+
+
 class TestHelperUtilities(unittest.TestCase):
     def test_get_btns_worst_case_callback_lengths(self):
         from anibot.utils.helper import get_btns

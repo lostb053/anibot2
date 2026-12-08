@@ -427,8 +427,41 @@ async def _run_callback(
         if func.__name__ == "tracemoe_btn" and cq.message
         else None
     )
+
+    async def dispatch() -> None:
+        # The clicker controls cq.data, and Kurigram may cache cq.message.
+        # Only accept an action and owner actually issued on the target keyboard.
+        target = cq.message
+        current = None
+        if target and target.chat:
+            try:
+                current = await active_client.get_messages(
+                    target.chat.id, target.id, replies=0
+                )
+            except FloodWait:
+                raise
+            except RPCError as exc:
+                logger.debug("Failed to verify callback keyboard: %s", exc)
+        if (
+            current
+            and current.chat
+            and current.chat.id == target.chat.id
+            and current.id == target.id
+            and isinstance(current.reply_markup, InlineKeyboardMarkup)
+            and any(
+                button.callback_data == cq.data
+                for row in current.reply_markup.inline_keyboard
+                for button in row
+            )
+        ):
+            await func(active_client, cq)
+        else:
+            await cq.answer(
+                "This button is unavailable. Open a fresh query.", show_alert=True
+            )
+
     await _execute_with_retry(
-        lambda: func(active_client, cq),
+        dispatch,
         f"Callback:\n{cq.data or ''}",
         log_tag,
         cq=cq,
@@ -445,7 +478,9 @@ def check_user(func):
         user_id = cq.from_user.id
         if await is_user_ignored(user_id):
             return
-        cb_data = cq.data or ""
+        cb_data = cq.data
+        if not isinstance(cb_data, str) or not cb_data:
+            return
         owner_token = cb_data.rsplit("_", 1)[-1] if "_" in cb_data else ""
         is_channel_query = owner_token.startswith("-100")
         is_numeric_token = bool(owner_token) and owner_token.removeprefix("-").isdigit()

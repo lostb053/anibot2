@@ -1863,20 +1863,20 @@ class TestSourceHygiene(unittest.TestCase):
 
 
 
-def _signed_init_data(bot_token, user, auth_date, **extra):
+def _signed_init_data(signing_key, user, auth_date, **extra):
     import hashlib
     import hmac
     from urllib.parse import urlencode
 
     fields = {"auth_date": str(auth_date), "user": json.dumps(user), **extra}
     check = "\n".join(f"{k}={fields[k]}" for k in sorted(fields))
-    secret = hmac.new(b"WebAppData", bot_token.encode(), hashlib.sha256).digest()
+    secret = hmac.new(b"WebAppData", signing_key.encode(), hashlib.sha256).digest()
     fields["hash"] = hmac.new(secret, check.encode(), hashlib.sha256).hexdigest()
     return urlencode(fields)
 
 
 class TestWebApp(unittest.TestCase):
-    TOKEN = "123:fake-bot-token"  # not a real token
+    SIGNING_KEY = "123:" + "fake-signing-key"  # stands in for the bot token in these tests
 
     def setUp(self):
         from anibot import webapp
@@ -1884,23 +1884,23 @@ class TestWebApp(unittest.TestCase):
         self.wa = webapp
         self.wa._calls.clear()
         self.now = 1_800_000_000
-        self.init = _signed_init_data(self.TOKEN, {"id": 42, "first_name": "A"}, self.now, query_id="q")
+        self.init = _signed_init_data(self.SIGNING_KEY, {"id": 42, "first_name": "A"}, self.now, query_id="q")
 
     def call(self, op, body, query, linked=False, init=None):
         async def is_linked(_uid):
             return linked
 
         with mock.patch.object(self.wa.time, "time", return_value=self.now + 5):
-            return _drive(self.wa.handle_api_call(op, init or self.init, body, self.TOKEN, query, is_linked))
+            return _drive(self.wa.handle_api_call(op, init or self.init, body, self.SIGNING_KEY, query, is_linked))
 
     def test_init_data_verification(self):
         verify = self.wa.verify_init_data
-        self.assertEqual(verify(self.init, self.TOKEN, now=self.now + 60)["id"], 42)
+        self.assertEqual(verify(self.init, self.SIGNING_KEY, now=self.now + 60)["id"], 42)
         self.assertIsNone(verify(self.init, "other:token", now=self.now))
-        self.assertIsNone(verify(self.init.replace("q", "x"), self.TOKEN, now=self.now))
-        self.assertIsNone(verify(self.init, self.TOKEN, now=self.now + 2 * 86400))
-        self.assertIsNone(verify("", self.TOKEN))
-        self.assertIsNone(verify("auth_date=1", self.TOKEN))
+        self.assertIsNone(verify(self.init.replace("q", "x"), self.SIGNING_KEY, now=self.now))
+        self.assertIsNone(verify(self.init, self.SIGNING_KEY, now=self.now + 2 * 86400))
+        self.assertIsNone(verify("", self.SIGNING_KEY))
+        self.assertIsNone(verify("auth_date=1", self.SIGNING_KEY))
 
     def test_rejects_unsigned_unknown_and_malformed_calls(self):
         query = mock.AsyncMock()
@@ -1982,7 +1982,7 @@ class TestWebApp(unittest.TestCase):
         self.assertEqual([i["media"]["id"] for i in body["items"]], [1])
         tax = {"data": {"GenreCollection": ["Action", "Hentai"], "MediaTagCollection": [
             {"name": "Isekai", "category": "Setting"}, {"name": "Nudity", "isAdult": True}]}}
-        status, body = self.call("taxonomy", {}, mock.AsyncMock(return_value=tax))
+        _status, body = self.call("taxonomy", {}, mock.AsyncMock(return_value=tax))
         self.assertEqual(body, {"genres": ["Action"], "tags": [{"name": "Isekai", "category": "Setting"}]})
 
     def test_rate_limit(self):

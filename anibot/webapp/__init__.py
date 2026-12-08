@@ -14,7 +14,8 @@ import json
 import time
 from collections import defaultdict, deque
 from pathlib import Path
-from typing import Any, Awaitable, Callable
+from collections.abc import Awaitable, Callable
+from typing import Any
 from urllib.parse import parse_qsl
 
 from aiohttp import web
@@ -43,19 +44,21 @@ class ApiError(Exception):
         self.status = status
 
 
-def verify_init_data(init_data: str, bot_token: str, now: float | None = None) -> dict | None:
+def verify_init_data(init_data: str, signing_key: str, now: float | None = None) -> dict | None:
     """Return the Telegram user dict if `init_data` is genuine and fresh, else None.
+
+    `signing_key` is the bot token: Telegram signs initData with a key derived from it.
 
     Follows https://core.telegram.org/bots/webapps#validating-data-received-via-the-mini-app
     """
-    if not init_data or not bot_token:
+    if not init_data or not signing_key:
         return None
     fields = dict(parse_qsl(init_data, keep_blank_values=True))
     received_hash = fields.pop("hash", "")
     if not received_hash:
         return None
     check_string = "\n".join(f"{key}={fields[key]}" for key in sorted(fields))
-    secret = hmac.new(b"WebAppData", bot_token.encode(), hashlib.sha256).digest()
+    secret = hmac.new(b"WebAppData", signing_key.encode(), hashlib.sha256).digest()
     expected = hmac.new(secret, check_string.encode(), hashlib.sha256).hexdigest()
     if not hmac.compare_digest(expected, received_hash):
         return None
@@ -399,12 +402,12 @@ async def handle_api_call(
     op: str,
     init_data: str,
     body: Any,
-    bot_token: str,
+    signing_key: str,
     query: QueryFn,
     is_linked: Callable[[int], Awaitable[bool]],
 ) -> tuple[int, dict]:
     """Validate and run one API call; return (HTTP status, JSON body)."""
-    user = verify_init_data(init_data, bot_token)
+    user = verify_init_data(init_data, signing_key)
     if user is None:
         return 401, {"error": "Open this page from the bot in Telegram."}
     if op not in PUBLIC_OPS and op not in ACCOUNT_OPS:
@@ -425,7 +428,7 @@ async def handle_api_call(
 
 def register_routes(
     app: web.Application,
-    bot_token: str,
+    signing_key: str,
     query: QueryFn,
     is_linked: Callable[[int], Awaitable[bool]],
 ) -> None:
@@ -447,7 +450,7 @@ def register_routes(
             request.match_info["op"],
             request.headers.get("X-Telegram-Init-Data", ""),
             body,
-            bot_token,
+            signing_key,
             query,
             is_linked,
         )

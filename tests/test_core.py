@@ -833,7 +833,109 @@ class TestOAuthCodeExchange(unittest.TestCase):
         self.anilist.PIC_LS.clear()
 
 
+class TestMediaToImage(unittest.TestCase):
+    """Pin every branch of helper.media_to_image (download, sticker/video conversion, failures)."""
+
+    def setUp(self):
+        import tempfile
+
+        from anibot.utils import helper
+
+        self.helper = helper
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def _run(self, replied, download_ext=".bin", download_ok=True, convert_ok=True, replace_ok=True):
+        tmp = self.tmp.name
+        status = mock.MagicMock()
+        status.edit_text = mock.AsyncMock()
+        status.delete = mock.AsyncMock()
+        client = mock.MagicMock()
+
+        async def download(media, file_name):
+            if not download_ok:
+                return None
+            path = file_name + download_ext
+            Path(path).write_bytes(b"data")
+            return path
+
+        conversions = []
+
+        async def make_output(*args):
+            conversions.append(args)
+            if convert_ok:
+                Path(args[-1]).write_bytes(b"img")
+
+        client.download_media = mock.AsyncMock(side_effect=download)
+        replace = os.replace if replace_ok else mock.MagicMock(side_effect=OSError)
+        with mock.patch.object(self.helper, "DOWN_PATH", tmp), \
+                mock.patch.object(self.helper, "_exec_args", mock.AsyncMock(side_effect=make_output)), \
+                mock.patch.object(self.helper, "take_screen_shot", mock.AsyncMock(side_effect=make_output)), \
+                mock.patch.object(self.helper.asyncio, "sleep", mock.AsyncMock()), \
+                mock.patch.object(self.helper.os, "replace", replace):
+            result = _drive(self.helper.media_to_image(client, None, status, replied))
+        edits = [c.args[0] for c in status.edit_text.await_args_list]
+        leftovers = sorted(name.rsplit(".", 1)[-1] for name in os.listdir(tmp))
+        suffix = os.path.splitext(result)[1] if result else None
+        for args in conversions:
+            # Every converter reads the downloaded file and writes the path that gets returned.
+            source, target = (args[-2], args[-1]) if len(args) > 3 else (args[0], args[2])
+            self.assertTrue(source.startswith(os.path.join(tmp, "")) and source.endswith(download_ext))
+            self.assertEqual(target if convert_ok else None, result)
+            if len(args) > 3:
+                self.assertEqual(args[:-2], ("lottie_convert.py", "--frame", "0", "-if", "lottie", "-of", "png"))
+        return suffix, edits, leftovers, status.delete.await_count
+
+    @staticmethod
+    def _replied(**kwargs):
+        fields = {"photo": None, "sticker": None, "animation": None, "video": None}
+        fields.update(kwargs)
+        return SimpleNamespace(**fields)
+
+    @staticmethod
+    def _sticker(file_name="s.webp", animated=False, video=False):
+        return SimpleNamespace(file_name=file_name, is_animated=animated, is_video=video)
+
+    def test_branches(self):
+        photo = self._replied(photo=object())
+        tgs = self._replied(sticker=self._sticker("a.tgs", animated=True))
+        webm = self._replied(sticker=self._sticker("v.webm", video=True))
+        webp = self._replied(sticker=self._sticker("s.webp"))
+        video = self._replied(video=object())
+        cases = [
+            (self._replied(), {}, (None, ["Media Type Is Invalid !"], [], 1)),
+            (photo, {"download_ok": False}, (None, ["Failed to download media."], [], 1)),
+            (photo, {"download_ext": ".jpg"}, (".jpg", [], ["jpg"], 0)),
+            (tgs, {}, (".png", [], ["png"], 0)),
+            (tgs, {"convert_ok": False}, (None, ["Failed to convert animated sticker to image."], [], 1)),
+            (webm, {}, (".jpg", ["`Converting Media To Image ...`"], ["jpg"], 0)),
+            (video, {"convert_ok": False},
+             (None, ["`Converting Media To Image ...`", "Failed to extract image frame from media."], [], 1)),
+            (webp, {"download_ext": ".webp"}, (".png", [], ["png"], 0)),
+            (webp, {"download_ext": ".webp", "replace_ok": False}, (None, ["```Sticker not found...```"], [], 1)),
+        ]
+        for replied, kwargs, expected in cases:
+            for name in os.listdir(self.tmp.name):
+                os.remove(os.path.join(self.tmp.name, name))
+            with self.subTest(replied=replied, **kwargs):
+                self.assertEqual(self._run(replied, **kwargs), expected)
+
+
 class TestTraceMoeFrames(unittest.TestCase):
+    def test_search_frames_retries_server_error_once(self):
+        from anibot.plugins import tracemoepy as tm
+
+        server_error = tm.ServerError
+        tracer = mock.MagicMock()
+        tracer.search = mock.AsyncMock(side_effect=[
+            server_error(), {"result": [{"a": 1}]},   # frame 1: retry succeeds
+            server_error(), server_error(),            # frame 2: skipped
+            {"result": []},                            # frame 3: no match
+        ])
+        with mock.patch.object(tm, "get_session", mock.AsyncMock()), \
+                mock.patch.object(tm.tracemoepy, "AsyncTrace", return_value=tracer):
+            self.assertEqual(_drive(tm._search_frames(["f1", "f2", "f3"])), [[{"a": 1}]])
+
     def test_frame_timestamps_scale_with_duration(self):
         from anibot.plugins.tracemoepy import frame_timestamps
 
@@ -1003,13 +1105,13 @@ class TestDataParserHelpers(unittest.TestCase):
             {"relationType": "PREQUEL", "node": {"type": "ANIME", "id": 3, "title": {"romaji": "Second"}}},
             {"relationType": "SEQUEL", "node": {"type": "ANIME", "title": {"romaji": "No Id"}}},
         ]
-        pre_line, pre_id, seq_line, seq_id = self.dp._extract_relations(edges, list(labels))
+        pre_line, pre_id, seq_line, seq_id = self.dp._extract_relations(edges, dict(labels))
         self.assertEqual(pre_id, 2)
         self.assertIn("`S0`", pre_line)
-        self.assertIn(labels[10], pre_line)
+        self.assertIn(labels["prequel"], pre_line)
         self.assertEqual(seq_id, "None")
         self.assertIn("No Id", seq_line)
-        self.assertEqual(self.dp._extract_relations([], list(labels)), ("", "None", "", "None"))
+        self.assertEqual(self.dp._extract_relations([], dict(labels)), ("", "None", "", "None"))
 
     def test_pick_title_and_heading(self):
         self.assertEqual(self.dp._pick_title(None), "Unknown")
@@ -1031,7 +1133,7 @@ class TestDataParserHelpers(unittest.TestCase):
         self.assertEqual(self.dp._format_fuzzy_date(None), "Unknown")
         self.assertEqual(self.dp._extract_error_message({"errors": [{"message": "Bad"}]}), "Bad")
         self.assertIsNone(self.dp._extract_error_message({"data": {}}))
-        labels = list(self.dp._UI_LABELS)
+        labels = dict(self.dp._UI_LABELS)
         self.assertEqual(self.dp._format_user_entry({}, False, "", "", labels), (False, "", ""))
         in_list, entry_id, line = self.dp._format_user_entry(
             {"mediaListEntry": {"status": "CURRENT", "score": 8, "id": 5}}, True, ", in Favourites", "• ", labels

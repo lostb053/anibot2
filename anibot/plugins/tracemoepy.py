@@ -278,6 +278,56 @@ def _build_trace_buttons(
     return InlineKeyboardMarkup(rows)
 
 
+async def _search_frames(frame_paths: list[str]) -> list[list[dict]]:
+    """trace.moe results for each frame that matched; a ServerError is retried once, then skipped."""
+    session = await get_session()
+    tracemoe = tracemoepy.AsyncTrace(session=session)
+    frames_results: list[list[dict]] = []
+    for frame_path in frame_paths:
+        try:
+            search_data = await tracemoe.search(frame_path, upload_file=True)
+        except ServerError:
+            try:
+                search_data = await tracemoe.search(frame_path, upload_file=True)
+            except ServerError:
+                continue
+        res = (search_data or {}).get("result") or []
+        if res:
+            frames_results.append(res)
+    return frames_results
+
+
+async def _report_trace_failure(status_msg: Message, replied: Message, fallback: str) -> None:
+    """Show the last traceback line to the user and log the full traceback (call from except)."""
+    trace_str = format_exc()
+    err_lines = [ln for ln in trace_str.splitlines() if ln.strip()]
+    summary_line = err_lines[-1] if err_lines else fallback
+    await status_msg.edit_text(
+        f"{summary_line}\n\nTrying again in 2-3 minutes might just fix this"
+    )
+    await clog("ANIBOT", trace_str, "TRACEMOE", replied=replied)
+
+
+async def _send_trace_result(
+    message: Message, caption: str, preview_url: str | None, is_nsfw_blocked: bool, markup
+) -> None:
+    """Reply with the match: NSFW placeholder, the preview clip, or text when there is no preview."""
+    if is_nsfw_blocked:
+        await message.reply_photo(
+            random.choice(no_pic),
+            caption="The results seems to be 18+ and not allowed in this group",
+            reply_markup=markup,
+        )
+    elif preview_url:
+        try:
+            await message.reply_video(preview_url, caption=caption, reply_markup=markup)
+        except (WebpageMediaEmpty, WebpageCurlFailed):
+            # Telegram could not fetch trace.moe's preview clip; show a placeholder image instead.
+            await message.reply_photo(failed_pic, caption=caption, reply_markup=markup)
+    else:
+        await message.reply_text(caption, reply_markup=markup)
+
+
 @anibot.on_message(_REVERSE_FILTER)
 @anibot.on_edited_message(_REVERSE_FILTER)
 @control_user
@@ -309,20 +359,8 @@ async def reverse_search_cmd(client: Client, message: Message):
         if not frame_paths:
             return
 
-        session = await get_session()
-        tracemoe = tracemoepy.AsyncTrace(session=session)
         try:
-            for frame_path in frame_paths:
-                try:
-                    search_data = await tracemoe.search(frame_path, upload_file=True)
-                except ServerError:
-                    try:
-                        search_data = await tracemoe.search(frame_path, upload_file=True)
-                    except ServerError:
-                        continue
-                res = (search_data or {}).get("result") or []
-                if res:
-                    frames_results.append(res)
+            frames_results = await _search_frames(frame_paths)
         except (aiohttp.ClientError, asyncio.TimeoutError):
             await status_msg.edit_text(
                 "Request to trace.moe timed out.\n\n"
@@ -330,13 +368,7 @@ async def reverse_search_cmd(client: Client, message: Message):
             )
             return
         except Exception:
-            trace_str = format_exc()
-            err_lines = [ln for ln in trace_str.splitlines() if ln.strip()]
-            summary_line = err_lines[-1] if err_lines else "Reverse search failed"
-            await status_msg.edit_text(
-                f"{summary_line}\n\nTrying again in 2-3 minutes might just fix this"
-            )
-            await clog("ANIBOT", trace_str, "TRACEMOE", replied=replied)
+            await _report_trace_failure(status_msg, replied, "Reverse search failed")
             return
     finally:
         for fp in frame_paths:
@@ -371,31 +403,9 @@ async def reverse_search_cmd(client: Client, message: Message):
     )
 
     try:
-        if is_nsfw_blocked:
-            await message.reply_photo(
-                random.choice(no_pic),
-                caption="The results seems to be 18+ and not allowed in this group",
-                reply_markup=markup,
-            )
-        elif preview_url:
-            try:
-                await message.reply_video(
-                    preview_url, caption=caption, reply_markup=markup
-                )
-            except (WebpageMediaEmpty, WebpageCurlFailed):
-                await message.reply_photo(
-                    failed_pic, caption=caption, reply_markup=markup
-                )
-        else:
-            await message.reply_text(caption, reply_markup=markup)
+        await _send_trace_result(message, caption, preview_url, is_nsfw_blocked, markup)
     except Exception:
-        trace_str = format_exc()
-        err_lines = [ln for ln in trace_str.splitlines() if ln.strip()]
-        summary_line = err_lines[-1] if err_lines else "Failed to send result"
-        await status_msg.edit_text(
-            f"{summary_line}\n\nTrying again in 2-3 minutes might just fix this"
-        )
-        await clog("ANIBOT", trace_str, "TRACEMOE", replied=replied)
+        await _report_trace_failure(status_msg, replied, "Failed to send result")
         return
 
     with suppress(RPCError):

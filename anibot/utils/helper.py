@@ -511,6 +511,50 @@ async def _exec_args(*args: str) -> Tuple[str, str, int, int]:
     )
 
 
+async def _fail_status(status_msg: Message, text: str) -> None:
+    """Show an error on the status message for 5 seconds, then delete it."""
+    await status_msg.edit_text(text)
+    await asyncio.sleep(5)
+    await _safe_delete(status_msg)
+
+
+def _remove_if_exists(path: str) -> None:
+    if os.path.exists(path):
+        os.remove(path)
+
+
+def _sticker_kind(sticker, downloaded_path: str) -> str | None:
+    """Classify a sticker as "tgs" (Lottie), "video" (WebM) or "webp"; None for non-stickers.
+
+    Telegram's flags are not always set, so the file extension is checked as a fallback.
+    """
+    if not sticker:
+        return None
+    names = ((sticker.file_name or "").lower(), downloaded_path.lower())
+    if getattr(sticker, "is_animated", False) or any(n.endswith(".tgs") for n in names):
+        return "tgs"
+    if getattr(sticker, "is_video", False) or any(n.endswith(".webm") for n in names):
+        return "video"
+    if any(n.endswith(".webp") for n in names):
+        return "webp"
+    return None
+
+
+async def _convert_or_fail(
+    convert, downloaded: str, output_path: str, status_msg: Message, failure_text: str
+) -> Optional[str]:
+    """Run `convert()`, always drop the download, and return output_path if it is non-empty."""
+    try:
+        await convert()
+    finally:
+        _remove_if_exists(downloaded)
+    if os.path.exists(output_path) and os.path.getsize(output_path) > 0:
+        return output_path
+    _remove_if_exists(output_path)
+    await _fail_status(status_msg, failure_text)
+    return None
+
+
 async def media_to_image(
     client, message: Message, status_msg: Message, replied: Message
 ) -> Optional[str]:
@@ -522,9 +566,7 @@ async def media_to_image(
         or replied.video
     )
     if not media:
-        await status_msg.edit_text("Media Type Is Invalid !")
-        await asyncio.sleep(5)
-        await _safe_delete(status_msg)
+        await _fail_status(status_msg, "Media Type Is Invalid !")
         return None
 
     os.makedirs(DOWN_PATH, exist_ok=True)
@@ -533,90 +575,41 @@ async def media_to_image(
         file_name=os.path.join(DOWN_PATH, rand_key()),
     )
     if not downloaded or not os.path.exists(downloaded):
-        await status_msg.edit_text("Failed to download media.")
-        await asyncio.sleep(5)
-        await _safe_delete(status_msg)
+        await _fail_status(status_msg, "Failed to download media.")
         return None
 
     out_dir = os.path.dirname(downloaded) or DOWN_PATH
-    sticker = replied.sticker
-    sticker_name = ((sticker.file_name or "") if sticker else "").lower()
-    lower_path = downloaded.lower()
+    kind = _sticker_kind(replied.sticker, downloaded)
 
-    is_tgs = bool(
-        sticker
-        and (
-            getattr(sticker, "is_animated", False)
-            or sticker_name.endswith(".tgs")
-            or lower_path.endswith(".tgs")
-        )
-    )
-    is_video_sticker = bool(
-        sticker
-        and (
-            getattr(sticker, "is_video", False)
-            or sticker_name.endswith(".webm")
-            or lower_path.endswith(".webm")
-        )
-    )
-    is_webp = bool(
-        sticker
-        and (sticker_name.endswith(".webp") or lower_path.endswith(".webp"))
-    )
-
-    if is_tgs:
+    if kind == "tgs":
         png_file = os.path.join(out_dir, f"{rand_key()}.png")
-        try:
-            await _exec_args(
-                "lottie_convert.py",
-                "--frame",
-                "0",
-                "-if",
-                "lottie",
-                "-of",
-                "png",
-                downloaded,
-                png_file,
-            )
-        finally:
-            if os.path.exists(downloaded):
-                os.remove(downloaded)
-        if not os.path.exists(png_file) or os.path.getsize(png_file) == 0:
-            if os.path.exists(png_file):
-                os.remove(png_file)
-            await status_msg.edit_text("Failed to convert animated sticker to image.")
-            await asyncio.sleep(5)
-            await _safe_delete(status_msg)
-            return None
-        return png_file
+        return await _convert_or_fail(
+            lambda: _exec_args(
+                "lottie_convert.py", "--frame", "0", "-if", "lottie", "-of", "png",
+                downloaded, png_file,
+            ),
+            downloaded, png_file, status_msg,
+            "Failed to convert animated sticker to image.",
+        )
 
-    if is_video_sticker or replied.animation or replied.video:
+    if kind == "video" or replied.animation or replied.video:
         await status_msg.edit_text("`Converting Media To Image ...`")
         jpg_file = os.path.join(out_dir, f"{rand_key()}.jpg")
-        try:
-            await take_screen_shot(downloaded, 0, jpg_file)
-        finally:
-            if os.path.exists(downloaded):
-                os.remove(downloaded)
-        if not os.path.exists(jpg_file) or os.path.getsize(jpg_file) == 0:
-            if os.path.exists(jpg_file):
-                os.remove(jpg_file)
-            await status_msg.edit_text("Failed to extract image frame from media.")
-            await asyncio.sleep(5)
-            await _safe_delete(status_msg)
-            return None
-        return jpg_file
+        return await _convert_or_fail(
+            lambda: take_screen_shot(downloaded, 0, jpg_file),
+            downloaded, jpg_file, status_msg,
+            "Failed to extract image frame from media.",
+        )
 
-    if is_webp:
+    if kind == "webp":
+        # Renamed, not converted: the bytes stay WebP under a .png name, which the
+        # trace.moe / SauceNAO uploads have been accepting.
         png_file = os.path.join(out_dir, f"{rand_key()}.png")
         try:
             os.replace(downloaded, png_file)
         except OSError:
-            if os.path.exists(downloaded):
-                os.remove(downloaded)
-            await status_msg.edit_text("```Sticker not found...```")
-            await asyncio.sleep(5)
-            await _safe_delete(status_msg)
+            _remove_if_exists(downloaded)
+            await _fail_status(status_msg, "```Sticker not found...```")
             return None
         return png_file
 

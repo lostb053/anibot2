@@ -17,7 +17,7 @@ from uuid import uuid4
 from aiohttp import ContentTypeError
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from pyrogram.enums import ChatType
-from pyrogram.errors import FloodWait, MessageNotModified
+from pyrogram.errors import FloodWait, MessageNotModified, RPCError
 from pyrogram.types import (
     CallbackQuery,
     InlineKeyboardButton,
@@ -228,7 +228,7 @@ async def _safe_delete(message: Optional[Message]) -> None:
         return
     try:
         await message.delete()
-    except Exception as exc:
+    except RPCError as exc:
         logger.debug("Failed to delete message: %s", exc)
 
 
@@ -1092,7 +1092,7 @@ async def update_pics_cache() -> None:
         await PIC_DB.drop()
         await PIC_DB.insert_one({"_id": "month", "m": cur_month})
 
-    for link in PIC_LS:
+    for link in list(PIC_LS):
         if (await PIC_DB.find_one({"_id": link})) is not None:
             continue
         await PIC_DB.update_one(
@@ -1151,7 +1151,7 @@ async def update_pics_cache() -> None:
 
 async def remove_useless_elements() -> None:
     to_remove = []
-    for link in PIC_LS:
+    for link in list(PIC_LS):
         if (await PIC_DB.find_one({"_id": link})) is not None:
             to_remove.append(link)
     for link in to_remove:

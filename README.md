@@ -41,6 +41,15 @@ Live bot: [@klein_anibot](https://t.me/klein_anibot)
 - `/score <anime|manga> <id> <0-10>`: set your score (works with any AniList score format; `0` clears it).
 - `/flex`: your AniList stats card. `/me` or `/activity`: recent activity. `/favourites`: your favourites.
 
+### Mini App (`/app`)
+A Telegram Mini App for browsing without typing commands:
+- **Discover**: search anime or manga and narrow it down by several genres and tags at once. Tap a genre or tag once to require it, twice to exclude it. You can also filter by format, status, season, year range and minimum score.
+- **Details**: synopsis, tags, where to watch, characters, related titles and recommendations, with an inline editor for your list status, progress and score.
+- **Schedule**: the next 7 days of episodes, shown in your own timezone.
+- **My List**: your anime or manga list by status, with a one-tap **+1** button for progress.
+
+The app is served by the built-in web server at `/app`. Its API checks Telegram's signed `initData` on every call, so only the fixed operations the app needs are available and your AniList token never leaves the server. Set `WEBAPP_URL` to its public HTTPS address, or leave it empty to use the `ANILIST_REDIRECT_URL` host. To pin it to the chat's menu button, use BotFather's `/setmenubutton`.
+
 ### Inline mode
 Type `@klein_anibot anime|manga|character|staff|flex|user <query>` in any chat to search and share cards without adding the bot.
 
@@ -109,6 +118,7 @@ python -m anibot
 | `TRIGGERS` | Optional | Command prefixes (default: `/ !`) |
 | `PREFERRED_LANGUAGE` | Optional | Target translation language code |
 | `USER_SESSION` | Optional | Pyrogram user session string for preview cache |
+| `WEBAPP_URL` | Optional | Public HTTPS URL of the Mini App (default: `ANILIST_REDIRECT_URL` host + `/app`) |
 | `PORT` | Optional | Built-in OAuth HTTP server port (default: `5000`) |
 
 ## Testing

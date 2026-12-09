@@ -9,14 +9,14 @@ from contextlib import suppress
 from pathlib import Path
 
 from pyrogram import filters
-from pyrogram.enums import ChatType, ParseMode
+from pyrogram.enums import ParseMode
 from pyrogram.errors import MessageNotModified, RPCError
 from pyrogram.types import Message
 
 from .. import BOT_NAME, OWNER, TRIGGERS, anibot
 from ..client import HanabiClient
 from ..utils.bot_config import GIT_DOC_ID, get_config, set_config, unset_config
-from ..utils.helper import OWNER_ONLY, on_command
+from ..utils.helper import OWNER_ONLY, PRIVATE_ONLY, on_command
 
 logger = logging.getLogger(__name__)
 
@@ -135,12 +135,6 @@ async def _delete_quietly(message: Message) -> bool:
 async def _git_set_token(message: Message, value: str) -> None:
     deleted = await _delete_quietly(message)
     note = "" if deleted else "\nI could not delete your message, so delete it yourself."
-    if message.chat.type != ChatType.PRIVATE:
-        await message.reply_text(
-            "That token was sent outside my private chat, so I did not save it. "
-            "Revoke it on GitHub and send a new one here in PM." + note
-        )
-        return
     if not value:
         await message.reply_text("Send it as <code>/git token TOKEN</code>.", parse_mode=ParseMode.HTML)
         return
@@ -188,7 +182,8 @@ _GIT_ACTIONS = {
 }
 
 
-@on_command("git", only=OWNER_ONLY, edited=False)
+# Owner only and private chat only: anywhere else the bot does not react to /git at all.
+@on_command("git", only=OWNER_ONLY & PRIVATE_ONLY, edited=False)
 async def git_cmd(client: HanabiClient, message: Message):
     """Owner, private chat: show help or store the repo, branch and token for self-update."""
     parts = (message.text or "").split(maxsplit=2)
@@ -196,13 +191,6 @@ async def git_cmd(client: HanabiClient, message: Message):
     value = parts[2].strip() if len(parts) > 2 else ""
     if action not in _GIT_ACTIONS and action.startswith(("ghp_", "github_pat_", "gho_", "ghs_")):
         action, value = "token", parts[1].strip()
-    if action == "token":
-        # Handled before the private-chat check so a token posted in a group is deleted too.
-        await _git_set_token(message, value)
-        return
-    if message.chat.type != ChatType.PRIVATE:
-        await message.reply_text("Use /git in my private chat.")
-        return
     handler = _GIT_ACTIONS.get(action)
     if handler is None:
         await message.reply_text(

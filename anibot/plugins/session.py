@@ -28,7 +28,7 @@ from pyrogram.types import Message
 
 from .. import API_HASH, API_ID, OWNER, TRIGGERS, anibot
 from ..utils.bot_config import USER_SESSION_DOC_ID, get_config, set_config, unset_config
-from ..utils.helper import OWNER_ONLY, on_command
+from ..utils.helper import OWNER_ONLY, PRIVATE_ONLY, on_command
 
 logger = logging.getLogger(__name__)
 
@@ -132,12 +132,9 @@ async def _status_text() -> str:
     return f"Stored session for {who}{when}. It is used in place of USER_SESSION from .env."
 
 
-@on_command("generatesession", only=OWNER_ONLY, edited=False)
+@on_command("generatesession", only=OWNER_ONLY & PRIVATE_ONLY, edited=False)
 async def generatesession_cmd(client: Client, message: Message):
     """Start the login conversation, or show / clear the stored session."""
-    if message.chat.type != ChatType.PRIVATE:
-        await message.reply_text("Use /generatesession in my private chat.")
-        return
     user_id = message.from_user.id
     arg = ((message.text or "").split(maxsplit=1) + [""])[1].strip().lower()
     if arg == "status":

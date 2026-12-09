@@ -3247,13 +3247,6 @@ class TestGitCommand(unittest.TestCase):
         set_config.assert_awaited_once_with("git", token="ghp_secret")
         self.assertNotIn("ghp_secret", str(self.message.reply_text.await_args))
 
-    def test_token_in_group_is_deleted_not_saved(self):
-        self.message.chat = SimpleNamespace(id=-100, type=self.ChatType.SUPERGROUP)
-        set_config = self._run("/git token ghp_secret")
-        self.message.delete.assert_awaited_once()
-        set_config.assert_not_awaited()
-        self.assertIn("Revoke", self.message.reply_text.await_args.args[0])
-
     def test_repo_and_help(self):
         set_config = self._run("/git repo lostb053/ani-info")
         set_config.assert_awaited_once_with("git", repo="https://github.com/lostb053/ani-info.git")

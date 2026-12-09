@@ -107,7 +107,7 @@ The container pulls new code by itself, so a rebuild is rarely needed.
 - Changes to the `Dockerfile` or to system packages (apt) still need a rebuild: `docker build` and a new `docker run`.
 - If tracked files were edited inside the checkout, or it holds a local commit that is not on the remote branch, the pull is skipped rather than overwriting them.
 
-Owner commands, private chat only:
+Owner commands. They work only in the bot's private chat; anywhere else the bot ignores them:
 
 | Command | What it does |
 | --- | --- |

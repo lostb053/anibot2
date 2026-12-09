@@ -218,6 +218,12 @@ async def _handle_password(message: Message, state: LoginState, text: str) -> bo
 
 
 async def _save_session(message: Message, state: LoginState) -> None:
+    # /cancel may have run while Telegram was checking the code or password. No await
+    # between this check and `committing`, so cancel and save cannot both win.
+    if _LOGINS.get(message.from_user.id) is not state:
+        with suppress(Exception):
+            await state.client.disconnect()
+        return
     state.committing = True
     me = await state.client.get_me()
     session_string = await state.client.export_session_string()

@@ -3443,6 +3443,31 @@ class TestGenerateSession(unittest.TestCase):
         login_client.send_code.assert_not_awaited()
         self.assertIn("could not delete", msg.reply_text.await_args.args[0])
 
+    def test_cancel_during_sign_in_wins_over_saving(self):
+        import asyncio
+
+        login_client = mock.AsyncMock()
+        set_config = mock.AsyncMock()
+
+        async def flow():
+            state = self.session.LoginState(client=login_client, step=self.session.STEP_CODE)
+            self.session._LOGINS[12345] = state
+
+            async def sign_in(*args):
+                # /cancel lands while Telegram is still checking the code.
+                await self.session.login_reply(None, self._message("/cancel"))
+                return SimpleNamespace(id=7)
+
+            login_client.sign_in.side_effect = sign_in
+            await self.session.login_reply(None, self._message("1 2 3 4 5"))
+
+        with mock.patch.object(self.session, "set_config", set_config), \
+                mock.patch.object(self.session, "_restart", mock.AsyncMock()) as restart:
+            asyncio.run(flow())
+        set_config.assert_not_awaited()
+        restart.assert_not_awaited()
+        login_client.export_session_string.assert_not_awaited()
+
     def test_cancel_and_other_commands(self):
         import asyncio
 

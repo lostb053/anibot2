@@ -3315,6 +3315,30 @@ class TestSelfUpdate(unittest.TestCase):
                 with self.subTest(bad=bad), self.assertRaises(self.su.UpdateError):
                     self.su.Updater(app, "", f"file://{src}", bad).pull()
 
+    def test_bad_branch_leaves_folder_alone_and_retry_keeps_baseline(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src, app = Path(tmp, "src"), Path(tmp, "app")
+            src.mkdir()
+            app.mkdir()
+            _git(src, "init", "-q", "-b", "main")
+            Path(src, "f.txt").write_text("one")
+            _git(src, "add", ".")
+            _git(src, "commit", "-qm", "first")
+            Path(app, "f.txt").write_text("image")
+            with self.assertRaises(self.su.UpdateError):
+                self.su.Updater(app, "", f"file://{src}", "a..b").pull()
+            self.assertFalse(Path(app, ".git").exists())
+            # An interrupted first run (git init done, no commit yet) still records a baseline.
+            _git(app, "init", "-q")
+            _git(app, "remote", "add", "origin", f"file://{src}")
+            updater = self.su.Updater(app, "", "", "main")
+            self.assertTrue(updater.pull()[0])
+            self.assertTrue(updater.previous)
+            updater.rollback()
+            self.assertEqual(Path(app, "f.txt").read_text(), "image")
+
     def test_env_overrides_stored_settings(self):
         stored = {"token": "db-token", "repo": "a/db", "branch": "dev"}
         with mock.patch.dict(os.environ, {"GIT_TOKEN": "", "GIT_REPO": "", "GIT_BRANCH": ""}):

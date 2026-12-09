@@ -210,8 +210,9 @@ class Updater:
 
     def pull(self) -> tuple[bool, str]:
         """Fetch the branch and move to it. Returns (changed, summary)."""
-        fresh = self._prepare_repo()
-        self._check_branch()
+        self._check_branch()  # before touching the repository, so a bad name changes nothing
+        # No HEAD yet also counts as fresh: an earlier first run may have stopped after `git init`.
+        fresh = self._prepare_repo() or not self._head()
         shallow = fresh or self.git("rev-parse", "--is-shallow-repository", check=False).stdout.strip() == "true"
         if fresh:
             self._commit_baseline()

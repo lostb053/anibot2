@@ -122,6 +122,7 @@ def _in_login(_, __, message: Message) -> bool:
 
 
 login_reply_filter = filters.create(_in_login)
+_START_LOCK = asyncio.Lock()
 
 
 async def _status_text() -> str:
@@ -147,16 +148,20 @@ async def generatesession_cmd(client: Client, message: Message):
         await message.reply_text("Stored session removed. Restarting; the bot now uses USER_SESSION from .env, if set.")
         await _restart()
         return
-    await _end_login(user_id)
-    login_client = _make_login_client()
-    try:
-        await login_client.connect()
-    except Exception as exc:
-        await message.reply_text(f"Could not connect to Telegram: {type(exc).__name__}")
-        return
-    state = LoginState(client=login_client)
-    _LOGINS[user_id] = state
-    state.expiry_task = asyncio.create_task(_expire_login(user_id, state))
+    # One start at a time, so two quick /generatesession calls can't leave an orphaned client.
+    async with _START_LOCK:
+        await _end_login(user_id)
+        login_client = _make_login_client()
+        try:
+            await login_client.connect()
+        except Exception as exc:
+            with suppress(Exception):
+                await login_client.disconnect()
+            await message.reply_text(f"Could not connect to Telegram: {type(exc).__name__}")
+            return
+        state = LoginState(client=login_client)
+        _LOGINS[user_id] = state
+        state.expiry_task = asyncio.create_task(_expire_login(user_id, state))
     await message.reply_text(PROMPTS[STEP_PHONE], parse_mode=ParseMode.HTML)
 
 

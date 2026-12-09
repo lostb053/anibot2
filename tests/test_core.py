@@ -2374,6 +2374,7 @@ class TestFavouritesCoverage(unittest.TestCase):
             data=f"fav_STAFF_5_abcdef_1_{CHANNEL_ID}", answer=mock.AsyncMock(),
             message=SimpleNamespace(chat=SimpleNamespace(id=1)), from_user=SimpleNamespace(id=4242),
         )
+        cq.answer.side_effect = FloodWait(value=30)
         view = mock.AsyncMock(side_effect=[FloodWait(value=0), True])
         with (
             mock.patch.object(anilist, "_ensure_cached_query", mock.AsyncMock(return_value="q")),

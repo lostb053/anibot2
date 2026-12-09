@@ -1611,7 +1611,9 @@ async def toggle_favourites_btn(
     if outcome != "ok":
         await cq.answer("Failed to update!!!", show_alert=True)
         return
-    await cq.answer("Updated", show_alert=True)
+    # Past this point the toggle is saved; a FloodWait must not rerun the handler.
+    with contextlib.suppress(FloodWait):
+        await cq.answer("Updated", show_alert=True)
 
     query_key = parts[3] if len(parts) >= 5 else None
     page_num = int(parts[4]) if len(parts) >= 5 else None

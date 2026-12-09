@@ -2689,6 +2689,15 @@ class TestBotPlugin(unittest.TestCase):
             run_callback.reset_mock()
             await guarded(self.client, callback)
             run_callback.assert_not_awaited()
+            # A basic group (short negative ID) works like a channel.
+            basic_cb = SimpleNamespace(
+                from_user=SimpleNamespace(id=user_id), data="progress_-4567", answer=mock.AsyncMock(),
+            )
+            collection.find_one.return_value = {"_id": "-4567", "usr": user_id, "ownership_verified": True}
+            run_callback.reset_mock()
+            await guarded(self.client, basic_cb)
+            run_callback.assert_awaited_once()
+            collection.find_one.assert_awaited_with({"_id": "-4567"})
 
     @async_test
     async def test_db_cleanup_keeps_auth_records_out_of_reports(self):

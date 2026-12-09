@@ -258,9 +258,9 @@ async def _reply_auth_required(message: Message) -> Message:
 
 
 async def _resolve_auth_user(user_id: int | str) -> int:
-    """Resolve an anonymous channel ID (`-100...`) to its connected user ID."""
+    """Resolve an anonymous chat ID (any negative ID) to its connected user ID."""
     user_str = str(user_id)
-    if user_str.startswith("-100"):
+    if user_str.startswith("-"):
         connected_user = await get_user_from_channel(user_str)
         if connected_user is not None:
             return int(connected_user)

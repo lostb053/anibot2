@@ -648,10 +648,12 @@ async def _chat_title(client: Client, chat_id: str, message: Message) -> str | N
 
 async def _connect_one(client: Client, message: Message, chat_id: str, user_id: int) -> str:
     """Connect one chat to `user_id` if Telegram confirms they own it."""
+    # Look the title up first, so nothing awaits Telegram between the
+    # ownership check and the write.
+    title = await _chat_title(client, chat_id, message)
     if not await _is_chat_owner(client, int(chat_id), user_id):
         return f"`{chat_id}`: not connected. You must own it, and I must be an admin there."
     fields = {"usr": user_id, "ownership_verified": True}
-    title = await _chat_title(client, chat_id, message)
     if title:
         fields["title"] = title[:64]
     # Telegram confirmed the requester owns the chat now, so their link

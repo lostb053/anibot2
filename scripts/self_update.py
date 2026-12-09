@@ -30,6 +30,8 @@ EXIT_UPDATED = 3
 CONFIG_COLLECTION = "BOT_CONFIG"
 GIT_DOC_ID = "git"
 REQ_STAMP_NAME = ".anibot-requirements.sha256"
+# Every commit this script checks out gets a ref under here, so it is never mistaken for local work.
+DEPLOYED_REFS = "refs/anibot/deployed"
 _GIT_TIMEOUT = 120
 _PIP_TIMEOUT = 900
 
@@ -107,6 +109,7 @@ class Updater:
         self.repo = repo
         self.branch = branch or "main"
         self._env = {**os.environ, **git_auth_env(self.token)}
+        self.previous = ""
 
     def _scrub(self, text: str) -> str:
         if self.token:
@@ -165,14 +168,18 @@ class Updater:
 
     def _is_known_remote_commit(self, commit: str) -> bool:
         """True when `commit` is exactly a commit we fetched before (no local commits on top)."""
-        result = self.git("for-each-ref", "--points-at", commit, "--format=%(refname)", "refs/remotes/origin", check=False)
+        result = self.git(
+            "for-each-ref", "--points-at", commit, "--format=%(refname)", "refs/remotes/origin", DEPLOYED_REFS, check=False
+        )
         return bool(result.stdout.strip())
 
-    def _guard_local_work(self, old: str, new: str, old_was_fetched: bool) -> None:
-        """Refuse to reset over edited tracked files or commits that only exist here."""
+    def _guard_dirty(self) -> None:
         dirty = self.git("status", "--porcelain", "--untracked-files=no").stdout.strip()
         if dirty:
             raise UpdateError("Tracked files have local changes, so the update was skipped:\n" + dirty)
+
+    def _guard_local_work(self, old: str, new: str, old_was_fetched: bool) -> None:
+        """Refuse to reset over commits that only exist here."""
         if old_was_fetched:
             return
         # In a shallow checkout an unknown ancestry also fails here, which is the safe answer.
@@ -187,6 +194,9 @@ class Updater:
         self._check_branch()
         shallow = fresh or self.git("rev-parse", "--is-shallow-repository", check=False).stdout.strip() == "true"
         old = self._head()
+        self.previous = old
+        if old and not fresh:
+            self._guard_dirty()  # before fetching, so a refused run leaves the refs as they were
         # Asked before fetching: afterwards origin/<branch> points at the new commit.
         old_was_fetched = bool(old) and not fresh and self._is_known_remote_commit(old)
         fetch_args = ["fetch", "-q", "origin", f"+refs/heads/{self.branch}:refs/remotes/origin/{self.branch}"]
@@ -199,6 +209,7 @@ class Updater:
         if old and not fresh:
             self._guard_local_work(old, new, old_was_fetched)
         self.git("reset", "-q", "--hard", new)
+        self.git("update-ref", f"{DEPLOYED_REFS}/{new}", new)
         if fresh:
             # The image's copy may hold files the fetched revision deleted; drop those from the
             # code folders. Ignored files (downloads, .env, sessions) are kept.
@@ -206,6 +217,13 @@ class Updater:
         subject = self.git("log", "-1", "--format=%s", new, check=False).stdout.strip()
         moved = f"Updated {old[:7]} -> {new[:7]}" if old else f"Checked out {new[:7]}"
         return True, f"{moved} on {self.branch}: {subject}"
+
+    def rollback(self) -> str:
+        """Go back to the commit from before pull(), e.g. when its requirements failed to install."""
+        if not self.previous:
+            return "No earlier commit to go back to; keeping the new code."
+        self.git("reset", "-q", "--hard", self.previous)
+        return f"Moved back to {self.previous[:7]} so the code matches the installed packages."
 
 
 def requirements_stamp_path(repo_dir: Path) -> Path:
@@ -267,17 +285,26 @@ def main(argv: list[str] | None = None) -> int:
         return EXIT_OK
     try:
         token, repo, branch = resolve_settings(load_stored_git_config())
-        changed, summary = Updater(repo_dir, token, repo, branch).pull()
+        updater = Updater(repo_dir, token, repo, branch)
+        changed, summary = updater.pull()
         print(summary)
+    except UpdateError as exc:
+        print(f"Update failed: {exc}")
+        return EXIT_FAILED
+    try:
         # A failed install leaves the stamp alone, so the next run retries it; a retry that
         # installs counts as an update, so /gitpull restarts onto the matching packages.
         reinstalled, req_summary = sync_requirements(repo_dir)
         print(req_summary)
-        changed = changed or reinstalled
     except UpdateError as exc:
         print(f"Update failed: {exc}")
+        if changed:
+            try:
+                print(updater.rollback())
+            except UpdateError as rollback_exc:
+                print(f"Rollback failed: {rollback_exc}")
         return EXIT_FAILED
-    return EXIT_UPDATED if changed else EXIT_OK
+    return EXIT_UPDATED if changed or reinstalled else EXIT_OK
 
 
 if __name__ == "__main__":

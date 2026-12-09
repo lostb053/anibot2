@@ -256,7 +256,7 @@ async def login_reply(client: Client, message: Message):
     # Secrets: delete the answer before doing anything else with it.
     try:
         await message.delete()
-    except RPCError:
+    except Exception:
         await _end_login(user_id)
         await message.reply_text(
             "I could not delete your last message, so I stopped the login. Delete it yourself, "
@@ -279,4 +279,9 @@ async def login_reply(client: Client, message: Message):
     except RPCError as exc:
         await _end_login(user_id)
         await message.reply_text(f"Login failed: {type(exc).__name__}. Send /generatesession to try again.")
+    except Exception as exc:
+        # Network or database trouble: never log the message text, only the error type.
+        logger.warning("Session login failed: %s", type(exc).__name__)
+        await _end_login(user_id)
+        await message.reply_text("Login failed. Send /generatesession to try again.")
     message.stop_propagation()

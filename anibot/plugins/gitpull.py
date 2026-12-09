@@ -4,6 +4,7 @@ import asyncio
 import html
 import importlib.util
 import logging
+import os
 import sys
 from contextlib import suppress
 from pathlib import Path
@@ -42,6 +43,9 @@ def _html_mono(value: str) -> str:
     return f"<code>{escaped}</code>"
 
 
+_UPDATE_LOCK = asyncio.Lock()
+
+
 async def run_self_update() -> tuple[int, str]:
     """Run scripts/self_update.py in a child process and return (exit code, output)."""
     try:
@@ -78,7 +82,8 @@ async def gitpull_or_restart(client: HanabiClient, message: Message):
     is_explicit_restart = bool(tokens and "restart" in tokens[0])
     is_forced = "force" in tokens[1:] or is_explicit_restart
 
-    return_code, output = await run_self_update()
+    async with _UPDATE_LOCK:  # two quick /restarts must not pull and pip install at once
+        return_code, output = await run_self_update()
     with suppress(MessageNotModified):
         await status_msg.edit_text(_html_mono(output[:4000]), parse_mode=ParseMode.HTML)
 
@@ -114,13 +119,18 @@ GIT_REPO, GIT_BRANCH and GIT_TOKEN in .env override these values.
 {status}"""
 
 
+def _env_note(name: str) -> str:
+    return f" (overridden by {name} in .env)" if os.environ.get(name, "").strip() else ""
+
+
 async def _git_status() -> str:
+    """The stored settings, flagging any that .env overrides for the updater."""
     stored = await get_config(GIT_DOC_ID)
     token = "set" if stored.get("token") else "not set"
     return (
-        f"Repo: <code>{html.escape(stored.get('repo') or 'not set (uses origin)')}</code>\n"
-        f"Branch: <code>{html.escape(stored.get('branch') or 'main')}</code>\n"
-        f"Token: {token}"
+        f"Repo: <code>{html.escape(stored.get('repo') or 'not set (uses origin)')}</code>{_env_note('GIT_REPO')}\n"
+        f"Branch: <code>{html.escape(stored.get('branch') or 'main')}</code>{_env_note('GIT_BRANCH')}\n"
+        f"Token: {token}{_env_note('GIT_TOKEN')}"
     )
 
 

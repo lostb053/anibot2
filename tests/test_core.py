@@ -15,6 +15,7 @@ import functools
 import importlib
 import importlib.util
 import inspect
+import io
 import json
 import os
 import re
@@ -917,6 +918,27 @@ class TestOAuthCodeExchange(unittest.TestCase):
         self.assertIn("/code [redacted]", report.args[1])
         self.assertIn("RuntimeError", report.args[1])
         self.assertNotIn("example-pin", repr(report))
+        self.assertIsNone(report.kwargs["msg"])
+
+    @async_test
+    async def test_git_token_errors_stay_redacted(self):
+        from pyrogram.enums import ChatType
+
+        from anibot.utils import helper
+
+        async def git_cmd(client, message):
+            raise RuntimeError("boom")
+
+        self.message.text = "/git token ghp_example"
+        self.message.caption = None
+        self.message.chat.type = ChatType.PRIVATE
+        with mock.patch.object(helper, "is_user_ignored", mock.AsyncMock(return_value=False)), \
+                mock.patch.object(helper, "_record_spam_and_check_ban", mock.AsyncMock(return_value=None)), \
+                mock.patch.object(helper, "clog", mock.AsyncMock()) as clog:
+            await helper.control_user(git_cmd)(None, self.message)
+        report = clog.await_args
+        self.assertIn("/git [redacted]", report.args[1])
+        self.assertNotIn("ghp_example", repr(report))
         self.assertIsNone(report.kwargs["msg"])
 
     @async_test
@@ -3199,6 +3221,48 @@ class TestSelfUpdate(unittest.TestCase):
             with self.assertRaises(self.su.UpdateError):
                 self.su.Updater(app, "", "", "main").pull()
             self.assertEqual(Path(app, "anibot", "kept.py").read_text(), "local work")
+
+    def test_refused_update_can_run_once_the_edit_is_gone(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src, app = self._shallow_setup(tmp)
+            self.su.Updater(app, "", f"file://{src}", "main").pull()
+            Path(src, "anibot", "kept.py").write_text("two")
+            _git(src, "commit", "-qam", "second")
+            Path(app, "anibot", "kept.py").write_text("local edit")
+            with self.assertRaises(self.su.UpdateError):
+                self.su.Updater(app, "", "", "main").pull()
+            _git(app, "checkout", "--", "anibot/kept.py")
+            changed, _ = self.su.Updater(app, "", "", "main").pull()
+            self.assertTrue(changed)
+            self.assertEqual(Path(app, "anibot", "kept.py").read_text(), "two")
+
+    def test_failed_install_rolls_back_and_next_run_retries(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
+            os.environ, {"VIRTUAL_ENV": tmp, "GIT_TOKEN": "", "GIT_BRANCH": "main", "AUTO_UPDATE": "true"}
+        ):
+            src, app = self._shallow_setup(tmp)
+            Path(src, "requirements.txt").write_text("a\n")
+            _git(src, "add", ".")
+            _git(src, "commit", "-qm", "reqs")
+            with mock.patch.dict(os.environ, {"GIT_REPO": f"file://{src}"}), \
+                    mock.patch.object(self.su, "load_stored_git_config", return_value={}), \
+                    mock.patch.object(self.su, "normalize_repo", side_effect=lambda v: v), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                with mock.patch.object(self.su, "sync_requirements", return_value=(True, "ok")):
+                    self.assertEqual(self.su.main([str(app)]), self.su.EXIT_UPDATED)
+                first = Path(app, "requirements.txt").read_text()
+                Path(src, "requirements.txt").write_text("a\nb\n")
+                _git(src, "commit", "-qam", "new dependency")
+                with mock.patch.object(self.su, "sync_requirements", side_effect=self.su.UpdateError("pip")):
+                    self.assertEqual(self.su.main([str(app)]), self.su.EXIT_FAILED)
+                self.assertEqual(Path(app, "requirements.txt").read_text(), first)  # rolled back
+                with mock.patch.object(self.su, "sync_requirements", return_value=(True, "ok")):
+                    self.assertEqual(self.su.main([str(app)]), self.su.EXIT_UPDATED)
+                self.assertEqual(Path(app, "requirements.txt").read_text(), "a\nb\n")
 
     def test_branch_names_are_validated(self):
         import tempfile

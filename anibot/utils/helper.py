@@ -411,7 +411,8 @@ async def _execute_with_retry(
             return
 
 
-_SECRET_HANDLERS = frozenset({"man_code_cmd"})
+# Handlers whose message text holds a secret (AniList code, git token): never sent to the log.
+_SECRET_HANDLERS = {"man_code_cmd": "code", "git_cmd": "git"}
 
 
 def control_user(func):
@@ -482,10 +483,11 @@ def control_user(func):
         # /code carries an AniList authorization code: keep it out of error reports.
         # Classify by the dispatched handler too, since overlapping prefixes can
         # make the parsed command name differ from the one the filter matched.
-        secret_cmd = func.__name__ in _SECRET_HANDLERS or raw_cmd == "code"
+        secret_name = _SECRET_HANDLERS.get(func.__name__) or (raw_cmd if raw_cmd in ("code", "git") else "")
+        secret_cmd = bool(secret_name)
         await _execute_with_retry(
             lambda: func(client, message),
-            "Message:\n/code [redacted]" if secret_cmd else f"Message:\n{msg_text}",
+            f"Message:\n/{secret_name} [redacted]" if secret_cmd else f"Message:\n{msg_text}",
             "COMMAND",
             msg=None if secret_cmd else message,
             replied=reply_msg,

@@ -104,21 +104,22 @@ The container pulls new code by itself, so a rebuild is rarely needed.
 - On every container start (`docker restart`, a crash restart, a reboot) and on every `/restart`, the bot fetches the configured branch and moves to it. If `requirements.txt` changed, it reinstalls the requirements before starting.
 - `/gitpull` pulls now and restarts only when new code arrived. `/gitpull force` always restarts.
 - A failed pull is reported, and the bot starts with the code it already has.
-- Changes to the `Dockerfile` or to system packages (apt) still need a rebuild: `docker build` and a new `docker run`.
+- Changes to the `Dockerfile` or to system packages (apt) still need a rebuild. The self-update only changes the code inside the container, so first update the folder you build from (`git pull` on the host), then `docker build` and a new `docker run`.
+- If reinstalling requirements fails, the code is moved back to the previous commit so the bot starts on code that matches its packages; the next start or `/gitpull` tries again.
 - If tracked files were edited inside the checkout, or it holds a local commit that is not on the remote branch, the pull is skipped rather than overwriting them.
 
-Owner commands. They work only in the bot's private chat; anywhere else the bot ignores them:
+Owner commands. `/git` works only in the bot's private chat; `/gitpull` and `/restart` work in any chat:
 
 | Command | What it does |
 | --- | --- |
-| `/git` | Shows help and the current repo, branch and whether a token is set |
+| `/git` | Shows help and the stored repo, branch and whether a token is set, noting any that `.env` overrides |
 | `/git repo <owner/name or https URL>` | Repo to pull from |
 | `/git token <TOKEN>` | GitHub token for a private repo. A fine-grained token with *Contents: Read-only* on that one repo is enough. The message is deleted right away |
 | `/git branch <name>` | Branch to pull (default `main`) |
 | `/git clear token\|repo\|branch\|all` | Removes a stored value |
 | `/gitpull`, `/restart` | Pull now; `/restart` always restarts |
 
-These are stored in MongoDB (`BOT_CONFIG` collection). `GIT_REPO`, `GIT_BRANCH` and `GIT_TOKEN` in `.env` override them. The token is sent to git as an HTTP header for that one command; it is never written to `.git/config` or the logs. Set `AUTO_UPDATE=false` to turn pulling off.
+These are stored in MongoDB (`BOT_CONFIG` collection). With no repo stored, the bot keeps pulling from the checkout's current `origin`, which is the last repo it pulled from. `GIT_REPO`, `GIT_BRANCH` and `GIT_TOKEN` in `.env` override them. The token is sent to git as an HTTP header for that one command; it is never written to `.git/config` or the logs. Set `AUTO_UPDATE=false` to turn pulling off.
 
 The first build after this change is a one-time exception: a container built from an older image has no self-update step yet, so rebuild once.
 

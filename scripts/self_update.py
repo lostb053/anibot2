@@ -23,6 +23,7 @@ import re
 import subprocess  # nosec B404 - runs git and pip with fixed argument lists
 import sys
 from pathlib import Path
+from typing import NamedTuple
 
 EXIT_OK = 0
 EXIT_FAILED = 1
@@ -263,6 +264,12 @@ def requirements_hash(repo_dir: Path) -> str:
     return hashlib.sha256(req.read_bytes()).hexdigest() if req.exists() else ""
 
 
+class RunResult(NamedTuple):
+    returncode: int
+    stdout: str
+    stderr: str
+
+
 def _kill_tree(proc: subprocess.Popen) -> None:
     """Kill proc and every process it started (pip's build workers too)."""
     victims = []
@@ -278,7 +285,7 @@ def _kill_tree(proc: subprocess.Popen) -> None:
             child.kill()
 
 
-def run_in_group(cmd: list[str], cwd: Path, timeout: float) -> subprocess.CompletedProcess:
+def run_in_group(cmd: list[str], cwd: Path, timeout: float) -> RunResult:
     """Run cmd; on timeout kill it and all its descendants, then re-raise.
 
     It stays in the updater's own process group, so the bot's outer timeout (killpg on the
@@ -293,7 +300,7 @@ def run_in_group(cmd: list[str], cwd: Path, timeout: float) -> subprocess.Comple
         _kill_tree(proc)
         proc.communicate()
         raise
-    return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
+    return RunResult(proc.returncode, stdout, stderr)
 
 
 def sync_requirements(repo_dir: Path, force: bool = False) -> tuple[bool, str]:

@@ -1423,6 +1423,26 @@ class TestResourceUse(unittest.TestCase):
         topics.find.assert_called_once()
 
     @async_test
+    async def test_stale_topic_retries_without_thread_and_keeps_newer_binding(self):
+        from anibot.plugins import livechartme
+
+        class TopicDeleted(Exception):
+            pass
+
+        topics = mock.MagicMock()
+        topics.delete_one = mock.AsyncMock()
+        send = mock.AsyncMock(side_effect=[TopicDeleted("TOPIC_DELETED"), None])
+        topic_ids = {-1001: 7}
+        with mock.patch.object(livechartme, "TOPIC_GROUPS", topics), \
+                mock.patch.object(livechartme.anibot, "send_message", send, create=True), \
+                mock.patch.object(livechartme.asyncio, "sleep", mock.AsyncMock()):
+            dead = await livechartme._send_text_to_group(mock.MagicMock(), -1001, "hi", None, "AIRING", topic_ids)
+        self.assertFalse(dead)
+        topics.delete_one.assert_awaited_once_with({"_id": -1001, "thread_id": 7})
+        self.assertEqual(topic_ids, {})
+        self.assertIsNone(send.await_args_list[1].kwargs["message_thread_id"])
+
+    @async_test
     async def test_control_user_remembers_registered_groups(self):
         from anibot.utils import helper
 

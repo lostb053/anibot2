@@ -211,7 +211,9 @@ async def _send_text_to_group(
                 )
         except Exception as exc:
             if thread_id is not None and _is_stale_topic_error(exc) and attempt == 0:
-                await TOPIC_GROUPS.delete_one({"_id": chat_id})
+                # Match the thread too: the group may have re-bound /settopic since
+                # topic_ids was loaded, and that newer binding must survive.
+                await TOPIC_GROUPS.delete_one({"_id": chat_id, "thread_id": thread_id})
                 topic_ids.pop(chat_id, None)
                 thread_id = None
                 continue
@@ -339,7 +341,7 @@ async def _broadcast_photo_headlines(
                             and _is_stale_topic_error(exc)
                             and attempt == 0
                         ):
-                            await TOPIC_GROUPS.delete_one({"_id": chat_id})
+                            await TOPIC_GROUPS.delete_one({"_id": chat_id, "thread_id": thread_id})
                             topic_ids.pop(chat_id, None)
                             thread_id = None
                             continue

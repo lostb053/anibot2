@@ -451,7 +451,7 @@ def control_user(func):
         msg_text = message.text or message.caption or ""
         raw_cmd = _extract_raw_cmd(msg_text)
         matched_cmd = matched_command(message) or raw_cmd
-        check_cmd = "connect" if matched_cmd == "disconnect" else matched_cmd
+        check_cmd = "connect" if matched_cmd in ("disconnect", "connected") else matched_cmd
         if (
             check_cmd
             and chat_type != ChatType.PRIVATE
@@ -538,10 +538,11 @@ def check_user(func):
             return
         cb_data = cq.data or ""
         # Every callback_data ends in `_<id of who asked>`. A user ID only lets that
-        # user press it; a channel ID (-100...) lets whoever /connect-ed that channel.
+        # user press it; a chat ID (negative: channels, supergroups and basic
+        # groups) lets whoever /connect-ed that chat.
         owner_token = cb_data.rsplit("_", 1)[-1] if "_" in cb_data else ""
-        is_channel_query = owner_token.startswith("-100")
         is_numeric_token = bool(owner_token) and owner_token.removeprefix("-").isdigit()
+        is_channel_query = is_numeric_token and owner_token.startswith("-")
         is_owner = user_id in OWNER or (is_numeric_token and user_id == int(owner_token))
         if not is_owner:
             if not is_channel_query:

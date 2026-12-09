@@ -37,6 +37,7 @@ from .. import (
     BOT_NAME,
     HELP_DICT,
     OWNER,
+    TRIGGERS,
     WEBAPP_URL,
     get_session,
 )
@@ -140,12 +141,12 @@ CMD = [
 ]
 
 _HELP_INTRO_TEXT = (
-    "This is a small guide on how to use me\n\n"
-    "**Basic Commands:**\n"
-    "Use /ping or !ping cmd to check if bot is online\n"
-    "Use /start or !start cmd to start bot in group or pm\n"
-    "Use /help or !help cmd to get interactive help on available bot cmds\n"
-    "Use /feedback cmd to contact bot owner"
+    "I look up anime, manga, characters, staff, and studios on AniList, "
+    "and can update your own AniList list.\n\n"
+    f"Commands start with {' or '.join(TRIGGERS)} and work in groups too.\n"
+    "/ping - Check that I'm online.\n"
+    "/feedback - Message the bot owner (in my PM).\n\n"
+    "Pick a topic below for its commands."
 )
 
 _OWNER_HELP_TEXT = (
@@ -558,7 +559,7 @@ async def _send_help(client: Client, message: Message) -> None:
     user_info = {"id": message.from_user.id} if message.from_user else None
     if not user_info or "id" not in user_info:
         await message.reply_text(
-            text="Click below button for bot help",
+            text="Help opens in my PM. Tap below.",
             reply_markup=help_pm_markup,
         )
         return
@@ -572,7 +573,7 @@ async def _send_help(client: Client, message: Message) -> None:
         await message.reply_text(_HELP_INTRO_TEXT, reply_markup=buttons)
     else:
         await message.reply_text(
-            "Click below button for bot help",
+            "Help opens in my PM. Tap below.",
             reply_markup=help_pm_markup,
         )
 
@@ -604,87 +605,171 @@ async def app_cmd(client: Client, message: Message):
     await _send_webapp_button(message)
 
 
+# Supergroups and channels are -100..., basic groups a shorter negative number.
+_CONNECT_ID_RE = re.compile(r"-[0-9]{1,16}")
+_LISTING_CHAR_BUDGET = 3800  # leaves room under Telegram's 4096-character limit
+_MAX_IDS_PER_CMD = 10
+
+CONNECT_HELP_TEXT = HELP_DICT["Connect"]
+
+_CONNECT_ANON_TEXT = (
+    "Telegram hides who sent this, so I can't tell whose chat to connect.\n"
+    "Send the command from your own account, or in my PM with the chat ID."
+)
+
+
+def _parse_chat_ids(tokens: list[str]) -> tuple[list[str], list[str]]:
+    """Split command arguments into valid chat IDs and rejected tokens."""
+    valid: list[str] = []
+    invalid: list[str] = []
+    for token in tokens:
+        if _CONNECT_ID_RE.fullmatch(token):
+            # Canonical form, so "-0100…" and "-100…" are one stored link.
+            valid.append(str(int(token)))
+        else:
+            invalid.append(token)
+    return list(dict.fromkeys(valid)), list(dict.fromkeys(invalid))
+
+
+async def _chat_title(client: Client, chat_id: str, message: Message) -> str | None:
+    """Return a chat's title for /connected, or None if Telegram won't say."""
+    current_title = getattr(message.chat, "title", None)
+    if str(message.chat.id) == chat_id and isinstance(current_title, str):
+        return current_title
+    try:
+        chat = await client.get_chat(int(chat_id))
+    except FloodWait:
+        raise
+    except (RPCError, ValueError):
+        return None
+    title = getattr(chat, "title", None)
+    return title if isinstance(title, str) else None
+
+
+async def _connect_one(client: Client, message: Message, chat_id: str, user_id: int) -> str:
+    """Connect one chat to `user_id` if Telegram confirms they own it."""
+    # Look the title up first, so nothing awaits Telegram between the
+    # ownership check and the write.
+    title = await _chat_title(client, chat_id, message)
+    if not await _is_chat_owner(client, int(chat_id), user_id):
+        return f"`{chat_id}`: not connected. You must own it, and I must be an admin there."
+    fields = {"usr": user_id, "ownership_verified": True}
+    if title:
+        fields["title"] = title[:64]
+    # Telegram confirmed the requester owns the chat now, so their link
+    # replaces any earlier one (including a former owner's).
+    await CONNECTED_CHANNELS.update_one({"_id": chat_id}, {"$set": fields}, upsert=True)
+    return f"`{chat_id}`: connected."
+
+
+async def _disconnect_one(client: Client, chat_id: str, user_id: int) -> str:
+    """Remove a link if the requester made it, owns the chat, or owns the bot."""
+    doc = await CONNECTED_CHANNELS.find_one({"_id": chat_id})
+    if not doc:
+        return f"`{chat_id}`: not connected."
+    allowed = (
+        user_id in OWNER
+        or doc.get("usr") == user_id
+        or await _is_chat_owner(client, int(chat_id), user_id)
+    )
+    if not allowed:
+        return f"`{chat_id}`: connected by someone else. Only they or the chat owner can remove it."
+    # Delete only the link that was checked, so a reconnect in between survives.
+    deleted = await CONNECTED_CHANNELS.delete_one({"_id": chat_id, "usr": doc.get("usr")})
+    if not deleted.deleted_count:
+        return f"`{chat_id}`: the link changed meanwhile. Check /connected and try again."
+    return f"`{chat_id}`: disconnected."
+
+
+def _current_chat_id(message: Message) -> str | None:
+    """Return the current chat's ID, or None in a private chat."""
+    if message.chat.type == ChatType.PRIVATE:
+        return None
+    return str(message.chat.id)
+
+
 @on_command("connect", "disconnect")
 async def connect_(client: Client, message: Message):
-    """Connect or disconnect a channel/supergroup to a user's AniList session."""
-    chat_id = message.chat.id
-    bot_username = (await client.get_me()).username
-    pm_markup = InlineKeyboardMarkup(
-        [[InlineKeyboardButton("Bot PM", url=f"https://t.me/{bot_username}")]]
-    )
-
-    user_info = {"id": message.from_user.id} if message.from_user else None
-    if not user_info or "id" not in user_info:
-        await message.reply_text(
-            "Go to bot pm to connect channel",
-            reply_markup=pm_markup,
-        )
+    """Connect or disconnect channels and groups to the sender's account."""
+    if not message.from_user:
+        await message.reply_text(_CONNECT_ANON_TEXT)
         return
 
-    user_id = user_info["id"]
+    user_id = message.from_user.id
     tokens = (message.text or message.caption or "").split()
     is_disconnect = "disconnect" in tokens[0].lower()
-
-    if message.chat.type == ChatType.PRIVATE or chat_id == user_id:
-        if len(tokens) < 2:
-            cmd_example = "disconnect" if is_disconnect else "connect"
-            await message.reply_text(
-                f"Please provide the channel id you wish to {cmd_example}!!!\n"
-                f"Example: /{cmd_example} -100xxxxxxxxx"
-            )
+    chat_ids, invalid = _parse_chat_ids(tokens[1:])
+    if not chat_ids and not invalid:
+        current = _current_chat_id(message)
+        if current is None:
+            await message.reply_text(CONNECT_HELP_TEXT)
             return
-        channel_id = tokens[1].strip()
-        if not re.fullmatch(r"-100[0-9]{1,13}", channel_id):
-            await message.reply_text("Please enter the full channel ID!!!")
-            return
+        chat_ids = [current]
 
-        if not is_disconnect:
-            if not await _is_chat_owner(client, int(channel_id), user_id):
-                await message.reply_text(
-                    "Only the Telegram chat owner can connect it. "
-                    "Make sure the bot is an admin there and try again."
-                )
-                return
-            # Telegram confirmed the requester owns the chat now, so their link
-            # replaces any earlier one (including a former owner's).
-            await CONNECTED_CHANNELS.update_one(
-                {"_id": channel_id},
-                {"$set": {"usr": user_id, "ownership_verified": True}},
-                upsert=True,
-            )
-            await message.reply_text("Successfully connected the channel")
+    lines = [f"`{token[:20]}`: not a chat ID." for token in invalid]
+    for chat_id in chat_ids[:_MAX_IDS_PER_CMD]:
+        if is_disconnect:
+            lines.append(await _disconnect_one(client, chat_id, user_id))
         else:
-            deleted = await CONNECTED_CHANNELS.delete_one(
-                {"_id": channel_id, "usr": user_id}
-            )
-            if deleted.deleted_count:
-                await message.reply_text("Successfully disconnected the channel")
-            else:
-                await message.reply_text("Channel not connected")
-    else:
-        if (is_disconnect and user_id in OWNER) or await _is_chat_owner(
-            client, chat_id, user_id
-        ):
-            chat_id_str = str(chat_id)
-            if not is_disconnect:
-                await CONNECTED_CHANNELS.update_one(
-                    {"_id": chat_id_str},
-                    {"$set": {"usr": user_id, "ownership_verified": True}},
-                    upsert=True,
-                )
-                await message.reply_text("Successfully connected the channel")
-            else:
-                deleted = await CONNECTED_CHANNELS.delete_one({"_id": chat_id_str})
-                if deleted.deleted_count:
-                    await message.reply_text("Successfully disconnected the channel")
-                else:
-                    await message.reply_text("Channel not connected")
-            return
+            lines.append(await _connect_one(client, message, chat_id, user_id))
+    if len(chat_ids) > _MAX_IDS_PER_CMD:
+        lines.append(f"Only the first {_MAX_IDS_PER_CMD} IDs were handled.")
+    if invalid:
+        lines.append("IDs look like `-1001234567890`. See /connect for help.")
+    for chunk in _chunk_lines(lines, _LISTING_CHAR_BUDGET):
+        await message.reply_text(chunk)
 
+
+@on_command("connected")
+async def connected_cmd(client: Client, message: Message):
+    """List the chats the sender has connected; in a group, say who connected it."""
+    if not message.from_user:
+        await message.reply_text(_CONNECT_ANON_TEXT)
+        return
+    user_id = message.from_user.id
+    if message.chat.type != ChatType.PRIVATE:
+        doc = await CONNECTED_CHANNELS.find_one({"_id": str(message.chat.id)})
+        if not doc:
+            text = "This chat is not connected. Its owner can connect it with /connect."
+        elif doc.get("usr") == user_id:
+            text = "This chat is connected to you. Use /connected in my PM to see all of yours."
+        else:
+            text = "This chat is connected to someone else."
+        await message.reply_text(text)
+        return
+
+    docs = [doc async for doc in CONNECTED_CHANNELS.find({"usr": user_id})]
+    if not docs:
         await message.reply_text(
-            "Click below button for bot help",
-            reply_markup=pm_markup,
+            "You have no connected chats yet.\n\n" + CONNECT_HELP_TEXT
         )
+        return
+    entries = [
+        f"• {html.escape(doc.get('title') or 'Unknown chat')} "
+        f"<code>{html.escape(str(doc['_id']))}</code>"
+        for doc in docs
+    ]
+    entries.insert(0, f"<b>Your connected chats ({len(docs)})</b>")
+    entries.append("\nRemove one with /disconnect <code>id</code>.")
+    # Every link is listed; long lists go out as several messages under Telegram's limit.
+    for chunk in _chunk_lines(entries, _LISTING_CHAR_BUDGET):
+        await message.reply_text(chunk, parse_mode=ParseMode.HTML)
+
+
+def _chunk_lines(lines: list[str], budget: int) -> list[str]:
+    """Join lines into messages of at most `budget` characters each."""
+    chunks: list[str] = []
+    current: list[str] = []
+    size = 0
+    for line in lines:
+        if current and size + len(line) + 1 > budget:
+            chunks.append("\n".join(current))
+            current, size = [], 0
+        current.append(line)
+        size += len(line) + 1
+    if current:
+        chunks.append("\n".join(current))
+    return chunks
 
 
 @on_button(r"^help_(.*)")

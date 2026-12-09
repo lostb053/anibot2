@@ -2336,6 +2336,34 @@ class TestFavouritesCoverage(unittest.TestCase):
                 self.assertEqual(fav_line in caption, is_fav)
                 self.assertEqual(fav_line in text, is_fav)
 
+    @async_test
+    async def test_staff_lookup_falls_back_to_public_when_token_fails(self):
+        from anibot.plugins import anilist
+
+        public = {"id": 1, "is_fav": False}
+        with (
+            mock.patch.object(anilist, "_resolve_auth_user", mock.AsyncMock(return_value=42)),
+            mock.patch.object(anilist, "_is_user_authorized", mock.AsyncMock(return_value=True)),
+            mock.patch.object(anilist, "get_staff", mock.AsyncMock(side_effect=[None, public])) as get,
+        ):
+            data, authed = await anilist._staff_lookup("x", 1, 42)
+        self.assertEqual((data, authed), (public, False))
+        self.assertEqual(get.await_args.kwargs, {"page": 1})
+
+    @async_test
+    async def test_favourites_pages_past_five(self):
+        payload = {"data": {"User": {"favourites": {"staff": {"edges": [], "pageInfo": {}}}}}}
+        with _patch_dp("_query_anilist", mock.AsyncMock(return_value=payload)) as query:
+            await self.dp.get_user_favourites(7, 42, "STAFF", 7, "no")
+        self.assertEqual(query.await_args.args[1]["page"], 7)
+
+    @async_test
+    async def test_toggle_favourites_uses_the_studio_mutation(self):
+        ok = {"data": {"ToggleFavourite": {}}}
+        with _patch_dp("_query_anilist", mock.AsyncMock(return_value=ok)) as query:
+            self.assertEqual(await self.dp.toggle_favourites(5, "STUDIO", 42), "ok")
+        self.assertIn("studioId", query.await_args.args[0])
+
     def test_staff_and_favourites_buttons_fit_callback_limit(self):
         from anibot.plugins import anilist
 

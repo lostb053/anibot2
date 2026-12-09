@@ -122,7 +122,7 @@ async def get_user_favourites(
 ) -> list[Any]:
     """Fetch a page of an AniList user's favourite anime, manga, characters, staff or studios."""
     anilist_user_id = int(id_)
-    page_num = max(1, min(5, int(page)))
+    page_num = max(1, int(page))
 
     query, fav_field, heading = _FAV_CATEGORIES.get(req, _FAV_CATEGORIES["MANGA"])
 

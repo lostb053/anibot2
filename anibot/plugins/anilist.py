@@ -2271,6 +2271,9 @@ async def _staff_lookup(search_query: str, page: int, display_user_id: int):
     staff_data = await get_staff(
         search_query, page=page, auth=is_authorized, user=auth_user_id
     )
+    if staff_data is None and is_authorized:
+        # A revoked or expired token fails the whole request; staff info is public.
+        return await get_staff(search_query, page=page), False
     return staff_data, is_authorized
 
 

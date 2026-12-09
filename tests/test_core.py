@@ -3101,6 +3101,21 @@ def _load_self_update():
     return module
 
 
+def _process_gone(pid, wait=5.0):
+    """True once pid has exited (or is a zombie waiting for init to reap it)."""
+    import time
+
+    deadline = time.monotonic() + wait
+    while time.monotonic() < deadline:
+        try:
+            if "\tZ" in Path(f"/proc/{pid}/status").read_text().split("State:")[1][:4]:
+                return True
+        except (OSError, IndexError):
+            return True
+        time.sleep(0.1)
+    return False
+
+
 def _git(cwd, *args):
     import subprocess
 
@@ -3358,7 +3373,6 @@ class TestSelfUpdate(unittest.TestCase):
     @unittest.skipUnless(sys.platform.startswith("linux"), "reads /proc")
     def test_timeout_kills_the_whole_process_group(self):
         import tempfile
-        import time
 
         with tempfile.TemporaryDirectory() as tmp:
             pid_file = Path(tmp, "child.pid")
@@ -3370,16 +3384,38 @@ class TestSelfUpdate(unittest.TestCase):
             )
             with self.assertRaises(self.su.subprocess.TimeoutExpired):
                 self.su.run_in_group([sys.executable, "-c", code], Path(tmp), 2)
-            child = int(pid_file.read_text())
-            for _ in range(50):
-                try:  # gone, or a zombie waiting for init to reap it
-                    if "\tZ" in Path(f"/proc/{child}/status").read_text().split("State:")[1][:4]:
-                        break
-                except (OSError, IndexError):
+            self.assertTrue(_process_gone(int(pid_file.read_text())), "pip's child survived the timeout")
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "reads /proc")
+    def test_outer_killpg_on_the_updater_also_stops_pip(self):
+        import signal
+        import subprocess
+        import tempfile
+        import time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pid_file = Path(tmp, "child.pid")
+            pip_like = (
+                "import subprocess, sys, time;"
+                "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']);"
+                f"open({str(pid_file)!r}, 'w').write(str(p.pid));"
+                "time.sleep(60)"
+            )
+            updater_like = (
+                "import importlib.util, sys;"
+                f"spec = importlib.util.spec_from_file_location('su', {str(PROJECT_ROOT / "scripts" / "self_update.py")!r});"
+                "su = importlib.util.module_from_spec(spec); spec.loader.exec_module(su);"
+                f"su.run_in_group([sys.executable, '-c', {pip_like!r}], su.Path({tmp!r}), 120)"
+            )
+            # The bot starts the updater in its own session and kills that group on timeout.
+            updater = subprocess.Popen([sys.executable, "-c", updater_like], start_new_session=True)
+            for _ in range(100):
+                if pid_file.exists() and pid_file.read_text():
                     break
                 time.sleep(0.1)
-            else:
-                self.fail("pip's child process survived the timeout")
+            os.killpg(updater.pid, signal.SIGKILL)
+            updater.wait()
+            self.assertTrue(_process_gone(int(pid_file.read_text())), "pip's child survived the outer kill")
 
     def test_env_overrides_stored_settings(self):
         stored = {"token": "db-token", "repo": "a/db", "branch": "dev"}

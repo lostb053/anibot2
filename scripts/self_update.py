@@ -16,10 +16,10 @@ The token is passed to git through environment variables and is never printed.
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import os
 import re
-import signal
 import subprocess  # nosec B404 - runs git and pip with fixed argument lists
 import sys
 from pathlib import Path
@@ -263,18 +263,34 @@ def requirements_hash(repo_dir: Path) -> str:
     return hashlib.sha256(req.read_bytes()).hexdigest() if req.exists() else ""
 
 
+def _kill_tree(proc: subprocess.Popen) -> None:
+    """Kill proc and every process it started (pip's build workers too)."""
+    victims = []
+    try:
+        import psutil
+
+        victims = psutil.Process(proc.pid).children(recursive=True)
+    except Exception:  # psutil missing or proc already gone: still kill the direct child
+        victims = []
+    proc.kill()
+    for child in victims:
+        with contextlib.suppress(Exception):  # already exited
+            child.kill()
+
+
 def run_in_group(cmd: list[str], cwd: Path, timeout: float) -> subprocess.CompletedProcess:
-    """Run cmd in its own process group; on timeout kill the whole group (pip's build workers too)."""
+    """Run cmd; on timeout kill it and all its descendants, then re-raise.
+
+    It stays in the updater's own process group, so the bot's outer timeout (killpg on the
+    updater) stops a running pip as well.
+    """
     proc = subprocess.Popen(  # nosec B603 # nosemgrep - fixed argument list, no shell
-        cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True
+        cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
     )
     try:
         stdout, stderr = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+        _kill_tree(proc)
         proc.communicate()
         raise
     return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)

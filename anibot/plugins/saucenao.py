@@ -103,7 +103,8 @@ def _format_sauce_result(payload: dict, index: int, key: str, user: int):
     """Format a single SauceNAO result entry into (caption, thumbnail_url, markup)."""
     results = payload.get("results") or []
     header = payload.get("header") or {}
-    entry = results[index]
+    # Callers already keep index in range; the guard only satisfies static analysis.
+    entry = results[index] if 0 <= index < len(results) else {}
     res_header = entry.get("header") or {}
     data = entry.get("data") or {}
     similarity = _similarity(res_header)

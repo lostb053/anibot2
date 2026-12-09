@@ -27,7 +27,8 @@ COPY . .
 
 EXPOSE 5000
 
-RUN chown -R 10001:10001 /app
+# Strip CR in case a Windows checkout predates .gitattributes; sh cannot run CRLF scripts.
+RUN sed -i 's/\r$//' /app/*.sh && chown -R 10001:10001 /app
 USER 10001
 
 # Each start (docker restart, crash restart) pulls new code first; see README "Updating".

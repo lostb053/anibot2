@@ -2571,6 +2571,45 @@ class TestBotPlugin(unittest.TestCase):
         self.assertIn("first 10 IDs", msg.reply_text.await_args.args[0])
 
     @async_test
+    async def test_basic_group_uses_current_chat_without_id(self):
+        from pyrogram.enums import ChatType
+
+        msg = self._connect_msg("/disconnect", -123456789, ChatType.GROUP)
+        collection = mock.AsyncMock()
+        collection.find_one.return_value = {"_id": "-123456789", "usr": 4242}
+        with (
+            mock.patch.object(self.bot, "OWNER", set()),
+            mock.patch.object(self.bot, "CONNECTED_CHANNELS", collection),
+        ):
+            await inspect.unwrap(self.bot.connect_)(self.client, msg)
+        collection.delete_one.assert_awaited_once_with({"_id": "-123456789", "usr": 4242})
+
+    @async_test
+    async def test_connected_listing_stays_under_message_limit(self):
+        from pyrogram.enums import ChatType
+
+        msg = self._connect_msg("/connected", 4242, ChatType.PRIVATE)
+        docs = [{"_id": f"-100{n:010d}", "usr": 4242, "title": "&" * 64} for n in range(50)]
+
+        class _Cursor:
+            def limit(self, _n):
+                return self
+
+            def __aiter__(self):
+                async def gen():
+                    for doc in docs:
+                        yield doc
+                return gen()
+
+        collection = mock.MagicMock()
+        collection.find.return_value = _Cursor()
+        with mock.patch.object(self.bot, "CONNECTED_CHANNELS", collection):
+            await inspect.unwrap(self.bot.connected_cmd)(self.client, msg)
+        text = msg.reply_text.await_args.args[0]
+        self.assertLess(len(text), 4096)
+        self.assertIn("Showing the first", text)
+
+    @async_test
     async def test_connected_lists_only_the_senders_links(self):
         from pyrogram.enums import ChatType
 

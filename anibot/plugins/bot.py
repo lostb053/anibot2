@@ -605,7 +605,9 @@ async def app_cmd(client: Client, message: Message):
     await _send_webapp_button(message)
 
 
-_CONNECT_ID_RE = re.compile(r"-100[0-9]{1,13}")
+# Supergroups and channels are -100..., basic groups a shorter negative number.
+_CONNECT_ID_RE = re.compile(r"-[0-9]{1,16}")
+_LISTING_CHAR_BUDGET = 3800  # leaves room under Telegram's 4096-character limit
 _MAX_IDS_PER_CMD = 10
 _MAX_LISTED_CONNECTIONS = 50
 
@@ -675,9 +677,10 @@ async def _disconnect_one(client: Client, chat_id: str, user_id: int) -> str:
 
 
 def _current_chat_id(message: Message) -> str | None:
-    """Return the current chat's ID when it is one that can be connected."""
-    chat_id = str(message.chat.id)
-    return chat_id if _CONNECT_ID_RE.fullmatch(chat_id) else None
+    """Return the current chat's ID, or None in a private chat."""
+    if message.chat.type == ChatType.PRIVATE:
+        return None
+    return str(message.chat.id)
 
 
 @on_command("connect", "disconnect")
@@ -736,12 +739,18 @@ async def connected_cmd(client: Client, message: Message):
             "You have no connected chats yet.\n\n" + CONNECT_HELP_TEXT
         )
         return
-    lines = [f"<b>Your connected chats ({len(docs[:_MAX_LISTED_CONNECTIONS])})</b>"]
+    entries: list[str] = []
+    used = 0
     for doc in docs[:_MAX_LISTED_CONNECTIONS]:
         title = html.escape(doc.get("title") or "Unknown chat")
-        lines.append(f"• {title} <code>{html.escape(str(doc['_id']))}</code>")
-    if len(docs) > _MAX_LISTED_CONNECTIONS:
-        lines.append(f"Showing the first {_MAX_LISTED_CONNECTIONS}.")
+        entry = f"• {title} <code>{html.escape(str(doc['_id']))}</code>"
+        if used + len(entry) > _LISTING_CHAR_BUDGET:
+            break
+        entries.append(entry)
+        used += len(entry) + 1
+    lines = [f"<b>Your connected chats ({len(entries)})</b>", *entries]
+    if len(entries) < len(docs):
+        lines.append(f"Showing the first {len(entries)}.")
     lines.append("\nRemove one with /disconnect <code>id</code>.")
     await message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
 

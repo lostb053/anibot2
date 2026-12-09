@@ -1,0 +1,258 @@
+"""Pull the newest bot code from git and reinstall requirements when they changed.
+
+Runs before the bot starts (docker-entrypoint.sh) and from the owner's /restart and
+/gitpull commands. It does not import the `anibot` package, so it works even when the
+current code is broken.
+
+Where the settings come from, first match wins:
+  repo:   GIT_REPO env, the `/git repo` value in MongoDB, the checkout's `origin` remote
+  branch: GIT_BRANCH env, the `/git branch` value in MongoDB, "main"
+  token:  GIT_TOKEN env, the `/git` token in MongoDB (only needed for private repos)
+
+Exit codes: 0 = already up to date or skipped, 3 = new code was pulled, 1 = failed.
+The token is passed to git through environment variables and is never printed.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+EXIT_OK = 0
+EXIT_FAILED = 1
+EXIT_UPDATED = 3
+
+CONFIG_COLLECTION = "BOT_CONFIG"
+GIT_DOC_ID = "git"
+REQ_STAMP_NAME = ".anibot-requirements.sha256"
+_GIT_TIMEOUT = 120
+_PIP_TIMEOUT = 900
+
+
+class UpdateError(Exception):
+    """A step failed; the message is safe to show (it never holds the token)."""
+
+
+def normalize_repo(value: str) -> str:
+    """Turn `owner/name` into a GitHub HTTPS URL and reject URLs that embed credentials."""
+    value = (value or "").strip()
+    if not value:
+        return ""
+    if re.fullmatch(r"[\w.-]+/[\w.-]+", value):
+        value = f"https://github.com/{value}"
+    if not value.startswith("https://"):
+        raise UpdateError("The repo must be an https:// URL or owner/name.")
+    if "@" in value.split("/", 3)[2]:
+        raise UpdateError("Do not put credentials in the repo URL. Set the token with /git instead.")
+    if not value.endswith(".git"):
+        value += ".git"
+    return value
+
+
+def _load_dotenv(repo_dir: Path) -> None:
+    """Read .env the same way the bot does, when python-dotenv is installed."""
+    try:
+        from dotenv import load_dotenv
+    except ImportError:
+        return
+    load_dotenv(repo_dir / ".env")
+
+
+def load_stored_git_config(db_url: str | None = None) -> dict:
+    """Read the /git settings from MongoDB. Any failure means "nothing stored"."""
+    db_url = db_url if db_url is not None else os.environ.get("DATABASE_URL", "").strip()
+    if not db_url:
+        return {}
+    try:
+        from pymongo import MongoClient
+    except ImportError:
+        return {}
+    client = None
+    try:
+        client = MongoClient(db_url, serverSelectionTimeoutMS=8000)
+        doc = client["anibot"][CONFIG_COLLECTION].find_one({"_id": GIT_DOC_ID}) or {}
+    except Exception as exc:
+        print(f"Could not read git settings from MongoDB ({type(exc).__name__}); using env only.")
+        return {}
+    finally:
+        if client is not None:
+            client.close()
+    return {key: doc[key] for key in ("token", "repo", "branch") if doc.get(key)}
+
+
+def git_auth_env(token: str) -> dict[str, str]:
+    """Environment that makes git send the token as an HTTP header, without touching .git/config."""
+    env = {"GIT_TERMINAL_PROMPT": "0"}
+    if token:
+        basic = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+        env.update(
+            {
+                "GIT_CONFIG_COUNT": "1",
+                "GIT_CONFIG_KEY_0": "http.https://github.com/.extraheader",
+                "GIT_CONFIG_VALUE_0": f"AUTHORIZATION: basic {basic}",
+            }
+        )
+    return env
+
+
+class Updater:
+    def __init__(self, repo_dir: Path, token: str = "", repo: str = "", branch: str = "main"):
+        self.repo_dir = repo_dir
+        self.token = token
+        self.repo = repo
+        self.branch = branch or "main"
+        self._env = {**os.environ, **git_auth_env(token)}
+
+    def _scrub(self, text: str) -> str:
+        if self.token:
+            text = text.replace(self.token, "***")
+        return text
+
+    def git(self, *args: str, check: bool = True) -> subprocess.CompletedProcess:
+        try:
+            result = subprocess.run(
+                ["git", *args],
+                cwd=self.repo_dir,
+                env=self._env,
+                capture_output=True,
+                text=True,
+                timeout=_GIT_TIMEOUT,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise UpdateError(f"git {args[0]} failed: {type(exc).__name__}") from None
+        if check and result.returncode != 0:
+            detail = self._scrub((result.stderr or result.stdout).strip())
+            raise UpdateError(f"git {args[0]} failed: {detail}")
+        return result
+
+    def _head(self) -> str:
+        result = self.git("rev-parse", "--verify", "-q", "HEAD", check=False)
+        return result.stdout.strip() if result.returncode == 0 else ""
+
+    def _origin_url(self) -> str:
+        result = self.git("remote", "get-url", "origin", check=False)
+        return result.stdout.strip() if result.returncode == 0 else ""
+
+    def _prepare_repo(self) -> bool:
+        """Make sure there is a git checkout with `origin` set. Returns True for a fresh one."""
+        fresh = not (self.repo_dir / ".git").exists()
+        if fresh:
+            if not self.repo:
+                raise UpdateError("No .git folder and no repo set. Use /git repo <owner/name> or GIT_REPO.")
+            self.git("init", "-q")
+            self.git("remote", "add", "origin", self.repo)
+            return True
+        if not self.repo:
+            self.repo = self._origin_url()
+            if not self.repo:
+                raise UpdateError("No origin remote and no repo set. Use /git repo <owner/name>.")
+        elif self._origin_url() != self.repo:
+            if self._origin_url():
+                self.git("remote", "set-url", "origin", self.repo)
+            else:
+                self.git("remote", "add", "origin", self.repo)
+        return False
+
+    def pull(self) -> tuple[bool, str]:
+        """Fetch the branch and move to it. Returns (changed, summary)."""
+        fresh = self._prepare_repo()
+        shallow = fresh or self.git("rev-parse", "--is-shallow-repository", check=False).stdout.strip() == "true"
+        fetch_args = ["fetch", "-q", "origin", self.branch]
+        if shallow:
+            fetch_args[2:2] = ["--depth", "1"]
+        self.git(*fetch_args)
+        new = self.git("rev-parse", "FETCH_HEAD").stdout.strip()
+        old = self._head()
+        if old == new:
+            return False, f"Already up to date ({new[:7]} on {self.branch})."
+        if old and not fresh:
+            dirty = self.git("status", "--porcelain", "--untracked-files=no").stdout.strip()
+            if dirty:
+                raise UpdateError("Tracked files have local changes, so the update was skipped:\n" + dirty)
+            ancestor = self.git("merge-base", "--is-ancestor", old, new, check=False).returncode
+            if ancestor == 1 and not shallow:
+                raise UpdateError(
+                    f"Local commit {old[:7]} is not part of origin/{self.branch}; not overwriting it."
+                )
+        self.git("reset", "-q", "--hard", new)
+        subject = self.git("log", "-1", "--format=%s", new, check=False).stdout.strip()
+        moved = f"Updated {old[:7]} -> {new[:7]}" if old else f"Checked out {new[:7]}"
+        return True, f"{moved} on {self.branch}: {subject}"
+
+
+def requirements_stamp_path(repo_dir: Path) -> Path:
+    venv = os.environ.get("VIRTUAL_ENV", "").strip()
+    return Path(venv) / REQ_STAMP_NAME if venv else repo_dir / REQ_STAMP_NAME
+
+
+def requirements_hash(repo_dir: Path) -> str:
+    req = repo_dir / "requirements.txt"
+    return hashlib.sha256(req.read_bytes()).hexdigest() if req.exists() else ""
+
+
+def sync_requirements(repo_dir: Path) -> str:
+    """pip install requirements.txt only when its hash differs from the last install."""
+    current = requirements_hash(repo_dir)
+    if not current:
+        return "No requirements.txt found."
+    stamp = requirements_stamp_path(repo_dir)
+    try:
+        previous = stamp.read_text().strip()
+    except OSError:
+        previous = ""
+    if previous == current:
+        return "Requirements unchanged."
+    try:
+        result = subprocess.run(
+            [sys.executable, "-m", "pip", "install", "--no-cache-dir", "-q", "-r", "requirements.txt"],
+            cwd=repo_dir,
+            capture_output=True,
+            text=True,
+            timeout=_PIP_TIMEOUT,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise UpdateError(f"pip install failed: {type(exc).__name__}") from None
+    if result.returncode != 0:
+        tail = "\n".join((result.stderr or result.stdout).strip().splitlines()[-15:])
+        raise UpdateError(f"pip install failed:\n{tail}")
+    try:
+        stamp.write_text(current + "\n")
+    except OSError:
+        pass
+    return "Requirements changed, reinstalled."
+
+
+def resolve_settings(stored: dict) -> tuple[str, str, str]:
+    token = os.environ.get("GIT_TOKEN", "").strip() or stored.get("token", "")
+    repo = normalize_repo(os.environ.get("GIT_REPO", "").strip() or stored.get("repo", ""))
+    branch = os.environ.get("GIT_BRANCH", "").strip() or stored.get("branch", "") or "main"
+    return token, repo, branch
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    repo_dir = Path(argv[0]).resolve() if argv else Path.cwd()
+    _load_dotenv(repo_dir)
+    if os.environ.get("AUTO_UPDATE", "true").strip().lower() in ("0", "false", "no", "off"):
+        print("AUTO_UPDATE is off; skipping the git pull.")
+        return EXIT_OK
+    try:
+        token, repo, branch = resolve_settings(load_stored_git_config())
+        changed, summary = Updater(repo_dir, token, repo, branch).pull()
+        print(summary)
+        print(sync_requirements(repo_dir))
+    except UpdateError as exc:
+        print(f"Update failed: {exc}")
+        return EXIT_FAILED
+    return EXIT_UPDATED if changed else EXIT_OK
+
+
+if __name__ == "__main__":
+    sys.exit(main())

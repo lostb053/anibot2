@@ -941,10 +941,10 @@ class TestOAuthCodeExchange(unittest.TestCase):
     def test_cover_urls_not_queued_without_user_session(self):
         url = "https://img.anili.st/media/1"
         self.anilist.PIC_LS.clear()
-        with mock.patch.object(self.anilist, "has_user", False):
+        with mock.patch.object(self.anilist.anibot, "user_client", None):
             self.anilist._track_pic_url(url)
         self.assertEqual(self.anilist.PIC_LS, [])
-        with mock.patch.object(self.anilist, "has_user", True):
+        with mock.patch.object(self.anilist.anibot, "user_client", object()):
             self.anilist._track_pic_url(url)
             self.anilist._track_pic_url(url)
         self.assertEqual(self.anilist.PIC_LS, [url])
@@ -3065,6 +3065,260 @@ class TestWebApp(unittest.TestCase):
         for sink in ("insertAdjacentHTML", "outerHTML", "document.write", "createContextualFragment", "DOMParser"):
             self.assertNotIn(sink, page)
         self.assertIn('fetch("/app/api/"', page)
+
+
+# ---------------------------------------------------------------------------
+# Self-update (scripts/self_update.py, /git, /gitpull) and /generatesession
+# ---------------------------------------------------------------------------
+
+
+def _load_self_update():
+    spec = importlib.util.spec_from_file_location("self_update_under_test", PROJECT_ROOT / "scripts" / "self_update.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _git(cwd, *args):
+    import subprocess
+
+    env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t",
+           "GIT_COMMITTER_EMAIL": "t@t"}
+    subprocess.run(["git", *args], cwd=cwd, env=env, check=True, capture_output=True)
+
+
+class TestSelfUpdate(unittest.TestCase):
+    def setUp(self):
+        self.su = _load_self_update()
+
+    def test_normalize_repo(self):
+        self.assertEqual(self.su.normalize_repo("lostb053/ani-info"), "https://github.com/lostb053/ani-info.git")
+        self.assertEqual(self.su.normalize_repo("https://github.com/a/b.git"), "https://github.com/a/b.git")
+        self.assertEqual(self.su.normalize_repo(""), "")
+        for bad in ("https://user:tok@github.com/a/b", "git@github.com:a/b.git", "http://github.com/a/b"):
+            with self.subTest(bad=bad), self.assertRaises(self.su.UpdateError):
+                self.su.normalize_repo(bad)
+
+    def test_token_goes_in_env_header_not_argv(self):
+        env = self.su.git_auth_env("secret-token")
+        self.assertEqual(env["GIT_TERMINAL_PROMPT"], "0")
+        self.assertNotIn("secret-token", " ".join(env.values()))
+        self.assertTrue(env["GIT_CONFIG_VALUE_0"].startswith("AUTHORIZATION: basic "))
+        self.assertNotIn("GIT_CONFIG_COUNT", self.su.git_auth_env(""))
+
+    def test_pull_into_folder_without_git_then_update(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src, app = Path(tmp, "src"), Path(tmp, "app")
+            src.mkdir()
+            app.mkdir()
+            _git(src, "init", "-q", "-b", "main")
+            Path(src, "f.txt").write_text("one")
+            _git(src, "add", ".")
+            _git(src, "commit", "-qm", "first")
+            Path(app, "f.txt").write_text("one")  # the image's copy, no .git
+            updater = self.su.Updater(app, "", f"file://{src}", "main")
+            changed, summary = updater.pull()
+            self.assertTrue(changed, summary)
+            changed, summary = self.su.Updater(app, "", "", "main").pull()
+            self.assertFalse(changed)
+            self.assertIn("Already up to date", summary)
+            Path(src, "f.txt").write_text("two")
+            _git(src, "commit", "-qam", "second")
+            changed, summary = self.su.Updater(app, "", "", "main").pull()
+            self.assertTrue(changed)
+            self.assertIn("second", summary)
+            self.assertEqual(Path(app, "f.txt").read_text(), "two")
+            # Local edits to tracked files are never overwritten.
+            Path(app, "f.txt").write_text("local edit")
+            Path(src, "f.txt").write_text("three")
+            _git(src, "commit", "-qam", "third")
+            with self.assertRaises(self.su.UpdateError):
+                self.su.Updater(app, "", "", "main").pull()
+            self.assertEqual(Path(app, "f.txt").read_text(), "local edit")
+
+    def test_requirements_reinstall_only_when_changed(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"VIRTUAL_ENV": tmp}):
+            repo = Path(tmp)
+            Path(repo, "requirements.txt").write_text("natsort\n")
+            ok = SimpleNamespace(returncode=0, stdout="", stderr="")
+            with mock.patch.object(self.su.subprocess, "run", return_value=ok) as run:
+                self.assertIn("reinstalled", self.su.sync_requirements(repo))
+                self.assertEqual(run.call_count, 1)
+                self.assertIn("unchanged", self.su.sync_requirements(repo))
+                self.assertEqual(run.call_count, 1)
+                Path(repo, "requirements.txt").write_text("natsort\npsutil\n")
+                self.su.sync_requirements(repo)
+                self.assertEqual(run.call_count, 2)
+
+    def test_env_overrides_stored_settings(self):
+        stored = {"token": "db-token", "repo": "a/db", "branch": "dev"}
+        with mock.patch.dict(os.environ, {"GIT_TOKEN": "", "GIT_REPO": "", "GIT_BRANCH": ""}):
+            self.assertEqual(self.su.resolve_settings(stored), ("db-token", "https://github.com/a/db.git", "dev"))
+        with mock.patch.dict(os.environ, {"GIT_TOKEN": "env", "GIT_REPO": "a/env", "GIT_BRANCH": "x"}):
+            self.assertEqual(self.su.resolve_settings(stored), ("env", "https://github.com/a/env.git", "x"))
+
+
+class TestGitCommand(unittest.TestCase):
+    def setUp(self):
+        from pyrogram.enums import ChatType
+
+        from anibot.plugins import gitpull
+
+        self.gitpull = gitpull
+        self.handler = inspect.unwrap(gitpull.git_cmd)
+        self.message = mock.MagicMock()
+        self.message.reply_text = mock.AsyncMock()
+        self.message.delete = mock.AsyncMock()
+        self.message.chat = SimpleNamespace(id=12345, type=ChatType.PRIVATE)
+        self.ChatType = ChatType
+
+    def _run(self, text, **patches):
+        import asyncio
+
+        self.message.text = text
+        set_config = mock.AsyncMock()
+        with mock.patch.object(self.gitpull, "set_config", set_config), \
+                mock.patch.object(self.gitpull, "get_config", mock.AsyncMock(return_value={})):
+            asyncio.run(self.handler(None, self.message))
+        return set_config
+
+    def test_token_is_saved_and_message_deleted(self):
+        set_config = self._run("/git token ghp_secret")
+        self.message.delete.assert_awaited_once()
+        set_config.assert_awaited_once_with("git", token="ghp_secret")
+        self.assertNotIn("ghp_secret", str(self.message.reply_text.await_args))
+
+    def test_token_in_group_is_deleted_not_saved(self):
+        self.message.chat = SimpleNamespace(id=-100, type=self.ChatType.SUPERGROUP)
+        set_config = self._run("/git token ghp_secret")
+        self.message.delete.assert_awaited_once()
+        set_config.assert_not_awaited()
+        self.assertIn("Revoke", self.message.reply_text.await_args.args[0])
+
+    def test_repo_and_help(self):
+        set_config = self._run("/git repo lostb053/ani-info")
+        set_config.assert_awaited_once_with("git", repo="https://github.com/lostb053/ani-info.git")
+        self._run("/git")
+        self.assertIn("/git token TOKEN", self.message.reply_text.await_args.args[0])
+        self.message.delete.assert_not_awaited()
+
+
+class TestGenerateSession(unittest.TestCase):
+    def setUp(self):
+        from pyrogram.enums import ChatType
+
+        from anibot.plugins import session
+
+        self.session = session
+        self.ChatType = ChatType
+        session._LOGINS.clear()
+
+    def tearDown(self):
+        self.session._LOGINS.clear()
+
+    def _message(self, text):
+        msg = mock.MagicMock()
+        msg.text = text
+        msg.from_user.id = 12345
+        msg.chat = SimpleNamespace(id=12345, type=self.ChatType.PRIVATE)
+        msg.reply_text = mock.AsyncMock()
+        msg.delete = mock.AsyncMock()
+        return msg
+
+    def test_code_cleanup(self):
+        self.assertEqual(self.session.clean_code("1 2 3 4 5"), "12345")
+        self.assertEqual(self.session.clean_code("1-2-3"), "123")
+        self.assertEqual(self.session.clean_phone("+49 170 123-45 67"), "+491701234567")
+
+    def test_full_login_with_password_saves_session_and_restarts(self):
+        import asyncio
+
+        from pyrogram.errors import SessionPasswordNeeded
+
+        login_client = mock.AsyncMock()
+        login_client.send_code.return_value = SimpleNamespace(phone_code_hash="hash")
+        login_client.sign_in.side_effect = SessionPasswordNeeded()
+        login_client.get_me.return_value = SimpleNamespace(id=7, username="me")
+        login_client.export_session_string.return_value = "SESSION-STRING"
+        set_config = mock.AsyncMock()
+
+        async def flow():
+            state = self.session.LoginState(client=login_client)
+            self.session._LOGINS[12345] = state
+            for text in ("+49 170 1234567", "1 2 3 4 5", "hunter2"):
+                msg = self._message(text)
+                await self.session.login_reply(None, msg)
+                msg.delete.assert_awaited_once()
+            return msg
+
+        with mock.patch.object(self.session, "set_config", set_config), \
+                mock.patch.object(self.session, "_restart", mock.AsyncMock()) as restart, \
+                self.assertLogs(self.session.logger, "INFO") as logs:
+            last = asyncio.run(flow())
+        login_client.send_code.assert_awaited_once_with("+491701234567")
+        login_client.sign_in.assert_awaited_once_with("+491701234567", "hash", "12345")
+        login_client.check_password.assert_awaited_once_with("hunter2")
+        set_config.assert_awaited_once_with("user_session", session="SESSION-STRING", account="@me", user_id=7)
+        restart.assert_awaited_once()
+        self.assertEqual(self.session._LOGINS, {})
+        login_client.disconnect.assert_awaited()
+        joined = "\n".join(logs.output) + str(last.reply_text.await_args_list)
+        for secret in ("SESSION-STRING", "hunter2", "12345\"", "1701234567"):
+            self.assertNotIn(secret, joined)
+
+    def test_cancel_and_other_commands(self):
+        import asyncio
+
+        login_client = mock.AsyncMock()
+
+        async def flow():
+            self.session._LOGINS[12345] = self.session.LoginState(client=login_client)
+            other = self._message("/anime naruto")
+            await self.session.login_reply(None, other)
+            other.delete.assert_not_awaited()
+            self.assertIn(12345, self.session._LOGINS)
+            await self.session.login_reply(None, self._message("/cancel"))
+
+        asyncio.run(flow())
+        self.assertEqual(self.session._LOGINS, {})
+        login_client.disconnect.assert_awaited()
+
+
+class TestUserSessionChoice(unittest.TestCase):
+    def test_stored_session_wins_and_bad_one_falls_back_to_env(self):
+        import asyncio
+
+        import anibot.__main__ as main_mod
+
+        started = []
+
+        def build(session_string):
+            client = mock.AsyncMock()
+            if session_string == "stored-bad":
+                client.start.side_effect = RuntimeError("revoked")
+            client.start.side_effect = client.start.side_effect or (lambda: started.append(session_string))
+            return client
+
+        for stored, env, expected in (
+            ("stored-ok", "env", ["stored-ok"]),
+            ("stored-bad", "env", ["env"]),
+            ("", "env", ["env"]),
+            ("", "", []),
+        ):
+            started.clear()
+            with self.subTest(stored=stored, env=env), \
+                    mock.patch.object(main_mod, "get_stored_user_session", mock.AsyncMock(return_value=stored)), \
+                    mock.patch.object(main_mod, "ENV_USER_SESSION", env), \
+                    mock.patch.object(main_mod, "build_user_client", side_effect=build), \
+                    mock.patch.object(main_mod.anibot, "user_client", None):
+                client = asyncio.run(main_mod._start_user_client())
+                self.assertEqual(started, expected)
+                self.assertIs(main_mod.anibot.user_client, client)
+                self.assertEqual(client is None, not expected)
 
 
 if __name__ == "__main__":

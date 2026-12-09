@@ -75,7 +75,6 @@ from .. import (
     TRIGGERS,
     anibot,
     get_session,
-    has_user,
 )
 from ..utils.data_parser import (
     AIRING_DB,
@@ -304,7 +303,7 @@ def _track_pic_url(photo_url: str | None) -> None:
     entirely when no user session is configured to avoid unbounded growth.
     """
     if (
-        has_user
+        anibot.user_client is not None
         and photo_url
         and photo_url not in (failed_pic, "None")
         and photo_url not in no_pic

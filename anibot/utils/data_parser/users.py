@@ -23,10 +23,13 @@ from .user_queries import (
     FAV_ANI_QUERY,
     FAV_CHAR_QUERY,
     FAV_MANGA_QUERY,
+    FAV_STAFF_QUERY,
+    FAV_STUDIO_QUERY,
     MANGA_MUTATION,
     PROGRESS_MUTATION,
     PROGRESS_QUERY,
     SCORE_MUTATION,
+    STAFF_MUTATION,
     STUDIO_MUTATION,
     USER_QUERY,
     VIEWER_QUERY,
@@ -89,6 +92,26 @@ async def get_user_activity(
     ]
 
 
+# /favourites category -> (query, field under User.favourites, heading).
+_FAV_CATEGORIES = {
+    "ANIME": (FAV_ANI_QUERY, "anime", "Favourite Anime:\n\n"),
+    "MANGA": (FAV_MANGA_QUERY, "manga", "Favourite Manga:\n\n"),
+    "CHAR": (FAV_CHAR_QUERY, "characters", "Favourite Characters:\n\n"),
+    "STAFF": (FAV_STAFF_QUERY, "staff", "Favourite Staff:\n\n"),
+    "STUDIO": (FAV_STUDIO_QUERY, "studios", "Favourite Studios:\n\n"),
+}
+
+
+def _favourite_name(node: dict[str, Any]) -> str:
+    """Display name of a favourites node: a media title, a person, or a studio."""
+    if "title" in node:
+        return _pick_title(node.get("title"))
+    name = node.get("name")
+    if isinstance(name, dict):
+        return name.get("full") or "Unknown"
+    return name or "Unknown"
+
+
 async def get_user_favourites(
     id_: int | str,
     user: int,
@@ -97,17 +120,11 @@ async def get_user_favourites(
     show_back: str,
     display_user: int | None = None,
 ) -> list[Any]:
-    """Fetch paginated favourite anime, characters, or manga for an AniList user."""
+    """Fetch a page of an AniList user's favourite anime, manga, characters, staff or studios."""
     anilist_user_id = int(id_)
     page_num = max(1, min(5, int(page)))
 
-    fav_config = {
-        "ANIME": (FAV_ANI_QUERY, "anime", "Favourite Animes:\n\n"),
-        "CHAR": (FAV_CHAR_QUERY, "characters", "Favourite Characters:\n\n"),
-    }
-    query, fav_field, heading = fav_config.get(
-        req, (FAV_MANGA_QUERY, "manga", "Favourite Manga:\n\n")
-    )
+    query, fav_field, heading = _FAV_CATEGORIES.get(req, _FAV_CATEGORIES["MANGA"])
 
     response = await _query_anilist(
         query,
@@ -122,10 +139,7 @@ async def get_user_favourites(
     entry_lines: list[str] = []
     for edge in edges:
         node = (edge or {}).get("node") or {}
-        if req == "CHAR":
-            item_name = (node.get("name") or {}).get("full") or "Unknown"
-        else:
-            item_name = _pick_title(node.get("title"))
+        item_name = _favourite_name(node)
         site_url = node.get("siteUrl") or ""
         if site_url:
             entry_lines.append(f"⚬ [{item_name}]({site_url})")
@@ -162,12 +176,13 @@ async def get_user_favourites(
 
 
 async def toggle_favourites(id_: int, media: str, user: int) -> str:
-    """Toggle an anime, manga, character, or studio in the user's AniList favourites."""
+    """Toggle an anime, manga, character, staff member or studio in the user's AniList favourites."""
     mutation_map = {
         "ANIME": ANIME_MUTATION,
         "AIRING": ANIME_MUTATION,
         "CHARACTER": CHAR_MUTATION,
         "MANGA": MANGA_MUTATION,
+        "STAFF": STAFF_MUTATION,
     }
     mutation = mutation_map.get(media, STUDIO_MUTATION)
     response = await _query_anilist(

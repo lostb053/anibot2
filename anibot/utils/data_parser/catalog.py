@@ -39,6 +39,9 @@ from .catalog_queries import (
 )
 from .queries import WATCH_LINKS_QUERY
 
+# Shown on character, staff and studio cards the requester has favourited.
+FAV_LINE = "❤️ In your favourites"
+
 
 async def get_studios(
     query: str,
@@ -69,10 +72,11 @@ async def get_studios(
     studio_name = studio.get("name") or "Unknown Studio"
     is_fav = bool(studio.get("isFavourite"))
     site_url = studio.get("siteUrl") or f"https://anilist.co/studio/{studio_id}"
-    fav_badge = ", ♥️" if is_fav else ""
+    fav_line = f"{FAV_LINE}\n" if is_fav else ""
     message_text = (
-        f"**{studio_name}**{fav_badge}\n\n"
+        f"**{studio_name}**\n\n"
         f"**ID:** {studio_id}\n"
+        f"{fav_line}"
         f"[Website]({site_url})"
     )
 
@@ -317,10 +321,12 @@ async def get_character(
         va_section = ""
 
     native_line = f"__{native_name}__\n" if native_name else ""
+    fav_line = f"{FAV_LINE}\n" if is_fav else ""
     caption_text = (
         f"\n{native_line}"
         f"(`{full_name}`)\n"
         f"**ID:** {char_id}\n"
+        f"{fav_line}"
         f"{va_section}\n"
         f"<a href='{site_url}'>Visit Website</a>"
     )
@@ -333,6 +339,8 @@ def _staff_detail_lines(staff: dict[str, Any], full_name: str) -> list[str]:
     native_name = (staff.get("name") or {}).get("native")
     header = f"**{full_name}**" + (f" (`{native_name}`)" if native_name else "")
     details = [header, f"**ID:** `{staff.get('id')}`"]
+    if staff.get("isFavourite"):
+        details.append(FAV_LINE)
     for label, field in (
         ("Age", "age"),
         ("Gender", "gender"),
@@ -403,8 +411,16 @@ def _voiced_character_lines(staff: dict[str, Any], bot_username: str) -> list[st
     return lines
 
 
-async def get_staff(query: str | int, page: int = 1) -> dict[str, Any] | None:
-    """Fetch staff / voice actor bio, production credits, and voiced characters."""
+async def get_staff(
+    query: str | int,
+    page: int = 1,
+    auth: bool = False,
+    user: int | None = None,
+) -> dict[str, Any] | None:
+    """Fetch staff / voice actor bio, production credits, and voiced characters.
+
+    With `auth`, the request runs as `user` so `is_fav` reflects their favourites.
+    """
     page_num = max(1, min(5, _safe_int(page, 1) or 1))
     variables: dict[str, Any] = {"page": page_num}
     query_str = str(query).strip()
@@ -413,7 +429,7 @@ async def get_staff(query: str | int, page: int = 1) -> dict[str, Any] | None:
     else:
         variables["search"] = query_str
 
-    response = await _query_anilist(STAFF_QUERY, variables, auth=False)
+    response = await _query_anilist(STAFF_QUERY, variables, auth=auth, user=user)
     page_data = (response.get("data") or {}).get("Page") or {}
     staff_list = page_data.get("staff") or []
     if not staff_list or not isinstance(staff_list[0], dict):
@@ -431,6 +447,7 @@ async def get_staff(query: str | int, page: int = 1) -> dict[str, Any] | None:
     )
     return {
         "id": staff_id,
+        "is_fav": bool(staff.get("isFavourite")),
         "caption": "\n".join(_staff_detail_lines(staff, full_name)),
         "image": (staff.get("image") or {}).get("large"),
         "siteUrl": staff.get("siteUrl") or f"https://anilist.co/staff/{staff_id}",

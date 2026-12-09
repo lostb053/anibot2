@@ -196,6 +196,7 @@ query ($id: Int, $search: String, $page: Int) {
             }
             gender
             siteUrl
+            isFavourite
             homeTown
             bloodType
             description

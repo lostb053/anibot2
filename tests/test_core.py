@@ -1912,6 +1912,28 @@ class TestSauceNaoFormatting(unittest.TestCase):
 # ---------------------------------------------------------------------------
 
 
+    def test_paging_a_photo_card_always_replaces_the_picture(self):
+        # Result 1 has no thumbnail; result 0's picture must not stay above its caption.
+        from anibot.plugins import saucenao
+
+        for side_effect, expected in ((None, ["failed"]), ([saucenao.URL_MEDIA_ERRORS[2](), None], ["thumb", "failed"])):
+            index = 1 if side_effect is None else 0
+            cq = SimpleNamespace(
+                data=f"sauce_{index}_abc_42",
+                message=SimpleNamespace(photo=object()),
+                edit_message_media=mock.AsyncMock(side_effect=side_effect),
+                edit_message_caption=mock.AsyncMock(),
+                answer=mock.AsyncMock(),
+            )
+            with self.subTest(index=index), \
+                    mock.patch.dict(saucenao.SAUCE_CACHE, {"abc": self.PAYLOAD}):
+                _drive(saucenao.sauce_cb.__wrapped__(None, cq))
+                sent = [call.args[0].media for call in cq.edit_message_media.await_args_list]
+                self.assertEqual(
+                    ["failed" if url == saucenao.failed_pic else "thumb" for url in sent], expected
+                )
+                cq.edit_message_caption.assert_not_awaited()
+
 class TestDataParserHelpers(unittest.TestCase):
     def setUp(self):
         from anibot.utils import data_parser

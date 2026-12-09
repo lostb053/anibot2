@@ -31,7 +31,7 @@ from ..utils.helper import (
     on_command,
     rand_key,
 )
-from ..utils.tg import URL_MEDIA_ERRORS, nav_row
+from ..utils.tg import URL_MEDIA_ERRORS, failed_pic, nav_row
 
 SAUCENAO_URL = "https://saucenao.com/search.php"
 SAUCE_CACHE: BoundedDict = BoundedDict(maxsize=300)
@@ -234,16 +234,18 @@ async def sauce_cb(client: Client, cq: CallbackQuery):
     caption, thumb, markup = _format_sauce_result(payload, index, cache_key, user_id)
     with suppress(MessageNotModified):
         if cq.message and cq.message.photo:
-            if thumb:
-                try:
-                    await cq.edit_message_media(
-                        InputMediaPhoto(thumb, caption=caption),
-                        reply_markup=markup,
-                    )
-                except URL_MEDIA_ERRORS:
-                    await cq.edit_message_caption(caption, reply_markup=markup)
-            else:
-                await cq.edit_message_caption(caption, reply_markup=markup)
+            # Always swap the picture: editing only the caption would leave the
+            # previous match's thumbnail above this match's details and links.
+            try:
+                await cq.edit_message_media(
+                    InputMediaPhoto(thumb or failed_pic, caption=caption),
+                    reply_markup=markup,
+                )
+            except URL_MEDIA_ERRORS:
+                await cq.edit_message_media(
+                    InputMediaPhoto(failed_pic, caption=caption),
+                    reply_markup=markup,
+                )
         else:
             await cq.edit_message_text(
                 caption,

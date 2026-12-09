@@ -162,7 +162,7 @@ async def _query_anilist(
             auth=auth,
             user=int(user) if (auth and user is not None) else user,
         )
-    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
+    except (TimeoutError, aiohttp.ClientError, ValueError):
         return {"errors": [{"message": "AniList API is temporarily unreachable."}]}
     return response if isinstance(response, dict) else {}
 
@@ -374,7 +374,7 @@ async def _fetch_json(url: str, params: dict[str, Any] | None = None) -> Any:
             if resp.status != 200:
                 return None
             return await resp.json(content_type=None)
-    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
+    except (TimeoutError, aiohttp.ClientError, ValueError):
         return None
 
 
@@ -386,7 +386,7 @@ async def _fetch_text(url: str) -> str:
             if resp.status >= 400:
                 return ""
             return await resp.text()
-    except (aiohttp.ClientError, asyncio.TimeoutError):
+    except (TimeoutError, aiohttp.ClientError):
         return ""
 
 

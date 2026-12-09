@@ -4,17 +4,18 @@ import logging
 import os
 import secrets
 import shlex
-import aiofiles
 from collections import OrderedDict, deque
-from datetime import datetime, timezone
+from collections.abc import Callable
+from datetime import UTC, datetime
 from functools import wraps
 from io import BytesIO
 from os.path import basename
 from time import monotonic, time
 from traceback import format_exc
-from typing import Any, Callable, Optional, Tuple
+from typing import Any
 from uuid import uuid4
 
+import aiofiles
 from aiohttp import ContentTypeError
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from pyrogram.enums import ChatType
@@ -67,7 +68,7 @@ async def cache_set(key: str, value: Any) -> None:
     """Persist callback query state to MongoDB (24h TTL) so buttons survive restarts."""
     await QUERY_CACHE.update_one(
         {"_id": key},
-        {"$set": {"value": value, "created_at": datetime.now(timezone.utc)}},
+        {"$set": {"value": value, "created_at": datetime.now(UTC)}},
         upsert=True,
     )
 
@@ -82,12 +83,12 @@ async def create_oauth_state(user_id: int) -> str:
     """Create a single-use AniList OAuth `state` token bound to a Telegram user."""
     token = secrets.token_urlsafe(24)
     await OAUTH_STATES.insert_one(
-        {"_id": token, "user": int(user_id), "created_at": datetime.now(timezone.utc)}
+        {"_id": token, "user": int(user_id), "created_at": datetime.now(UTC)}
     )
     return token
 
 
-async def consume_oauth_state(token: str) -> Optional[int]:
+async def consume_oauth_state(token: str) -> int | None:
     """Redeem an OAuth `state` token once, returning its Telegram user ID if still valid."""
     if not token:
         return None
@@ -98,8 +99,8 @@ async def consume_oauth_state(token: str) -> Optional[int]:
     if not isinstance(created_at, datetime):
         return None
     if created_at.tzinfo is None:  # PyMongo returns naive UTC datetimes by default
-        created_at = created_at.replace(tzinfo=timezone.utc)
-    age_seconds = (datetime.now(timezone.utc) - created_at).total_seconds()
+        created_at = created_at.replace(tzinfo=UTC)
+    age_seconds = (datetime.now(UTC) - created_at).total_seconds()
     if age_seconds > OAUTH_STATE_TTL_SECONDS:
         return None
     user_id = doc.get("user")
@@ -150,7 +151,7 @@ async def is_user_ignored(user_id: int) -> bool:
     return ignored
 
 
-def invalidate_ignored_user_cache(user_id: Optional[int] = None) -> None:
+def invalidate_ignored_user_cache(user_id: int | None = None) -> None:
     """Invalidate cached IGNORED_USERS state for one user (or all users if None)."""
     if user_id is None:
         _IGNORED_TTL_CACHE.clear()
@@ -178,7 +179,7 @@ async def is_cmd_disabled(chat_id: int, cmd_name: str) -> bool:
     return cmd_name.lower() in await get_disabled_cmds(chat_id)
 
 
-def invalidate_disabled_cmds_cache(chat_id: Optional[int] = None) -> None:
+def invalidate_disabled_cmds_cache(chat_id: int | None = None) -> None:
     """Invalidate cached DISABLED_CMDS set for one chat (or all chats if None)."""
     if chat_id is None:
         _DISABLED_CMDS_TTL_CACHE.clear()
@@ -201,7 +202,7 @@ def _extract_raw_cmd(text: str) -> str:
     return ""
 
 
-def get_thread_id(message: Optional[Message]) -> Optional[int]:
+def get_thread_id(message: Message | None) -> int | None:
     """Return forum topic thread ID only if the message belongs to a forum topic."""
     if message is None:
         return None
@@ -235,7 +236,7 @@ def _checked_cb(callback_data: str) -> str:
     return callback_data
 
 
-async def _record_spam_and_check_ban(user_id: int) -> Optional[str]:
+async def _record_spam_and_check_ban(user_id: int) -> str | None:
     """Track timestamps in a 10s sliding window; return 'ban' at >=10 events or 'warn' at 7."""
     now = time()
     history = USER_RATE_LIMITS.get(user_id)
@@ -286,7 +287,7 @@ def is_inline_throttled(user_id: int) -> bool:
     return False
 
 
-async def _safe_delete(message: Optional[Message]) -> None:
+async def _safe_delete(message: Message | None) -> None:
     if message is None:
         return
     try:
@@ -299,9 +300,9 @@ async def _execute_with_retry(
     call: Callable[[], Any],
     error_header: str,
     log_tag: str,
-    msg: Optional[Message] = None,
-    cq: Optional[CallbackQuery] = None,
-    replied: Optional[Message] = None,
+    msg: Message | None = None,
+    cq: CallbackQuery | None = None,
+    replied: Message | None = None,
 ) -> None:
     """Execute a message or callback handler with FloodWait retry and safe error logging."""
     for attempt in range(2):
@@ -496,7 +497,7 @@ def check_user(func):
     return wrapper
 
 
-async def _exec_args(*args: str) -> Tuple[str, str, int, int]:
+async def _exec_args(*args: str) -> tuple[str, str, int, int]:
     """Execute a subprocess without a shell, returning (stdout, stderr, returncode, pid)."""
     if not args:
         return ("", "Empty command", 1, 0)
@@ -548,7 +549,7 @@ def _sticker_kind(sticker, downloaded_path: str) -> str | None:
 
 async def _convert_or_fail(
     convert, downloaded: str, output_path: str, status_msg: Message, failure_text: str
-) -> Optional[str]:
+) -> str | None:
     """Run `convert()`, always drop the download, and return output_path if it is non-empty."""
     try:
         await convert()
@@ -563,7 +564,7 @@ async def _convert_or_fail(
 
 async def media_to_image(
     client, message: Message, status_msg: Message, replied: Message
-) -> Optional[str]:
+) -> str | None:
     """Download photo/sticker/GIF/video and return a local image path for reverse search."""
     media = (
         replied.photo
@@ -622,7 +623,7 @@ async def media_to_image(
     return downloaded
 
 
-async def runcmd(cmd: str) -> Tuple[str, str, int, int]:
+async def runcmd(cmd: str) -> tuple[str, str, int, int]:
     """Split and execute a command without invoking a shell."""
     if os.name == "nt":
         args = [
@@ -636,7 +637,7 @@ async def runcmd(cmd: str) -> Tuple[str, str, int, int]:
 
 async def take_screen_shot(
     video_file: str, duration: int, path: str = ""
-) -> Optional[str]:
+) -> str | None:
     """Extract a single frame from a video/animation using ffmpeg."""
     logger.debug(
         "Extracting frame from %s at duration=%s",
@@ -692,7 +693,7 @@ async def resolve_users(message: Message) -> tuple[int, int]:
     return uid, (ufc if ufc is not None else uid)
 
 
-async def get_user_from_channel(cid) -> Optional[int]:
+async def get_user_from_channel(cid) -> int | None:
     if cid is None:
         return None
     doc = await CONNECTED_CHANNELS.find_one({"_id": str(cid)})
@@ -705,7 +706,7 @@ async def query_anilist_graphql(
     query: str,
     vars_: dict,
     auth: bool = False,
-    user: Optional[int] = None,
+    user: int | None = None,
 ) -> dict:
     """Execute an AniList GraphQL request with optional auth token and retry logic."""
     url = "https://graphql.anilist.co"
@@ -815,15 +816,15 @@ async def clog(
     name: str,
     text: str,
     tag: str,
-    msg: Optional[Message] = None,
-    cq: Optional[CallbackQuery] = None,
-    replied: Optional[Message] = None,
-    file: Optional[str] = None,
-    send_as_file: Optional[str] = None,
+    msg: Message | None = None,
+    cq: CallbackQuery | None = None,
+    replied: Message | None = None,
+    file: str | None = None,
+    send_as_file: str | None = None,
 ) -> None:
     """Send formatted log message and optional trace/media attachments to LOG_CHANNEL_ID."""
     log = f"#{name.upper()}  #{tag.upper()}\n\n{text}"
-    overflow_text: Optional[str] = None
+    overflow_text: str | None = None
     if len(log) > _MAX_TG_TEXT_LEN:
         overflow_text = log
         log = log[: _MAX_TG_TEXT_LEN - 32] + "\n...[truncated]"
@@ -955,8 +956,8 @@ def get_btns(
     media: str,
     user: int,
     result: list,
-    list_query: Optional[str] = None,
-    list_page: Optional[int] = None,
+    list_query: str | None = None,
+    list_page: int | None = None,
     auth: bool = False,
     sfw: str = "False",
 ) -> InlineKeyboardMarkup:
@@ -1027,8 +1028,8 @@ def get_auth_btns(
     media: str,
     user: int,
     data: list,
-    list_query: Optional[str] = None,
-    list_page: Optional[int] = None,
+    list_query: str | None = None,
+    list_page: int | None = None,
 ) -> list:
     """Build authenticated Favourite, List Status, and Progress buttons."""
     buttons = []
@@ -1076,7 +1077,7 @@ def get_auth_btns(
 
 
 def get_progress_buttons(
-    media: str, media_id: int, current: int, total: Optional[int], user: int
+    media: str, media_id: int, current: int, total: int | None, user: int
 ) -> InlineKeyboardMarkup:
     """Build +/- progress buttons scaled to total episodes/chapters."""
     effective_total = total if (total is not None and total > 0) else None
@@ -1143,7 +1144,7 @@ def get_weekday_name(day_index: int) -> str:
 
 def get_current_season(future: bool = False) -> tuple[str, int]:
     """Return the current (or next when `future=True`) AniList season and year."""
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     month = now.month + (3 if future else 0)
     year = now.year + (1 if month > 12 else 0)
     month = ((month - 1) % 12) + 1
@@ -1175,9 +1176,9 @@ async def update_pics_cache() -> None:
     """Refresh stale Telegram link previews for queued poster URLs once per month."""
     if not has_user or user is None:
         return
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     cur_month = now.month
-    cur_ts = datetime(now.year, cur_month, 1, tzinfo=timezone.utc).timestamp()
+    cur_ts = datetime(now.year, cur_month, 1, tzinfo=UTC).timestamp()
     os.makedirs(DOWN_PATH, exist_ok=True)
 
     month_doc = await PIC_DB.find_one({"_id": "month"})
@@ -1187,7 +1188,7 @@ async def update_pics_cache() -> None:
         await PIC_DB.drop()
         await PIC_DB.insert_one({"_id": "month", "m": cur_month})
 
-    for link in list(PIC_LS):
+    for link in PIC_LS:
         if (await PIC_DB.find_one({"_id": link})) is not None:
             continue
         me_msg = None
@@ -1247,7 +1248,7 @@ async def update_pics_cache() -> None:
 async def remove_useless_elements() -> None:
     """Prune URLs from `PIC_LS` that are already recorded in `PIC_DB`."""
     to_remove = []
-    for link in list(PIC_LS):
+    for link in PIC_LS:
         if (await PIC_DB.find_one({"_id": link})) is not None:
             to_remove.append(link)
     for link in to_remove:

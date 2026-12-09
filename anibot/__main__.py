@@ -4,12 +4,14 @@ import asyncio
 import logging
 import os
 import secrets
-from datetime import datetime, timezone
+from datetime import UTC, datetime
+
 from aiohttp import web
 from pyrogram import idle
-from . import BOT_NAME, BOT_TOKEN, anibot, has_user, user, close_session
-from .webapp import register_routes as register_webapp_routes
-from .utils.db import init_db, _close_db, get_collection
+
+from . import BOT_NAME, BOT_TOKEN, anibot, close_session, has_user, user
+from .plugins.livechartme import start_livechart_scheduler, stop_livechart_scheduler
+from .utils.db import _close_db, get_collection, init_db
 from .utils.helper import (
     AUTH_USERS,
     consume_oauth_state,
@@ -17,7 +19,7 @@ from .utils.helper import (
     start_helper_scheduler,
     stop_helper_scheduler,
 )
-from .plugins.livechartme import start_livechart_scheduler, stop_livechart_scheduler
+from .webapp import register_routes as register_webapp_routes
 
 logging.basicConfig(
     level=logging.INFO,
@@ -56,7 +58,7 @@ async def _oauth_anilist(request: web.Request) -> web.Response:
             "id": "pending",
             "owner": owner_id,
             "link_token": link_token,
-            "created_at": datetime.now(timezone.utc),
+            "created_at": datetime.now(UTC),
         }
     )
     raise web.HTTPFound(

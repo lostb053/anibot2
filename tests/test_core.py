@@ -23,7 +23,7 @@ import sys
 import types
 import unittest
 import warnings
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import ClassVar
@@ -667,7 +667,7 @@ class TestOAuthState(unittest.TestCase):
 
     @async_test
     async def test_create_and_consume_once(self):
-        from datetime import datetime, timezone
+        from datetime import datetime
 
         store = {}
 
@@ -687,7 +687,7 @@ class TestOAuthState(unittest.TestCase):
             self.assertIsNone(await self.helper.consume_oauth_state(""))
 
             token = await self.helper.create_oauth_state(4242)
-            store[token]["created_at"] = datetime(2000, 1, 1, tzinfo=timezone.utc)
+            store[token]["created_at"] = datetime(2000, 1, 1, tzinfo=UTC)
             self.assertIsNone(await self.helper.consume_oauth_state(token))
 
             token = await self.helper.create_oauth_state(4242)
@@ -1600,7 +1600,7 @@ class TestDataParserAsync(unittest.TestCase):
     @async_test
     async def test_get_scheduled_lists_episodes_from_anilist(self):
         self.dp._SCHEDULE_CACHE.clear()
-        frozen = datetime(2026, 12, 8, 10, 0, tzinfo=timezone.utc)  # a Tuesday
+        frozen = datetime(2026, 12, 8, 10, 0, tzinfo=UTC)  # a Tuesday
 
         class _FrozenDatetime(datetime):
             @classmethod
@@ -1625,7 +1625,7 @@ class TestDataParserAsync(unittest.TestCase):
         self.assertEqual(query.await_count, 2)  # second call served from cache
         self.assertEqual(cached, text)
         start = query.await_args_list[0].args[1]["start"]
-        self.assertEqual(start + 1, int(datetime(2026, 12, 10, tzinfo=timezone.utc).timestamp()))
+        self.assertEqual(start + 1, int(datetime(2026, 12, 10, tzinfo=UTC).timestamp()))
         self.assertTrue(text.startswith("<b>Airing on Thursday, 10 Dec</b> (UTC)"))
         self.assertIn('<a href="https://t.me/bot?start=anime_1">A &amp; B</a> · Ep 10', text)
         self.assertIn('<a href="https://t.me/bot?start=anime_3">[Oshi no Ko]</a>\n', text)
@@ -1891,9 +1891,9 @@ class TestGoogleTransNew(unittest.TestCase):
 
 
 def _utcnow():
-    from datetime import datetime, timezone
+    from datetime import datetime
 
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 class TestBotPlugin(unittest.TestCase):

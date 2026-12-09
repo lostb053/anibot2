@@ -1,4 +1,3 @@
-# coding:utf-8
 # author LuShan (cleaned & hardened for Python 3.13+)
 # version : 1.1.9
 
@@ -6,6 +5,7 @@ import json
 import logging
 import random
 from urllib.parse import quote
+
 import requests
 
 LANGUAGES = {

@@ -372,7 +372,7 @@ async def reverse_search_cmd(client: Client, message: Message):
 
         try:
             frames_results = await _search_frames(frame_paths)
-        except (aiohttp.ClientError, asyncio.TimeoutError):
+        except (TimeoutError, aiohttp.ClientError):
             await status_msg.edit_text(
                 "Request to trace.moe timed out.\n\n"
                 "Trying again in 2-3 minutes might just fix this."

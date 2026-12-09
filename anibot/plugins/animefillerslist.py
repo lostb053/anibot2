@@ -1,6 +1,5 @@
 """Anime filler list lookup plugin."""
 
-import asyncio
 from contextlib import suppress
 
 import aiohttp
@@ -71,7 +70,7 @@ async def fillers_cmd(client: Client, message: Message):
     query = args[1].strip()
     try:
         matches = await search_filler(query)
-    except (aiohttp.ClientError, asyncio.TimeoutError):
+    except (TimeoutError, aiohttp.ClientError):
         return await message.reply_text(
             "Could not reach filler list service right now. Try again later."
         )
@@ -84,7 +83,7 @@ async def fillers_cmd(client: Client, message: Message):
         slug, title = entries[0]
         try:
             result = await parse_filler(slug)
-        except (aiohttp.ClientError, asyncio.TimeoutError):
+        except (TimeoutError, aiohttp.ClientError):
             return await message.reply_text(
                 "Could not fetch filler details right now. Try again later."
             )
@@ -140,7 +139,7 @@ async def filler_btn(client: Client, cq: CallbackQuery):
 
     try:
         result = await parse_filler(slug)
-    except (aiohttp.ClientError, asyncio.TimeoutError):
+    except (TimeoutError, aiohttp.ClientError):
         return await cq.answer(
             "Could not fetch filler details right now.", show_alert=True
         )

@@ -1,6 +1,7 @@
 import logging
-from typing import Optional
+
 from pyrogram import Client
+
 from ..utils.misc import restart_anibot
 
 logger = logging.getLogger(__name__)
@@ -9,7 +10,7 @@ logger = logging.getLogger(__name__)
 class HanabiClient(Client):
     """Extended Kurigram Client managing optional user session and clean restarts."""
 
-    user_client: Optional[Client] = None
+    user_client: Client | None = None
 
     def _display_name(self) -> str:
         me = getattr(self, "me", None)

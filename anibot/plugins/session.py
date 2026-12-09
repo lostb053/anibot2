@@ -36,7 +36,7 @@ LOGIN_TIMEOUT = 300  # seconds a login may wait for the next answer
 
 STEP_PHONE = "phone"
 STEP_CODE = "code"
-STEP_PASSWORD = "two_step"
+STEP_2FA = "two_step"
 
 PROMPTS = {
     STEP_PHONE: (
@@ -49,7 +49,7 @@ PROMPTS = {
         "Send it <b>with spaces between the digits</b>, like <code>1 2 3 4 5</code>. "
         "Telegram cancels a code that is sent unchanged through a chat."
     ),
-    STEP_PASSWORD: "This account has two-step verification. Send its password.",
+    STEP_2FA: "This account has two-step verification. Send its password.",
 }
 
 
@@ -190,8 +190,8 @@ async def _handle_code(message: Message, state: LoginState, text: str) -> bool:
     try:
         result = await state.client.sign_in(state.phone, state.phone_code_hash, code)
     except SessionPasswordNeeded:
-        state.step = STEP_PASSWORD
-        await message.reply_text(PROMPTS[STEP_PASSWORD])
+        state.step = STEP_2FA
+        await message.reply_text(PROMPTS[STEP_2FA])
         return False
     except PhoneCodeInvalid:
         await message.reply_text("That code is wrong. Send it again with spaces, or /cancel.")
@@ -254,7 +254,7 @@ async def login_reply(client: Client, message: Message):
         await message.reply_text("Session login cancelled.")
         message.stop_propagation()
         return
-    if text[:1] in TRIGGERS and state.step != STEP_PASSWORD:
+    if text[:1] in TRIGGERS and state.step != STEP_2FA:
         return  # another command: let its own handler run. A password may start with / or !.
     # Secrets: delete the answer before doing anything else with it.
     try:
@@ -274,7 +274,7 @@ async def login_reply(client: Client, message: Message):
         elif state.step == STEP_CODE:
             if await _handle_code(message, state, text):
                 await _save_session(message, state)
-        elif state.step == STEP_PASSWORD and await _handle_password(message, state, text):
+        elif state.step == STEP_2FA and await _handle_password(message, state, text):
             await _save_session(message, state)
     except FloodWait as exc:
         await _end_login(user_id)

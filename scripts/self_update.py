@@ -115,7 +115,7 @@ class Updater:
 
     def git(self, *args: str, check: bool = True) -> subprocess.CompletedProcess:
         try:
-            result = subprocess.run(  # nosec B603 B607 - git from PATH, no shell, fixed subcommands
+            result = subprocess.run(  # nosec B603 B607 # nosemgrep - git from PATH, no shell
                 ["git", *args],
                 cwd=self.repo_dir,
                 env=self._env,
@@ -231,7 +231,7 @@ def sync_requirements(repo_dir: Path) -> tuple[bool, str]:
     if previous == current:
         return False, "Requirements unchanged."
     try:
-        result = subprocess.run(  # nosec B603 - this interpreter's pip, no shell
+        result = subprocess.run(  # nosec B603 # nosemgrep - this interpreter's pip, no shell
             [sys.executable, "-m", "pip", "install", "--no-cache-dir", "-q", "-r", "requirements.txt"],
             cwd=repo_dir,
             capture_output=True,

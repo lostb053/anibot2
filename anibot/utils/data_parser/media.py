@@ -84,9 +84,10 @@ async def get_additional_info(
 ):
     """Fetch one extra section for a media (category "ANI") or character (any other category).
 
-    section "desc" -> (image_url, synopsis or None)            [media or character]
+    Always returns (image_url, text, page_info); page_info is None except for "char".
+    section "desc" -> (image_url, synopsis or None, None)      [media or character]
     section "char" -> (banner_url, cast_text, page_info)        [media only]
-    anything else  -> (banner_url, related_series_text)         [media only]
+    anything else  -> (banner_url, related_series_text, None)   [media only]
     With sfw enabled, return None unless the selected media is explicitly non-adult.
     """
     entity_id = int(entity_id)
@@ -113,13 +114,13 @@ async def get_additional_info(
             if is_media
             else ((entity_data.get("image") or {}).get("large") or _FALLBACK_IMAGE_URL)
         )
-        return image_url, synopsis
+        return image_url, synopsis, None
 
     if section == "char":
         cast_text, page_info = _cast_list(entity_data)
         return media_pic, cast_text, page_info
 
-    return media_pic, _related_series(entity_data, sfw=sfw)
+    return media_pic, _related_series(entity_data, sfw=sfw), None
 
 
 def _extract_relations(

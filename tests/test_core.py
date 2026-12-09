@@ -1136,8 +1136,8 @@ class TestNewAniListFeatures(unittest.TestCase):
             {"node": {"title": {"romaji": "Unrated"}, "type": "MANGA"}, "relationType": "SOURCE"},
         ]}}
         with self._query({"data": {"Media": media}}) as query:
-            _, filtered = _drive(self.dp.get_additional_info(1, "ANI", "ls", sfw=True))
-            _, unfiltered = _drive(self.dp.get_additional_info(1, "ANI", "ls"))
+            _, filtered, _ = _drive(self.dp.get_additional_info(1, "ANI", "ls", sfw=True))
+            _, unfiltered, _ = _drive(self.dp.get_additional_info(1, "ANI", "ls"))
         self.assertRegex(query.await_args.args[0], r"type\s+isAdult\s+}")
         self.assertEqual(filtered, "• Safe (ANIME) `SEQUEL`\n")
         for title in ("Safe", "Adult", "Unrated"):
@@ -1693,13 +1693,14 @@ class TestDataParserAsync(unittest.TestCase):
 
         desc_response = {"data": {"Media": {"description": "Hello<br>World"}}}
         with _patch_dp("_query_anilist", mock.AsyncMock(return_value=desc_response)):
-            pic, text = await self.dp.get_additional_info(101, "ANI", "desc")
+            pic, text, page_info = await self.dp.get_additional_info(101, "ANI", "desc")
         self.assertEqual(pic, "https://img.anili.st/media/101")
         self.assertEqual(text, "Hello\nWorld")
+        self.assertIsNone(page_info)
 
         with _patch_dp("_query_anilist", mock.AsyncMock(return_value={"data": None})):
-            _, empty = await self.dp.get_additional_info(101, "ANI", "desc")
-            _, relations = await self.dp.get_additional_info(101, "ANI", "ls")
+            _, empty, _ = await self.dp.get_additional_info(101, "ANI", "desc")
+            _, relations, _ = await self.dp.get_additional_info(101, "ANI", "ls")
         self.assertIsNone(empty)
         self.assertEqual(relations, "No related series found.")
 

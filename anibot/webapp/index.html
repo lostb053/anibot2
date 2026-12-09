@@ -150,7 +150,7 @@ const haptic = (kind) => { try { tg && tg.HapticFeedback.impactOccurred(kind || 
 function cleanText(raw) {
   // AniList text can carry <br>, <i> and ~!spoiler!~ markers; show plain text only.
   return (raw || "")
-    .replace(/<br\s*\/?>/gi, "\n").replace(/<[^>]+>/g, "")
+    .replace(/<br\s*\/?>/gi, "\n").replace(/<[^<>]+>/g, "")
     .replace(/~!([\s\S]*?)!~/g, "[spoiler hidden]")
     .replace(/__(.*?)__/g, "$1").replace(/\n{3,}/g, "\n\n")
     .replace(/&quot;/g, '"').replace(/&#039;/g, "'").replace(/&amp;/g, "&").trim();
@@ -367,7 +367,7 @@ function openFilters() {
   }
   function num(key, placeholder, min, max) {
     return h("input", { type: "number", inputmode: "numeric", placeholder, min, max, value: f[key] || "",
-      oninput: (e) => { const v = parseInt(e.target.value, 10); if (v) f[key] = v; else delete f[key]; } });
+      oninput: (e) => { const v = Number.parseInt(e.target.value, 10); if (v) f[key] = v; else delete f[key]; } });
   }
 
   loadTaxonomy().then((tax) => {

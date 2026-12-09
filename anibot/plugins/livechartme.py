@@ -100,14 +100,63 @@ async def _fetch_feed(url: str) -> BeautifulSoup | None:
         return None
 
 
-async def _get_topic_id(chat_id: int) -> int | None:
-    """Return the bound forum topic thread_id for chat_id, or None."""
-    doc = await TOPIC_GROUPS.find_one({"_id": chat_id})
-    return doc.get("thread_id") if doc else None
+# Topic maps of broadcasts still running, so /settopic can update them mid-broadcast.
+# A value of None records "cleared during this broadcast" (send to General).
+_ACTIVE_TOPIC_MAPS: list[dict[int, int | None]] = []
+
+
+async def _load_topic_ids() -> dict[int, int | None]:
+    """Map chat_id -> bound forum topic thread_id for every chat that set one.
+
+    Loaded once per broadcast so sending to N groups costs one query, not N.
+    The map is registered before the scan, and the scan never overwrites an
+    entry, so a /settopic change made while it runs wins over the stale value.
+    The caller must pass the map to `_release_topic_ids` when the broadcast ends.
+    """
+    topic_ids: dict[int, int | None] = {}
+    _ACTIVE_TOPIC_MAPS.append(topic_ids)
+    try:
+        async for doc in TOPIC_GROUPS.find({}, {"thread_id": 1}):
+            if doc.get("thread_id") is not None:
+                topic_ids.setdefault(doc["_id"], doc["thread_id"])
+    except BaseException:
+        _release_topic_ids(topic_ids)
+        raise
+    return topic_ids
+
+
+def _forget_stale_topic(topic_ids: dict[int, int | None], chat_id: int, failed_thread: int) -> int | None:
+    """Drop a dead topic from the map unless /settopic already replaced it.
+
+    Returns the thread to retry with: the replacement, or None for General.
+    """
+    if topic_ids.get(chat_id) == failed_thread:
+        topic_ids[chat_id] = None
+    return topic_ids.get(chat_id)
+
+
+def _release_topic_ids(topic_ids: dict[int, int | None]) -> None:
+    """Stop tracking a finished broadcast's topic map."""
+    for index, active in enumerate(_ACTIVE_TOPIC_MAPS):
+        if active is topic_ids:
+            del _ACTIVE_TOPIC_MAPS[index]
+            return
+
+
+def note_topic_change(chat_id: int, thread_id: int | None) -> None:
+    """Apply a /settopic change to broadcasts already running (None means cleared)."""
+    for topic_ids in _ACTIVE_TOPIC_MAPS:
+        topic_ids[chat_id] = thread_id
 
 
 async def _ensure_seed(coll, feed: BeautifulSoup | None, with_guid: bool = True) -> bool:
-    """Seed the last-seen marker on first run so historical RSS items are not spammed."""
+    """Seed the last-seen marker on first run so historical RSS items are not spammed.
+
+    Each *_TITLE collection holds a single "high-water mark" document: the newest
+    item already broadcast, stored as the serialized `<title>` (as `_id`) and
+    `<guid>` tags. Feeds list newest first, so processors walk items until they
+    reach that mark. Returns True when a mark already existed (safe to process).
+    """
     if feed is None:
         return False
     if await coll.find_one() is not None:
@@ -123,7 +172,12 @@ async def _ensure_seed(coll, feed: BeautifulSoup | None, with_guid: bool = True)
 
 
 async def _update_seed(coll, feed: BeautifulSoup) -> None:
-    """Record the newest RSS item as the high-water mark atomically."""
+    """Replace the stored high-water mark with the feed's newest item.
+
+    The new mark is inserted before the old one is deleted, so a crash in between
+    leaves two marks rather than none. This is not atomic: with two marks,
+    `find_one()` may return either one on the next run.
+    """
     first_item = feed.find("item")
     if not first_item:
         return
@@ -159,13 +213,20 @@ async def _prune_dead_group(grps_coll, chat_id: int) -> None:
 
 
 async def _send_text_to_group(
-    grps_coll, chat_id: int, text: str, markup: InlineKeyboardMarkup, log_tag: str
+    grps_coll,
+    chat_id: int,
+    text: str,
+    markup: InlineKeyboardMarkup,
+    log_tag: str,
+    topic_ids: dict[int, int | None],
 ) -> bool:
     """Send one feed message to a group with FloodWait/topic retry.
 
+    `topic_ids` comes from `_load_topic_ids()`; a stale topic is dropped from it
+    (and from TOPIC_GROUPS) so later messages in the same broadcast skip it.
     Returns True when the chat is dead (it is then pruned from grps_coll).
     """
-    thread_id = await _get_topic_id(chat_id)
+    thread_id = topic_ids.get(chat_id)
     for attempt in range(2):
         try:
             await anibot.send_message(
@@ -187,8 +248,10 @@ async def _send_text_to_group(
                 )
         except Exception as exc:
             if thread_id is not None and _is_stale_topic_error(exc) and attempt == 0:
-                await TOPIC_GROUPS.delete_one({"_id": chat_id})
-                thread_id = None
+                # Match the thread too: the group may have re-bound /settopic since
+                # topic_ids was loaded, and that newer binding must survive.
+                await TOPIC_GROUPS.delete_one({"_id": chat_id, "thread_id": thread_id})
+                thread_id = _forget_stale_topic(topic_ids, chat_id, thread_id)
                 continue
             if _is_dead_chat_error(exc):
                 await _prune_dead_group(grps_coll, chat_id)
@@ -208,14 +271,18 @@ async def _broadcast_text_feed(
     """Broadcast (text, url) notifications to subscribed groups with FloodWait retry."""
     if not messages:
         return
-    group_ids = [doc["_id"] async for doc in grps_coll.find()]
-    for chat_id in group_ids:
-        for text, link_url in messages:
-            markup = InlineKeyboardMarkup(
-                [[InlineKeyboardButton(btn_label, url=link_url)]]
-            )
-            if await _send_text_to_group(grps_coll, chat_id, text, markup, log_tag):
-                break
+    group_ids = [doc["_id"] async for doc in grps_coll.find({}, {"_id": 1})]
+    topic_ids = await _load_topic_ids()
+    try:
+        for chat_id in group_ids:
+            for text, link_url in messages:
+                markup = InlineKeyboardMarkup(
+                    [[InlineKeyboardButton(btn_label, url=link_url)]]
+                )
+                if await _send_text_to_group(grps_coll, chat_id, text, markup, log_tag, topic_ids):
+                    break
+    finally:
+        _release_topic_ids(topic_ids)
 
 
 async def _send_photo_with_fallback(
@@ -260,75 +327,79 @@ async def _broadcast_photo_headlines(
     """Broadcast photo headline items to subscribed groups with cleanup and FloodWait handling."""
     if not headlines or await grps_coll.find_one() is None:
         return
-    group_ids = [doc["_id"] async for doc in grps_coll.find()]
+    group_ids = [doc["_id"] async for doc in grps_coll.find({}, {"_id": 1})]
+    topic_ids = await _load_topic_ids()
     dead_chats: set[int] = set()
 
-    for item in headlines:
-        image_url: str = item["image_url"]
-        caption = f"{item['caption']}\n\n{hashtag}"
-        button_row = [InlineKeyboardButton("More Info", url=item["info_url"])]
-        if item.get("source_url"):
-            button_row.append(InlineKeyboardButton("Source", url=item["source_url"]))
-        markup = InlineKeyboardMarkup([button_row])
+    try:
+        for item in headlines:
+            image_url: str = item["image_url"]
+            caption = f"{item['caption']}\n\n{hashtag}"
+            button_row = [InlineKeyboardButton("More Info", url=item["info_url"])]
+            if item.get("source_url"):
+                button_row.append(InlineKeyboardButton("Source", url=item["source_url"]))
+            markup = InlineKeyboardMarkup([button_row])
 
-        photo_stream: BytesIO | None = None
-        if preload_bytes:
-            photo_stream = await pic_dl(image_url)
-            await asyncio.sleep(1)
+            photo_stream: BytesIO | None = None
+            if preload_bytes:
+                photo_stream = await pic_dl(image_url)
+                await asyncio.sleep(1)
 
-        photo_source: BytesIO | str = (
-            photo_stream if photo_stream is not None else (image_url or failed_pic)
-        )
-        try:
-            for chat_id in group_ids:
-                if chat_id in dead_chats:
-                    continue
-                thread_id = await _get_topic_id(chat_id)
-                for attempt in range(2):
-                    try:
-                        await _send_photo_with_fallback(
-                            chat_id=chat_id,
-                            photo_source=photo_source,
-                            image_url=image_url,
-                            caption=caption,
-                            markup=markup,
-                            thread_id=thread_id,
-                            link_log_tag=link_log_tag,
-                        )
-                        await asyncio.sleep(1.5)
-                        break
-                    except FloodWait as flood_err:
-                        wait_secs = getattr(flood_err, "value", 5) + 1
-                        await asyncio.sleep(wait_secs)
-                        if attempt == 1:
-                            await clog(
-                                "ANIBOT",
-                                f"Group: {chat_id} FloodWait exceeded\n\n```{format_exc()}```",
-                                log_tag,
+            photo_source: BytesIO | str = (
+                photo_stream if photo_stream is not None else (image_url or failed_pic)
+            )
+            try:
+                for chat_id in group_ids:
+                    if chat_id in dead_chats:
+                        continue
+                    thread_id = topic_ids.get(chat_id)
+                    for attempt in range(2):
+                        try:
+                            await _send_photo_with_fallback(
+                                chat_id=chat_id,
+                                photo_source=photo_source,
+                                image_url=image_url,
+                                caption=caption,
+                                markup=markup,
+                                thread_id=thread_id,
+                                link_log_tag=link_log_tag,
                             )
-                    except Exception as exc:
-                        if (
-                            thread_id is not None
-                            and _is_stale_topic_error(exc)
-                            and attempt == 0
-                        ):
-                            await TOPIC_GROUPS.delete_one({"_id": chat_id})
-                            thread_id = None
-                            continue
-                        if _is_dead_chat_error(exc):
-                            await _prune_dead_group(grps_coll, chat_id)
-                            dead_chats.add(chat_id)
-                        else:
-                            await clog(
-                                "ANIBOT",
-                                f"Group: {chat_id}\n\n```{format_exc()}```",
-                                log_tag,
-                            )
-                        break
-        finally:
-            if photo_stream is not None:
-                photo_stream.close()
+                            await asyncio.sleep(1.5)
+                            break
+                        except FloodWait as flood_err:
+                            wait_secs = getattr(flood_err, "value", 5) + 1
+                            await asyncio.sleep(wait_secs)
+                            if attempt == 1:
+                                await clog(
+                                    "ANIBOT",
+                                    f"Group: {chat_id} FloodWait exceeded\n\n```{format_exc()}```",
+                                    log_tag,
+                                )
+                        except Exception as exc:
+                            if (
+                                thread_id is not None
+                                and _is_stale_topic_error(exc)
+                                and attempt == 0
+                            ):
+                                await TOPIC_GROUPS.delete_one({"_id": chat_id, "thread_id": thread_id})
+                                thread_id = _forget_stale_topic(topic_ids, chat_id, thread_id)
+                                continue
+                            if _is_dead_chat_error(exc):
+                                await _prune_dead_group(grps_coll, chat_id)
+                                dead_chats.add(chat_id)
+                            else:
+                                await clog(
+                                    "ANIBOT",
+                                    f"Group: {chat_id}\n\n```{format_exc()}```",
+                                    log_tag,
+                                )
+                            break
+            finally:
+                if photo_stream is not None:
+                    photo_stream.close()
 
+    finally:
+        _release_topic_ids(topic_ids)
 
 def _new_episode_entries(episodes_feed: BeautifulSoup, last_seen: dict) -> list[tuple[list[str], str]]:
     """(title split on " #", guid URL) for feed items newer than the last seen one."""
@@ -375,6 +446,7 @@ def _episode_messages(raw_entries: list[tuple[list[str], str]]) -> list[tuple[st
 
 
 async def _process_livechart_episodes(episodes_feed: BeautifulSoup | None) -> None:
+    """Broadcast LiveChart.me episodes aired since the last run to AIRING_GROUPS."""
     if not await _ensure_seed(AIRING_TITLE_COLL, episodes_feed):
         return
     last_seen = await AIRING_TITLE_COLL.find_one()
@@ -489,6 +561,11 @@ async def _process_crunchyroll(crunchyroll_feed: BeautifulSoup | None) -> None:
 async def _collect_livechart_headlines(
     lc_headlines_feed: BeautifulSoup | None,
 ) -> list[dict]:
+    """Return unseen LiveChart.me headlines as photo items for `_broadcast_photo_headlines`.
+
+    An item whose guid matches the stored mark was edited after it was sent: it is
+    re-sent once with an [UPDATED] prefix, and the walk stops there.
+    """
     if not await _ensure_seed(HEADLINES_TITLE_COLL, lc_headlines_feed):
         return []
     last_seen = await HEADLINES_TITLE_COLL.find_one()
@@ -526,6 +603,7 @@ async def _collect_livechart_headlines(
 async def _collect_mal_headlines(
     mal_headlines_feed: BeautifulSoup | None,
 ) -> list[dict]:
+    """Return unseen MyAnimeList news items as photo items for `_broadcast_photo_headlines`."""
     if not await _ensure_seed(MAL_HEADLINES_TITLE_COLL, mal_headlines_feed):
         return []
     last_seen = await MAL_HEADLINES_TITLE_COLL.find_one()
@@ -637,10 +715,12 @@ scheduler.add_job(
 
 
 def start_livechart_scheduler() -> None:
+    """Start the 5-minute RSS polling job (no-op if already running)."""
     if not scheduler.running:
         scheduler.start()
 
 
 def stop_livechart_scheduler() -> None:
+    """Stop the RSS polling job without waiting for a running poll to finish."""
     if scheduler.running:
         scheduler.shutdown(wait=False)

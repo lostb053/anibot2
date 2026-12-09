@@ -12,7 +12,7 @@ from traceback import format_exc
 
 import aiohttp
 import tracemoepy
-from pyrogram import Client, filters
+from pyrogram import Client
 from pyrogram.errors import (
     MessageNotModified,
     RPCError,
@@ -29,30 +29,27 @@ from pyrogram.types import (
 )
 from tracemoepy.errors import ServerError
 
-from .. import BOT_NAME, DOWN_PATH, TRIGGERS, anibot, get_session
+from .. import BOT_NAME, DOWN_PATH, get_session
 from ..utils.data_parser import check_if_adult
-from ..utils.db import get_collection
 from ..utils.helper import (
     BoundedDict,
     cache_get,
     cache_set,
-    check_user,
     clog,
-    control_user,
     extract_user_id,
-    is_cmd_disabled,
+    is_sfw_chat,
     media_to_image,
+    on_button,
+    on_command,
     rand_key,
     take_screen_shot,
 )
 from .anilist import failed_pic, no_pic
 
 logger = logging.getLogger(__name__)
-SFW_GROUPS = get_collection("SFW_GROUPS")
 
 TRACE_MOE: BoundedDict = BoundedDict(maxsize=300)
 
-_REVERSE_FILTER = filters.command(["reverse", f"reverse{BOT_NAME}"], prefixes=TRIGGERS)
 _NSFW_NOTICE = "The results seems to be 18+ and not allowed in this group"
 
 
@@ -116,7 +113,7 @@ async def _is_blocked_nsfw(
     chat_id: int, anilist_id: int | None, inline_adult: bool | None
 ) -> bool:
     """Return True if the chat enforces SFW mode and the matched anime is 18+."""
-    if not await SFW_GROUPS.find_one({"_id": int(chat_id)}):
+    if not await is_sfw_chat(chat_id):
         return False
     if inline_adult is not None:
         return inline_adult
@@ -339,16 +336,11 @@ async def _send_trace_result(
         await message.reply_text(caption, reply_markup=markup)
 
 
-@anibot.on_message(_REVERSE_FILTER)
-@anibot.on_edited_message(_REVERSE_FILTER)
-@control_user
+@on_command("reverse")
 async def reverse_search_cmd(client: Client, message: Message):
     """Reverse search anime clips, GIFs, stickers, or screenshots via trace.moe."""
     chat_id = message.chat.id
     user_id = extract_user_id(message)
-    if await is_cmd_disabled(chat_id, "reverse"):
-        return
-
     status_msg = await message.reply_text("Reverse searching the given media")
     replied = message.reply_to_message
     if not replied:
@@ -460,8 +452,7 @@ def _trace_media_item(is_nsfw_blocked: bool, preview_url: str | None, caption: s
     return InputMediaPhoto(failed_pic, caption=caption)
 
 
-@anibot.on_callback_query(filters.regex(pattern=r"^tracech_(.*)"))
-@check_user
+@on_button(r"^tracech_(.*)")
 async def tracemoe_btn(client: Client, cq: CallbackQuery):
     """Paginate through cached trace.moe search matches."""
     parsed = _parse_trace_callback(cq.data)

@@ -8,6 +8,7 @@ from ..helper import (
     country_to_flag,
     format_countdown,
     get_current_season,
+    is_sfw_chat,
     ordinal_suffix,
 )
 from ._core import (
@@ -16,7 +17,6 @@ from ._core import (
     AIRING_DB,
     _bot_username,
     _extract_error_message,
-    _is_sfw_chat,
     _pick_title,
     _query_anilist,
     _resolve_cached_query,
@@ -105,7 +105,7 @@ async def get_browse(
     mode = (tab or "trending").lower()
     current_season, current_year = get_current_season(future=(mode == "upcoming"))
     sort_order = "TRENDING_DESC" if mode == "trending" else "POPULARITY_DESC"
-    effective_sfw = bool(sfw) or await _is_sfw_chat(cid)
+    effective_sfw = bool(sfw) or await is_sfw_chat(cid)
 
     variables: dict[str, Any] = {
         "s": current_season,
@@ -227,7 +227,7 @@ async def get_archive(
     page_num = max(1, min(5, int(page)))
     year_num = int(year)
     season_name = str(season).upper()
-    effective_sfw = bool(sfw) or await _is_sfw_chat(cid)
+    effective_sfw = bool(sfw) or await is_sfw_chat(cid)
 
     variables: dict[str, Any] = {
         "page": page_num,

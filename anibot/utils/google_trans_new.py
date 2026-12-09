@@ -1,9 +1,16 @@
 # author LuShan (cleaned & hardened for Python 3.13+)
 # version : 1.1.9
 
+"""Minimal Google Translate client (vendored google_trans_new) for PREFERRED_LANGUAGE.
+
+It calls the translate.google.* web endpoint with blocking `requests`, so callers
+run it in a worker thread (see `data_parser._core._translate_if_configured`).
+"""
+
 import json
 import logging
 import random
+import threading
 from urllib.parse import quote
 
 import requests
@@ -282,6 +289,20 @@ class google_translator:
         url_base = f"https://translate.google.{self.url_suffix}"
         self.url = f"{url_base}/_/TranslateWebserverUi/data/batchexecute"
         self.timeout = timeout
+        self._local = threading.local()
+
+    def _session(self) -> requests.Session:
+        """This thread's HTTP session, kept so repeat calls reuse the open connection.
+
+        Calls run in worker threads (asyncio.to_thread) and requests.Session is not
+        thread-safe, so each worker thread gets its own.
+        """
+        session = getattr(self._local, "session", None)
+        if session is None:
+            session = requests.Session()
+            session.proxies = dict(self.proxies)
+            self._local.session = session
+        return session
 
     def _headers(self) -> dict[str, str]:
         return {
@@ -316,47 +337,45 @@ class google_translator:
             data=form_payload,
             headers=self._headers(),
         )
-        proxies = self.proxies if isinstance(self.proxies, dict) else {}
         resp = None
         try:
-            with requests.Session() as session:
-                session.proxies = proxies
-                with session.send(
-                    request=req.prepare(),
-                    timeout=self.timeout,
-                ) as resp:
-                    resp.raise_for_status()
-                    for raw_line in resp.iter_lines(chunk_size=1024):
-                        decoded_line = raw_line.decode("utf-8", errors="replace")
-                        if "MkEWBc" not in decoded_line:
-                            continue
-                        outer = list(json.loads(decoded_line))
-                        parsed_root = list(json.loads(outer[0][2]))
-                        translations = parsed_root[1][0]
-                        if len(translations) == 1:
-                            if len(translations[0]) > 5:
-                                sentences = translations[0][5] or []
-                            else:
-                                literal = translations[0][0]
-                                if not pronounce:
-                                    return literal
-                                return [literal, None, None]
-                            chunks = [
-                                item[0].strip()
-                                for item in sentences
-                                if item and isinstance(item[0], str)
-                            ]
-                            translate_text = (" ".join(chunks) + " ") if chunks else ""
+            session = self._session()
+            with session.send(
+                request=req.prepare(),
+                timeout=self.timeout,
+            ) as resp:
+                resp.raise_for_status()
+                for raw_line in resp.iter_lines(chunk_size=1024):
+                    decoded_line = raw_line.decode("utf-8", errors="replace")
+                    if "MkEWBc" not in decoded_line:
+                        continue
+                    outer = list(json.loads(decoded_line))
+                    parsed_root = list(json.loads(outer[0][2]))
+                    translations = parsed_root[1][0]
+                    if len(translations) == 1:
+                        if len(translations[0]) > 5:
+                            sentences = translations[0][5] or []
+                        else:
+                            literal = translations[0][0]
                             if not pronounce:
-                                return translate_text
-                            p_src, p_tgt = _extract_pronunciation(parsed_root)
-                            return [translate_text, p_src, p_tgt]
-                        if len(translations) == 2:
-                            sentences = [item[0] for item in translations if item]
-                            if not pronounce:
-                                return sentences
-                            p_src, p_tgt = _extract_pronunciation(parsed_root)
-                            return [sentences, p_src, p_tgt]
+                                return literal
+                            return [literal, None, None]
+                        chunks = [
+                            item[0].strip()
+                            for item in sentences
+                            if item and isinstance(item[0], str)
+                        ]
+                        translate_text = (" ".join(chunks) + " ") if chunks else ""
+                        if not pronounce:
+                            return translate_text
+                        p_src, p_tgt = _extract_pronunciation(parsed_root)
+                        return [translate_text, p_src, p_tgt]
+                    if len(translations) == 2:
+                        sentences = [item[0] for item in translations if item]
+                        if not pronounce:
+                            return sentences
+                        p_src, p_tgt = _extract_pronunciation(parsed_root)
+                        return [sentences, p_src, p_tgt]
         except requests.exceptions.ConnectTimeout:
             raise
         except requests.exceptions.HTTPError as exc:
@@ -387,30 +406,28 @@ class google_translator:
             data=form_payload,
             headers=self._headers(),
         )
-        proxies = self.proxies if isinstance(self.proxies, dict) else {}
         resp = None
         try:
-            with requests.Session() as session:
-                session.proxies = proxies
-                with session.send(
-                    request=req.prepare(),
-                    timeout=self.timeout,
-                ) as resp:
-                    resp.raise_for_status()
-                    for raw_line in resp.iter_lines(chunk_size=1024):
-                        decoded_line = raw_line.decode("utf-8", errors="replace")
-                        if "MkEWBc" not in decoded_line:
-                            continue
-                        try:
-                            outer = list(json.loads(decoded_line))
-                            parsed_root = list(json.loads(outer[0][2]))
-                            detect_lang = parsed_root[0][2]
-                        except (KeyError, IndexError, TypeError, ValueError) as exc:
-                            raise google_new_transError(
-                                "Failed to parse language detection response"
-                            ) from exc
-                        lang_key = str(detect_lang).lower()
-                        return [detect_lang, LANGUAGES.get(lang_key, detect_lang)]
+            session = self._session()
+            with session.send(
+                request=req.prepare(),
+                timeout=self.timeout,
+            ) as resp:
+                resp.raise_for_status()
+                for raw_line in resp.iter_lines(chunk_size=1024):
+                    decoded_line = raw_line.decode("utf-8", errors="replace")
+                    if "MkEWBc" not in decoded_line:
+                        continue
+                    try:
+                        outer = list(json.loads(decoded_line))
+                        parsed_root = list(json.loads(outer[0][2]))
+                        detect_lang = parsed_root[0][2]
+                    except (KeyError, IndexError, TypeError, ValueError) as exc:
+                        raise google_new_transError(
+                            "Failed to parse language detection response"
+                        ) from exc
+                    lang_key = str(detect_lang).lower()
+                    return [detect_lang, LANGUAGES.get(lang_key, detect_lang)]
         except requests.exceptions.HTTPError as exc:
             log.debug("%s", exc)
             raise google_new_transError(translator=self, response=resp) from exc

@@ -3,7 +3,7 @@
 from contextlib import suppress
 
 import aiohttp
-from pyrogram import Client, filters
+from pyrogram import Client
 from pyrogram.errors import MessageNotModified
 from pyrogram.types import (
     CallbackQuery,
@@ -12,24 +12,20 @@ from pyrogram.types import (
     Message,
 )
 
-from .. import BOT_NAME, TRIGGERS, anibot
 from ..utils.data_parser import get_watch_order, search_watch_order
 from ..utils.helper import (
     BoundedDict,
     cache_get,
     cache_set,
-    check_user,
-    control_user,
     extract_user_id,
-    is_cmd_disabled,
+    on_button,
+    on_command,
     rand_key,
     truncate_text,
 )
 
 WATCH_CACHE: BoundedDict = BoundedDict(maxsize=300)
 _MAX_WATCH_BUTTONS = 45
-
-_WATCH_FILTER = filters.command(["watch", f"watch{BOT_NAME}"], prefixes=TRIGGERS)
 
 
 def _build_series_buttons(entries: list, user_id: int | str) -> InlineKeyboardMarkup:
@@ -46,14 +42,9 @@ def _build_series_buttons(entries: list, user_id: int | str) -> InlineKeyboardMa
     return InlineKeyboardMarkup(buttons)
 
 
-@anibot.on_message(_WATCH_FILTER)
-@anibot.on_edited_message(_WATCH_FILTER)
-@control_user
+@on_command("watch")
 async def watch_cmd(client: Client, message: Message):
     """Search series watch order from Chiaki."""
-    if await is_cmd_disabled(message.chat.id, "watch"):
-        return
-
     args = (message.text or message.caption or "").split(None, 1)
     if len(args) < 2 or not args[1].strip():
         return await message.reply_text("Nothing given to search for!!!")
@@ -80,8 +71,7 @@ async def watch_cmd(client: Client, message: Message):
     )
 
 
-@anibot.on_callback_query(filters.regex(pattern=r"^watch_(.*)"))
-@check_user
+@on_button(r"^watch_(.*)")
 async def watch_order_cb(client: Client, cq: CallbackQuery):
     """Render paginated watch-order entries for a selected Chiaki group ID."""
     parts = (cq.data or "").split("_")
@@ -134,8 +124,7 @@ async def watch_order_cb(client: Client, cq: CallbackQuery):
     await cq.answer()
 
 
-@anibot.on_callback_query(filters.regex(pattern=r"^wol_(.*)"))
-@check_user
+@on_button(r"^wol_(.*)")
 async def watch_search_cb(client: Client, cq: CallbackQuery):
     """Display watch-order search matches for a cached key or query token."""
     parts = (cq.data or "").split("_")

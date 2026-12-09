@@ -1,3 +1,5 @@
+"""Kurigram client subclass used as the bot client."""
+
 import logging
 
 from pyrogram import Client

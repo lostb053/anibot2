@@ -11,6 +11,7 @@ from pyrogram import idle
 
 from . import BOT_NAME, BOT_TOKEN, anibot, close_session, has_user, user
 from .plugins.livechartme import start_livechart_scheduler, stop_livechart_scheduler
+from .utils.data_parser import get_taxonomy_response
 from .utils.db import _close_db, get_collection, init_db
 from .utils.helper import (
     AUTH_USERS,
@@ -104,7 +105,14 @@ async def _start_oauth_server() -> web.AppRunner:
     app.router.add_get("/", _oauth_home)
     app.router.add_get("/anilist", _oauth_anilist)
     app.router.add_get("/anilist/", _oauth_anilist)
-    register_webapp_routes(app, BOT_TOKEN, query_anilist_graphql, _is_linked, _MongoPrefs())
+    register_webapp_routes(
+        app,
+        BOT_TOKEN,
+        query_anilist_graphql,
+        _is_linked,
+        _MongoPrefs(),
+        taxonomy_source=get_taxonomy_response,
+    )
     runner = web.AppRunner(app)
     await runner.setup()
     port = _parse_port(os.environ.get("PORT", "5000"))

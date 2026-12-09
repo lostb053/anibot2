@@ -1,7 +1,39 @@
 # Base code taken from @DeletedUser420's Userge-Plugins repo
 # Originally authored by Phyco-Ninja (https://github.com/Phyco-Ninja) (@PhycoNinja13b)
 
-"""AniList search, OAuth, user profile, favourites, list status, archive, staff, and progress handlers."""
+"""AniList search, OAuth, user profile, favourites, list status, archive, staff, and progress handlers.
+
+Callback data is limited to 64 bytes, so buttons use short prefixes. Fields are
+joined with "_", and the last field is always the ID of the user (or channel)
+who may press the button (see `helper.check_user`). Prefixes handled here:
+
+    authok/authno   confirm or cancel linking an AniList account
+    scoremenu/scoreset  open the score keypad / apply a score
+    page            next/previous page of /anilist, /manga, /character, /airing
+    pgstudio        page of /studio results
+    stuani          page of one studio's anime
+    btn             open an anime card by ID (Prequel / Sequel / Back)
+    topanimu        page of /top results
+    settogl         group /settings toggles (18+ filter, airing, Crunchyroll)
+    myacc           /flex: switch to recent activity
+    myfavs/myfavqry favourites: category menu / one category's page
+    getusrbc        back to the /flex card
+    fav             add or remove a favourite
+    lsadd/lsupdt    open the list status picker (new entry / existing entry)
+    lsas/lsus/dlt   save a list status (add / update) or delete the entry
+    browse          /browse tab switch
+    desc/ls/char    card extras: description, related series, characters
+    lsc, lsca/lscm  a character's appearances, then anime/manga pages of them
+    headlines       group news feed toggles
+    cui             group card style (bullet and label case)
+    arch            /archive season pages
+    stf             /staff tabs and pages
+    progmenu, prog/progapply/progclose  progress keypad: open, adjust, save, close
+
+Search results that paginate store the query text in a cache (in RAM, backed by
+MongoDB for 24 hours) and put only its short key in the callback. That is why many
+handlers start with `_ensure_cached_query` and answer "Query Expired" once it is gone.
+"""
 
 import asyncio
 import html
@@ -78,6 +110,7 @@ from ..utils.data_parser import (
     get_user,
     get_user_activity,
     get_user_favourites,
+    invalidate_group_ui_cache,
     progress_limit,
     set_media_score,
     toggle_favourites,
@@ -87,10 +120,11 @@ from ..utils.data_parser import (
 from ..utils.db import get_collection
 from ..utils.helper import (
     AUTH_USERS,
+    NOT_PRIVATE,
     PIC_LS,
+    SFW_GROUPS,
     cache_get,
     cache_set,
-    check_user,
     clog,
     control_user,
     country_to_flag,
@@ -101,22 +135,20 @@ from ..utils.helper import (
     get_current_season,
     get_progress_buttons,
     get_user_from_channel,
-    is_cmd_disabled,
     is_inline_throttled,
+    is_sfw_chat,
     is_user_ignored,
+    matched_command,
+    on_button,
+    on_command,
     ordinal_suffix,
     query_anilist_graphql,
     rand_key,
+    remember_sfw_state,
     resolve_users,
 )
+from .livechartme import AIRING_GROUPS, CRUNCHY_GROUPS, HEADLINES_GROUPS, MAL_HEADLINES_GROUPS
 
-GROUPS = get_collection("GROUPS")
-SFW_GROUPS = get_collection("SFW_GROUPS")
-DISABLED_CMDS = get_collection("DISABLED_CMDS")
-AIRING_GROUPS = get_collection("AIRING_GROUPS")
-CRUNCHY_GROUPS = get_collection("CRUNCHY_GROUPS")
-HEADLINES_GROUPS = get_collection("HEADLINES_GROUPS")
-MAL_HEADLINES_GROUPS = get_collection("MAL_HEADLINES_GROUPS")
 # Tokens waiting for the user to confirm which AniList account to link (10-minute TTL).
 OAUTH_PENDING_LINKS = get_collection("OAUTH_PENDING_LINKS")
 
@@ -194,17 +226,6 @@ def _bot_username() -> str:
     return BOT_NAME.replace("@", "")
 
 
-def _command_filter(*names: str):
-    """Build command filter supporting both `/cmd` and `/cmd@BotName`."""
-    bot_handle = _bot_username()
-    variants: list[str] = []
-    for name in names:
-        variants.append(name)
-        if bot_handle:
-            variants.append(f"{name}@{bot_handle}")
-    return filters.command(variants, prefixes=TRIGGERS)
-
-
 def _extract_command_name(raw_text: str) -> str:
     """Extract lowercase command name without trigger prefix or @bot suffix."""
     if not raw_text:
@@ -215,11 +236,6 @@ def _extract_command_name(raw_text: str) -> str:
             first_token = first_token[len(prefix):]
             break
     return first_token.split("@", 1)[0].lower()
-
-
-async def _is_command_disabled(chat_id: int, command_name: str) -> bool:
-    """Check whether `command_name` is disabled in the given group chat (60s TTL cached)."""
-    return await is_cmd_disabled(chat_id, command_name)
 
 
 async def _reply_ephemeral(message: Message, text: str, delay: float = 5.0) -> None:
@@ -433,11 +449,6 @@ def _is_result_adult(result: tuple | list) -> bool:
     return len(result) > 2 and bool(result[2]) and str(result[2][-1]) == "True"
 
 
-async def _is_sfw_group(chat_id: int) -> bool:
-    """Return True if 18+ content filtering is enabled for `chat_id`."""
-    return bool(await SFW_GROUPS.find_one({"_id": int(chat_id)}))
-
-
 async def _require_callback_admin(
     client: Client, callback_query: CallbackQuery, chat_id: int
 ) -> bool:
@@ -466,7 +477,7 @@ async def _build_settings_keyboard(chat_id: int) -> InlineKeyboardMarkup:
     """Build the 5-row group `/settings` inline keyboard reflecting live DB state."""
     sfw_label = (
         "NSFW: Not Allowed"
-        if await SFW_GROUPS.find_one({"_id": int(chat_id)})
+        if await is_sfw_chat(chat_id)
         else "NSFW: Allowed"
     )
     notif_label = (
@@ -507,8 +518,6 @@ async def _handle_paginated_media_search(
 ) -> None:
     """Shared execution pipeline for `/anilist`, `/manga`, `/character`, and `/airing`."""
     chat_id = message.chat.id
-    if await _is_command_disabled(chat_id, command_name):
-        return
     parts = (message.text or message.caption or "").split(" ", 1)
     if len(parts) == 1 or not parts[1].strip():
         await _reply_ephemeral(message, usage_text)
@@ -543,7 +552,7 @@ async def _handle_paginated_media_search(
 
     if (
         sfw_caption is not None
-        and await _is_sfw_group(chat_id)
+        and await is_sfw_chat(chat_id)
         and _is_result_adult(result)
     ):
         sfw_buttons = get_btns(
@@ -630,7 +639,7 @@ async def _refresh_media_message(
         # Without the message, there is no destination chat policy to check.
         if not callback_query.message:
             return
-        if await _is_sfw_group(callback_query.message.chat.id):
+        if await is_sfw_chat(callback_query.message.chat.id):
             buttons = None
             if query_key is not None and page is not None:
                 buttons = get_btns(
@@ -676,30 +685,9 @@ def _build_browse_buttons(active_tab: str, user_id: int | str) -> InlineKeyboard
     return InlineKeyboardMarkup([button_row])
 
 
-async def _call_get_top_animes(
-    genre_or_tag: str, page: int, user_id: int | str, chat_id: int
-):
-    """Invoke `get_top_animes`, forwarding `sfw` or `cid` if supported by `data_parser`."""
-    params = inspect.signature(get_top_animes).parameters
-    if "sfw" in params:
-        return await get_top_animes(
-            genre_or_tag, page=page, user=user_id, sfw=await _is_sfw_group(chat_id)
-        )
-    if "cid" in params:
-        return await get_top_animes(
-            genre_or_tag, page=page, user=user_id, cid=chat_id
-        )
-    return await get_top_animes(genre_or_tag, page=page, user=user_id)
-
-
 async def _call_browse(tab: str, chat_id: int) -> str:
-    """Invoke `get_browse`, forwarding `sfw` or `cid` if supported by `data_parser`."""
-    params = inspect.signature(get_browse).parameters
-    if "sfw" in params:
-        return await get_browse(tab, sfw=await _is_sfw_group(chat_id))
-    if "cid" in params:
-        return await get_browse(tab, cid=chat_id)
-    return await get_browse(tab)
+    """Call `get_browse` with this chat's 18+ filter applied."""
+    return await get_browse(tab, sfw=await is_sfw_chat(chat_id))
 
 
 def _extract_anilist_uid_from_card_url(card_url: str) -> int | None:
@@ -713,17 +701,10 @@ def _extract_anilist_uid_from_card_url(card_url: str) -> int | None:
 # ---------------------------------------------------------------------------
 
 
-_ANIME_FLT = _command_filter("anime")
-
-
-@anibot.on_message(_ANIME_FLT)
-@anibot.on_edited_message(_ANIME_FLT)
-@control_user
+@on_command("anime")
 async def anime_cmd(client: Client, message: Message):
     """Search single detailed Anime card by title or AniList ID."""
     chat_id = message.chat.id
-    if await _is_command_disabled(chat_id, "anime"):
-        return
     parts = (message.text or message.caption or "").split(" ", 1)
     if len(parts) == 1 or not parts[1].strip():
         await _reply_ephemeral(
@@ -750,7 +731,7 @@ async def anime_cmd(client: Client, message: Message):
         await _reply_ephemeral(message, result[0])
         return
 
-    if await _is_sfw_group(chat_id) and _is_result_adult(result):
+    if await is_sfw_chat(chat_id) and _is_result_adult(result):
         await message.reply_photo(
             secrets.choice(no_pic),
             caption="This anime is marked 18+ and not allowed in this group",
@@ -764,12 +745,7 @@ async def anime_cmd(client: Client, message: Message):
     )
 
 
-_MANGA_FLT = _command_filter("manga")
-
-
-@anibot.on_message(_MANGA_FLT)
-@anibot.on_edited_message(_MANGA_FLT)
-@control_user
+@on_command("manga")
 async def manga_cmd(client: Client, message: Message):
     """Search paginated Manga info."""
     await _handle_paginated_media_search(
@@ -784,12 +760,7 @@ async def manga_cmd(client: Client, message: Message):
     )
 
 
-_CHAR_FLT = _command_filter("character")
-
-
-@anibot.on_message(_CHAR_FLT)
-@anibot.on_edited_message(_CHAR_FLT)
-@control_user
+@on_command("character")
 async def character_cmd(client: Client, message: Message):
     """Search paginated Character info."""
     await _handle_paginated_media_search(
@@ -800,12 +771,7 @@ async def character_cmd(client: Client, message: Message):
     )
 
 
-_ANILIST_FLT = _command_filter("anilist")
-
-
-@anibot.on_message(_ANILIST_FLT)
-@anibot.on_edited_message(_ANILIST_FLT)
-@control_user
+@on_command("anilist")
 async def anilist_cmd(client: Client, message: Message):
     """Search paginated Anime matches."""
     await _handle_paginated_media_search(
@@ -817,22 +783,16 @@ async def anilist_cmd(client: Client, message: Message):
     )
 
 
-_FLEX_FLT = _command_filter("flex", "user")
-
-
-@anibot.on_message(_FLEX_FLT)
-@anibot.on_edited_message(_FLEX_FLT)
-@control_user
+@on_command("flex", "user")
 async def flex_cmd(client: Client, message: Message):
     """Display AniList user stats for a username (`/user`) or linked account (`/flex`)."""
     parts = (message.text or message.caption or "").split(" ", 1)
-    chat_id = message.chat.id
-    command_name = _extract_command_name(parts[0])
+    # Pick the branch from the command the filter matched, the same name /disable
+    # was checked against (the raw text can differ, e.g. `/userHanabiBot`).
+    command_name = matched_command(message) or _extract_command_name(parts[0])
     is_user_lookup = command_name == "user"
 
     if is_user_lookup:
-        if await _is_command_disabled(chat_id, "user"):
-            return
         if len(parts) < 2 or not parts[1].strip():
             await _reply_ephemeral(
                 message,
@@ -841,8 +801,6 @@ async def flex_cmd(client: Client, message: Message):
             return
         variables: dict[str, str] | None = {"search": parts[1].strip()}
     else:
-        if await _is_command_disabled(chat_id, "flex"):
-            return
         variables = None
 
     display_user_id, auth_user_id = await resolve_users(message)
@@ -860,45 +818,32 @@ async def flex_cmd(client: Client, message: Message):
     await _reply_photo_safe(message, photo_url, caption, reply_markup=buttons)
 
 
-_TOP_FLT = _command_filter("top")
-
-
-@anibot.on_message(_TOP_FLT)
-@anibot.on_edited_message(_TOP_FLT)
-@control_user
+@on_command("top")
 async def top_tags_cmd(client: Client, message: Message):
     """List top-rated anime overall or filtered by genre/tag."""
     chat_id = message.chat.id
-    if await _is_command_disabled(chat_id, "top"):
-        return
     parts = (message.text or message.caption or "").split(" ", 1)
     genre_or_tag = parts[1].strip() if len(parts) == 2 and parts[1].strip() else "None"
     user_id = extract_user_id(message)
 
-    result = await _call_get_top_animes(genre_or_tag, 1, user_id, chat_id)
+    sfw_group = await is_sfw_chat(chat_id)
+    result = await get_top_animes(genre_or_tag, page=1, user=user_id, sfw=sfw_group)
     if len(result) == 1:
         await _reply_ephemeral(message, result[0])
         return
 
     (reply_text, is_nsfw), buttons = result
-    if await _is_sfw_group(chat_id) and str(is_nsfw) == "True":
+    # Re-read (a cache hit) in case an admin turned the filter on during the query.
+    if str(is_nsfw) == "True" and await is_sfw_chat(chat_id):
         await message.reply_text("No nsfw stuff allowed in this group!!!")
         return
 
     await message.reply_text(reply_text, reply_markup=_normalize_markup(buttons))
 
 
-_STUDIO_FLT = _command_filter("studio")
-
-
-@anibot.on_message(_STUDIO_FLT)
-@anibot.on_edited_message(_STUDIO_FLT)
-@control_user
+@on_command("studio")
 async def studio_cmd(client: Client, message: Message):
     """Search anime studios on AniList."""
-    chat_id = message.chat.id
-    if await _is_command_disabled(chat_id, "studio"):
-        return
     parts = (message.text or message.caption or "").split(" ", 1)
     if len(parts) == 1 or not parts[1].strip():
         await _reply_ephemeral(
@@ -923,12 +868,7 @@ async def studio_cmd(client: Client, message: Message):
     await message.reply_text(reply_text, reply_markup=_normalize_markup(buttons))
 
 
-_AIRING_FLT = _command_filter("airing")
-
-
-@anibot.on_message(_AIRING_FLT)
-@anibot.on_edited_message(_AIRING_FLT)
-@control_user
+@on_command("airing")
 async def airing_cmd(client: Client, message: Message):
     """Check anime airing status and next episode countdown."""
     await _handle_paginated_media_search(
@@ -948,13 +888,10 @@ async def airing_cmd(client: Client, message: Message):
 # ---------------------------------------------------------------------------
 
 
-_AUTH_FLT = _command_filter("auth")
 _ALREADY_LINKED_TEXT = "Please /logout first to connect a different account with /auth"
 
 
-@anibot.on_message(_AUTH_FLT)
-@anibot.on_edited_message(_AUTH_FLT)
-@control_user
+@on_command("auth")
 async def auth_link_cmd(client: Client, message: Message):
     """Send AniList OAuth authorization link in PM or redirect from groups."""
     user_id = (message.from_user.id if message.from_user else 0)
@@ -989,12 +926,7 @@ async def auth_link_cmd(client: Client, message: Message):
         )
 
 
-_SETTINGS_FLT = ~filters.private & _command_filter("settings")
-
-
-@anibot.on_message(_SETTINGS_FLT)
-@anibot.on_edited_message(_SETTINGS_FLT)
-@control_user
+@on_command("settings", only=NOT_PRIVATE)
 async def settings_cmd(client: Client, message: Message):
     """Open group settings menu for admins, owners, and connected channels."""
     chat_id = message.chat.id
@@ -1020,6 +952,8 @@ async def settings_cmd(client: Client, message: Message):
     await message.reply_text(text=setting_text, reply_markup=keyboard)
 
 
+# Not `on_command`: /code has never matched the `/code@BotName` form, and the
+# pasted AniList code should stay in a private chat anyway.
 _CODE_FLT = filters.private & filters.command("code", prefixes=TRIGGERS)
 
 
@@ -1147,8 +1081,7 @@ async def _fetch_viewer_profile(access_token: str) -> dict | None:
     return None
 
 
-@anibot.on_callback_query(filters.regex(pattern=r"^auth(ok|no)_(.*)"))
-@check_user
+@on_button(r"^auth(ok|no)_(.*)")
 async def auth_confirm_btn(client: Client, cq: CallbackQuery):
     """Save (Confirm) or discard (Cancel) a pending AniList account link."""
     parts = (cq.data or "").split("_")
@@ -1187,19 +1120,9 @@ def _is_pending_link_stale(pending: dict) -> bool:
     return (datetime.now(UTC) - created_at).total_seconds() > _PENDING_LINK_TTL_SECONDS
 
 
-_ACTIVITY_FLT = _command_filter("me", "activity")
-
-
-@anibot.on_message(_ACTIVITY_FLT)
-@anibot.on_edited_message(_ACTIVITY_FLT)
-@control_user
+@on_command("me", "activity")
 async def activity_cmd(client: Client, message: Message):
     """Show recent AniList media list activity for the linked user."""
-    chat_id = message.chat.id
-    command_name = _extract_command_name(message.text or message.caption or "")
-    if command_name in ("me", "activity") and await _is_command_disabled(chat_id, command_name):
-        return
-
     display_user_id, auth_user_id = await resolve_users(message)
     if not await _is_user_authorized(auth_user_id):
         await _reply_auth_required(message)
@@ -1229,18 +1152,9 @@ async def activity_cmd(client: Client, message: Message):
     )
 
 
-_FAV_FLT = _command_filter("favourites")
-
-
-@anibot.on_message(_FAV_FLT)
-@anibot.on_edited_message(_FAV_FLT)
-@control_user
+@on_command("favourites")
 async def favourites_cmd(client: Client, message: Message):
     """Browse linked user's favourite Anime, Characters, and Manga."""
-    chat_id = message.chat.id
-    if await _is_command_disabled(chat_id, "favourites"):
-        return
-
     display_user_id, auth_user_id = await resolve_users(message)
     if not await _is_user_authorized(auth_user_id):
         await _reply_auth_required(message)
@@ -1288,12 +1202,7 @@ async def favourites_cmd(client: Client, message: Message):
     )
 
 
-_LOGOUT_FLT = _command_filter("logout")
-
-
-@anibot.on_message(_LOGOUT_FLT)
-@anibot.on_edited_message(_LOGOUT_FLT)
-@control_user
+@on_command("logout")
 async def logout_cmd(client: Client, message: Message):
     """Unlink the user's AniList OAuth token in PM."""
     user_id = (message.from_user.id if message.from_user else 0)
@@ -1311,17 +1220,10 @@ async def logout_cmd(client: Client, message: Message):
         )
 
 
-_BROWSE_FLT = _command_filter("browse")
-
-
-@anibot.on_message(_BROWSE_FLT)
-@anibot.on_edited_message(_BROWSE_FLT)
-@control_user
+@on_command("browse")
 async def browse_cmd(client: Client, message: Message):
     """Browse Trending, Popular, and Upcoming seasonal anime."""
     chat_id = message.chat.id
-    if await _is_command_disabled(chat_id, "browse"):
-        return
     user_id = extract_user_id(message)
     reply_text = await _call_browse("trending", chat_id)
     await message.reply_text(
@@ -1329,25 +1231,17 @@ async def browse_cmd(client: Client, message: Message):
     )
 
 
-_BIRTHDAYS_FLT = _command_filter("birthdays")
-
-
-@anibot.on_message(_BIRTHDAYS_FLT)
-@anibot.on_edited_message(_BIRTHDAYS_FLT)
-@control_user
+@on_command("birthdays")
 async def birthdays_cmd(client: Client, message: Message):
     """List the most-favourited characters whose birthday is today."""
     chat_id = message.chat.id
-    if await _is_command_disabled(chat_id, "birthdays"):
-        return
-    sfw = message.chat.type != ChatType.PRIVATE and await _is_sfw_group(chat_id)
+    sfw = message.chat.type != ChatType.PRIVATE and await is_sfw_chat(chat_id)
     await message.reply_text(
         await get_birthday_characters(sfw=sfw),
         link_preview_options=LinkPreviewOptions(is_disabled=True),
     )
 
 
-_SCORE_FLT = _command_filter("score")
 _SCORE_USAGE = (
     "Usage: `/score <anime|manga> <AniList ID> <0-10>`\n"
     "Example: `/score anime 154587 8.5` (0 clears the score)"
@@ -1393,14 +1287,9 @@ def _score_keypad(media_type: str, media_id: int, user_id: int) -> InlineKeyboar
     )
 
 
-@anibot.on_message(_SCORE_FLT)
-@anibot.on_edited_message(_SCORE_FLT)
-@control_user
+@on_command("score")
 async def score_cmd(client: Client, message: Message):
     """Set your AniList score: `/score <anime|manga> <ID> <0-10>`."""
-    chat_id = message.chat.id
-    if await _is_command_disabled(chat_id, "score"):
-        return
     _, auth_user_id = await resolve_users(message)
     if not await _is_user_authorized(auth_user_id):
         await message.reply_text("Authorize your AniList account first with /auth.")
@@ -1421,8 +1310,7 @@ async def score_cmd(client: Client, message: Message):
     await message.reply_text(_format_score_result(info))
 
 
-@anibot.on_callback_query(filters.regex(pattern=r"^score(menu|set)_(.*)"))
-@check_user
+@on_button(r"^score(menu|set)_(.*)")
 async def score_btn_cb(client: Client, cq: CallbackQuery):
     """Open the score keypad from a card (scoremenu_) or apply a picked score (scoreset_)."""
     parts = (cq.data or "").split("_")
@@ -1442,22 +1330,13 @@ async def score_btn_cb(client: Client, cq: CallbackQuery):
     await cq.answer()
 
 
-_TAGS_GENRES_FLT = _command_filter("gettags", "getgenres")
-
-
-@anibot.on_message(_TAGS_GENRES_FLT)
-@anibot.on_edited_message(_TAGS_GENRES_FLT)
-@control_user
+@on_command("gettags", "getgenres")
 async def list_tags_genres_cmd(client: Client, message: Message):
     """List all AniList tags (`/gettags`) or genres (`/getgenres`)."""
     chat_id = message.chat.id
     raw_text = (message.text or message.caption or "")
-    command_name = _extract_command_name(raw_text)
-    if command_name in ("gettags", "getgenres") and await _is_command_disabled(
-        chat_id, command_name
-    ):
-        return
-    if await _is_sfw_group(chat_id) and "nsfw" in raw_text.lower():
+    command_name = matched_command(message) or _extract_command_name(raw_text)
+    if await is_sfw_chat(chat_id) and "nsfw" in raw_text.lower():
         await message.reply_text("No nsfw allowed here!!!")
         return
     reply_text = (
@@ -1473,8 +1352,7 @@ async def list_tags_genres_cmd(client: Client, message: Message):
 # ---------------------------------------------------------------------------
 
 
-@anibot.on_callback_query(filters.regex(pattern=r"^page_(.*)"))
-@check_user
+@on_button(r"^page_(.*)")
 async def page_btn(client: Client, cq: CallbackQuery):
     """Paginate `/anilist`, `/manga`, `/character`, and `/airing` search results."""
     _, media_type, query_key, page_str, auth_str, user_str = (cq.data or "").split("_")
@@ -1513,7 +1391,7 @@ async def page_btn(client: Client, cq: CallbackQuery):
 
     if (
         media_type != "CHARACTER"
-        and await _is_sfw_group(chat_id)
+        and await is_sfw_chat(chat_id)
         and _is_result_adult(result)
     ):
         sfw_buttons = get_btns(
@@ -1553,8 +1431,7 @@ async def page_btn(client: Client, cq: CallbackQuery):
     await cq.answer()
 
 
-@anibot.on_callback_query(filters.regex(pattern=r"^pgstudio_(.*)"))
-@check_user
+@on_button(r"^pgstudio_(.*)")
 async def studio_pg_btn(client: Client, cq: CallbackQuery):
     """Paginate `/studio` search results."""
     _, page_str, query_key, auth_str, user_str = (cq.data or "").split("_")
@@ -1579,8 +1456,7 @@ async def studio_pg_btn(client: Client, cq: CallbackQuery):
     await cq.answer()
 
 
-@anibot.on_callback_query(filters.regex(pattern=r"^stuani_(.*)"))
-@check_user
+@on_button(r"^stuani_(.*)")
 async def studio_ani_btn(client: Client, cq: CallbackQuery):
     """Paginate anime produced by a selected studio."""
     _, page_str, studio_id_str, studio_page_str, query_key, auth_str, user_str = (
@@ -1606,8 +1482,7 @@ async def studio_ani_btn(client: Client, cq: CallbackQuery):
     await cq.answer()
 
 
-@anibot.on_callback_query(filters.regex(pattern=r"^btn_(.*)"))
-@check_user
+@on_button(r"^btn_(.*)")
 async def anime_btn(client: Client, cq: CallbackQuery):
     """Navigate directly to an anime card by ID (Prequel / Sequel / Back)."""
     parts = (cq.data or "").split("_")
@@ -1626,7 +1501,7 @@ async def anime_btn(client: Client, cq: CallbackQuery):
     if len(result) == 1:
         await cq.answer(result[0][:200], show_alert=True)
         return
-    if await _is_sfw_group(chat_id) and _is_result_adult(result):
+    if await is_sfw_chat(chat_id) and _is_result_adult(result):
         await cq.answer(
             "This anime is marked 18+ and not allowed in this group",
             show_alert=True,
@@ -1643,22 +1518,23 @@ async def anime_btn(client: Client, cq: CallbackQuery):
     await cq.answer()
 
 
-@anibot.on_callback_query(filters.regex(pattern=r"^topanimu_(.*)"))
-@check_user
+@on_button(r"^topanimu_(.*)")
 async def top_tags_btn(client: Client, cq: CallbackQuery):
     """Paginate `/top` genre/tag rankings."""
     _, payload = (cq.data or "").split("_", 1)
     genre_or_tag, page_str, user_str = payload.rsplit("_", 2)
     chat_id = (cq.message.chat.id if cq.message else cq.from_user.id)
 
-    result = await _call_get_top_animes(
-        genre_or_tag, int(page_str), user_str, chat_id
+    sfw_group = await is_sfw_chat(chat_id)
+    result = await get_top_animes(
+        genre_or_tag, page=int(page_str), user=user_str, sfw=sfw_group
     )
     if len(result) == 1:
         await cq.answer(result[0], show_alert=True)
         return
     (reply_text, is_nsfw), buttons = result
-    if await _is_sfw_group(chat_id) and str(is_nsfw) == "True":
+    # Re-read (a cache hit) in case an admin turned the filter on during the query.
+    if str(is_nsfw) == "True" and await is_sfw_chat(chat_id):
         await cq.answer("No nsfw stuff allowed in this group!!!", show_alert=True)
         return
 
@@ -1666,6 +1542,9 @@ async def top_tags_btn(client: Client, cq: CallbackQuery):
     await cq.answer()
 
 
+# The group settings buttons (settogl_, headlines_, cui_) end in the *group* ID, not
+# a user ID, so `check_user` would reject them; each one checks for a group admin via
+# `_require_callback_admin` instead. That is why they skip `on_button`.
 @anibot.on_callback_query(filters.regex(pattern=r"^settogl_(.*)"))
 async def nsfw_toggle_btn(client: Client, cq: CallbackQuery):
     """Toggle group NSFW filter, airing alerts, or Crunchyroll feeds."""
@@ -1679,10 +1558,13 @@ async def nsfw_toggle_btn(client: Client, cq: CallbackQuery):
     if toggle_target is not None:
         collection, key_field = toggle_target
         filter_doc = {key_field: chat_id}
-        if await collection.find_one(filter_doc):
-            await collection.find_one_and_delete(filter_doc)
-        else:
+        now_enabled = not await collection.find_one(filter_doc)
+        if now_enabled:
             await collection.insert_one(filter_doc)
+        else:
+            await collection.find_one_and_delete(filter_doc)
+        if action == "sfw":
+            remember_sfw_state(chat_id, now_enabled)
 
     keyboard = await _build_settings_keyboard(chat_id)
     await cq.answer()
@@ -1692,8 +1574,7 @@ async def nsfw_toggle_btn(client: Client, cq: CallbackQuery):
         await _edit_markup_safe(cq, keyboard)
 
 
-@anibot.on_callback_query(filters.regex(pattern=r"^myacc_(.*)"))
-@check_user
+@on_button(r"^myacc_(.*)")
 async def flex_btn(client: Client, cq: CallbackQuery):
     """Switch from `/flex` profile stats to recent user activity."""
     await cq.answer()
@@ -1710,8 +1591,7 @@ async def flex_btn(client: Client, cq: CallbackQuery):
     )
 
 
-@anibot.on_callback_query(filters.regex(pattern=r"^myfavs_(.*)"))
-@check_user
+@on_button(r"^myfavs_(.*)")
 async def list_favourites_btn(client: Client, cq: CallbackQuery):
     """Display Anime / Character / Manga favourites category menu."""
     await cq.answer()
@@ -1749,8 +1629,7 @@ async def list_favourites_btn(client: Client, cq: CallbackQuery):
     )
 
 
-@anibot.on_callback_query(filters.regex(pattern=r"^myfavqry_(.*)"))
-@check_user
+@on_button(r"^myfavqry_(.*)")
 async def favourites_btn(client: Client, cq: CallbackQuery):
     """Paginate user favourites within a chosen category (ANIME / CHAR / MANGA)."""
     await cq.answer()
@@ -1770,8 +1649,7 @@ async def favourites_btn(client: Client, cq: CallbackQuery):
     await _edit_media_safe(cq, photo_url, caption, reply_markup=buttons)
 
 
-@anibot.on_callback_query(filters.regex(pattern=r"^getusrbc_(.*)"))
-@check_user
+@on_button(r"^getusrbc_(.*)")
 async def get_user_back_btn(client: Client, cq: CallbackQuery):
     """Return to `/flex` user stats card from Favourites or Activity views."""
     await cq.answer()
@@ -1786,12 +1664,14 @@ async def get_user_back_btn(client: Client, cq: CallbackQuery):
     await _edit_media_safe(cq, photo_url, caption, reply_markup=buttons)
 
 
-@anibot.on_callback_query(filters.regex(pattern=r"^fav_(.*)"))
-@check_user
+@on_button(r"^fav_(.*)")
 async def toggle_favourites_btn(
     client: Client, cq: CallbackQuery
 ):
     """Toggle AniList favourite status for an Anime, Manga, Character, Airing, or Studio."""
+    # fav_<TYPE>_<id>_<user> from a single card (e.g. /anime), or
+    # fav_<TYPE>_<id>_<query key>_<page>_<user> from a paginated search, whose
+    # cached query must still exist to redraw the card afterwards.
     parts = (cq.data or "").split("_")
     media_type = parts[1]
     has_list_query = (media_type == "ANIME" and len(parts) > 4) or media_type != "ANIME"
@@ -1824,8 +1704,7 @@ async def toggle_favourites_btn(
     )
 
 
-@anibot.on_callback_query(filters.regex(pattern=r"^(lsadd|lsupdt)_(.*)"))
-@check_user
+@on_button(r"^(lsadd|lsupdt)_(.*)")
 async def list_update_anilist_btn(
     client: Client, cq: CallbackQuery
 ):
@@ -1856,8 +1735,7 @@ async def list_update_anilist_btn(
     await cq.answer()
 
 
-@anibot.on_callback_query(filters.regex(pattern=r"^browse_(.*)"))
-@check_user
+@on_button(r"^browse_(.*)")
 async def browse_btn(client: Client, cq: CallbackQuery):
     """Switch `/browse` view between Trending, Popular, and Upcoming."""
     parts = (cq.data or "").split("_")
@@ -1887,8 +1765,7 @@ async def browse_btn(client: Client, cq: CallbackQuery):
     await cq.answer()
 
 
-@anibot.on_callback_query(filters.regex(pattern=r"^(lsas|lsus|dlt)_(.*)"))
-@check_user
+@on_button(r"^(lsas|lsus|dlt)_(.*)")
 async def update_anilist_btn(client: Client, cq: CallbackQuery):
     """Persist AniList media list status addition, update, or deletion."""
     parts = (cq.data or "").split("_")
@@ -2049,8 +1926,7 @@ def _info_back_callback(cb: dict[str, Any], list_context: str) -> str:
     return f"page_{list_media}{list_context}_{cb['auth_flag']}_{cb['user_id']}"
 
 
-@anibot.on_callback_query(filters.regex(pattern=r"^(desc|ls|char)_(.*)"))
-@check_user
+@on_button(r"^(desc|ls|char)_(.*)")
 async def additional_info_btn(client: Client, cq: CallbackQuery):
     """Display Description, Related Series list, or paginated Characters list."""
     cb = _parse_info_callback(cq.data or "")
@@ -2066,7 +1942,7 @@ async def additional_info_btn(client: Client, cq: CallbackQuery):
     if cb["list_query"] is not None:
         await _ensure_cached_query("ANIME" if category == "ANI" else "CHARACTER", cb["list_query"])
 
-    sfw = category == "ANI" and await _is_sfw_group(cq.message.chat.id)
+    sfw = category == "ANI" and await is_sfw_chat(cq.message.chat.id)
     info_data = await get_additional_info(media_id, category, action, page=cb["char_page"], sfw=sfw)
     if info_data is None:
         await cq.answer("These details are unavailable with the group's 18+ filter on.", show_alert=True)
@@ -2091,8 +1967,7 @@ async def additional_info_btn(client: Client, cq: CallbackQuery):
     await cq.answer()
 
 
-@anibot.on_callback_query(filters.regex(pattern=r"^lsc_(.*)"))
-@check_user
+@on_button(r"^lsc_(.*)")
 async def featured_in_btn(client: Client, cq: CallbackQuery):
     """Show Anime (or Manga fallback) appearances for a Character."""
     _, media_id, query_key, page_num, auth_str, user_id = (cq.data or "").split("_")
@@ -2146,8 +2021,7 @@ async def featured_in_btn(client: Client, cq: CallbackQuery):
     await cq.answer()
 
 
-@anibot.on_callback_query(filters.regex(pattern=r"^lsc(a|m)_(.*)"))
-@check_user
+@on_button(r"^lsc(a|m)_(.*)")
 async def featured_in_switch_btn(
     client: Client, cq: CallbackQuery
 ):
@@ -2283,6 +2157,8 @@ async def change_ui_btn(client: Client, cq: CallbackQuery):
             await GROUP_UI_COLL.update_one({"_id": chat_id}, {"$set": {"bl": bullet_value}})
         else:
             await GROUP_UI_COLL.insert_one({"_id": chat_id, "bl": bullet_value, "cs": "UPPER"})
+    if selected_option != "call":
+        invalidate_group_ui_cache(chat_id)
 
     updated_ui = await GROUP_UI_COLL.find_one({"_id": chat_id})
     current_bullet = updated_ui["bl"] if updated_ui else "➤"
@@ -2365,17 +2241,10 @@ def _archive_buttons(
     return InlineKeyboardMarkup(rows)
 
 
-_ARCHIVE_FLT = _command_filter("archive")
-
-
-@anibot.on_message(_ARCHIVE_FLT)
-@anibot.on_edited_message(_ARCHIVE_FLT)
-@control_user
+@on_command("archive")
 async def archive_cmd(client: Client, message: Message):
     """Browse seasonal anime archive by season and year."""
     chat_id = message.chat.id
-    if await _is_command_disabled(chat_id, "archive"):
-        return
     user_id = extract_user_id(message)
     tokens = (message.text or message.caption or "").split()[1:]
     season_arg, year_arg = get_current_season()
@@ -2386,7 +2255,7 @@ async def archive_cmd(client: Client, message: Message):
         elif token.isdigit() and 1940 <= int(token) <= 2100:
             year_arg = int(token)
 
-    is_sfw = await _is_sfw_group(chat_id)
+    is_sfw = await is_sfw_chat(chat_id)
     archive_text, page_info = await get_archive(
         season_arg, year_arg, page=1, sfw=is_sfw
     )
@@ -2409,15 +2278,14 @@ async def archive_cmd(client: Client, message: Message):
     )
 
 
-@anibot.on_callback_query(filters.regex(pattern=r"^arch_(.*)"))
-@check_user
+@on_button(r"^arch_(.*)")
 async def archive_cb(client: Client, cq: CallbackQuery):
     """Paginate or switch seasons within `/archive` results."""
     _, season_name, year_str, page_str, user_str = (cq.data or "").split("_")
     chat_id = (cq.message.chat.id if cq.message else cq.from_user.id)
     year_val = int(year_str)
     page_val = int(page_str)
-    is_sfw = await _is_sfw_group(chat_id)
+    is_sfw = await is_sfw_chat(chat_id)
 
     archive_text, page_info = await get_archive(
         season_name, year_val, page=page_val, sfw=is_sfw
@@ -2479,17 +2347,9 @@ def _staff_buttons(
     return InlineKeyboardMarkup(rows)
 
 
-_STAFF_FLT = _command_filter("staff")
-
-
-@anibot.on_message(_STAFF_FLT)
-@anibot.on_edited_message(_STAFF_FLT)
-@control_user
+@on_command("staff")
 async def staff_cmd(client: Client, message: Message):
     """Lookup anime/manga staff and voice actors via AniList."""
-    chat_id = message.chat.id
-    if await _is_command_disabled(chat_id, "staff"):
-        return
     user_id = extract_user_id(message)
     parts = (message.text or message.caption or "").split(" ", 1)
     if len(parts) == 1 or not parts[1].strip():
@@ -2526,8 +2386,7 @@ async def staff_cmd(client: Client, message: Message):
         )
 
 
-@anibot.on_callback_query(filters.regex(pattern=r"^stf_(.*)"))
-@check_user
+@on_button(r"^stf_(.*)")
 async def staff_cb(client: Client, cq: CallbackQuery):
     """Switch tabs (Info / Media / Characters) or paginate `/staff` results."""
     _, view_name, query_key, page_str, user_str = (cq.data or "").split("_")
@@ -2626,18 +2485,9 @@ def _pending_progress_view(existing_text: str, pending: int) -> tuple[str, int |
     return _format_progress_text(info), progress_limit(info)
 
 
-_PROGRESS_FLT = _command_filter("progress")
-
-
-@anibot.on_message(_PROGRESS_FLT)
-@anibot.on_edited_message(_PROGRESS_FLT)
-@control_user
+@on_command("progress")
 async def progress_cmd(client: Client, message: Message):
     """Update episodes watched or chapters read: `/progress <anime|manga> <ID> <num>`."""
-    chat_id = message.chat.id
-    if await _is_command_disabled(chat_id, "progress"):
-        return
-
     display_user_id, auth_user_id = await resolve_users(message)
     if not await _is_user_authorized(auth_user_id):
         await message.reply_text("Authorize your AniList account first with /auth.")
@@ -2680,8 +2530,7 @@ async def progress_cmd(client: Client, message: Message):
     )
 
 
-@anibot.on_callback_query(filters.regex(pattern=r"^progmenu_(.*)"))
-@check_user
+@on_button(r"^progmenu_(.*)")
 async def progress_menu_cb(client: Client, cq: CallbackQuery):
     """Open interactive +/- progress panel from an Anime or Manga card."""
     _, media_type, media_id_str, user_str = (cq.data or "").split("_")
@@ -2718,8 +2567,7 @@ async def progress_menu_cb(client: Client, cq: CallbackQuery):
     await cq.answer()
 
 
-@anibot.on_callback_query(filters.regex(pattern=r"^prog(apply|close)?_(.*)"))
-@check_user
+@on_button(r"^prog(apply|close)?_(.*)")
 async def progress_btn_cb(client: Client, cq: CallbackQuery):
     """Adjust pending progress locally, apply a single AniList mutation, or close."""
     data = (cq.data or "")

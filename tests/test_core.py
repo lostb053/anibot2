@@ -1735,6 +1735,25 @@ class TestHandlerShortcuts(unittest.TestCase):
         handler, _ = self._guarded_call(self.helper.ChatType.SUPERGROUP, disabled=False)
         handler.assert_awaited_once()
 
+    def test_control_user_checks_disconnect_under_connect(self):
+        # /disable only accepts "connect"; it must cover the /disconnect alias too.
+        self.helper._KNOWN_GROUPS[-100778] = True
+        self.addCleanup(self.helper._KNOWN_GROUPS.pop, -100778, None)
+        message = SimpleNamespace(
+            chat=SimpleNamespace(id=-100778, type=self.helper.ChatType.SUPERGROUP),
+            from_user=SimpleNamespace(id=self.helper.OWNER[0]),
+            text="/disconnect -100123",
+            caption=None,
+        )
+        handler = mock.AsyncMock()
+        handler.__name__ = "connect_"
+        check = mock.AsyncMock(return_value=True)
+        with mock.patch.object(self.helper, "is_user_ignored", mock.AsyncMock(return_value=False)), \
+                mock.patch.object(self.helper, "is_cmd_disabled", check):
+            _drive(self.helper.control_user(handler)(None, message))
+        check.assert_awaited_once_with(-100778, "connect")
+        handler.assert_not_awaited()
+
     def test_control_user_never_applies_disabled_commands_in_private(self):
         handler, check = self._guarded_call(self.helper.ChatType.PRIVATE, disabled=True)
         check.assert_not_awaited()

@@ -3,34 +3,24 @@
 from contextlib import suppress
 
 import aiohttp
-from pyrogram import Client, filters
+from pyrogram import Client
 from pyrogram.enums import ParseMode
 from pyrogram.errors import MessageNotModified
 from pyrogram.types import CallbackQuery, LinkPreviewOptions, Message
 
-from .. import BOT_NAME, TRIGGERS, anibot
 from ..utils.data_parser import get_scheduled
 from ..utils.helper import (
-    check_user,
-    control_user,
     extract_user_id,
     get_btns,
-    is_cmd_disabled,
+    on_button,
+    on_command,
     truncate_text,
 )
 
-_SCHED_FILTER = filters.command(["schedule", f"schedule{BOT_NAME}"], prefixes=TRIGGERS)
 
-
-@anibot.on_message(_SCHED_FILTER)
-@anibot.on_edited_message(_SCHED_FILTER)
-@control_user
+@on_command("schedule")
 async def get_scheduled_cmd(client: Client, message: Message):
     """Fetch scheduled anime for today with weekday navigation buttons."""
-    chat_id = message.chat.id
-    if await is_cmd_disabled(chat_id, "schedule"):
-        return
-
     status_msg = await message.reply_text("<code>Fetching Scheduled Animes</code>")
     user_id = extract_user_id(message)
     try:
@@ -52,8 +42,7 @@ async def get_scheduled_cmd(client: Client, message: Message):
         )
 
 
-@anibot.on_callback_query(filters.regex(pattern=r"^sched_(.*)"))
-@check_user
+@on_button(r"^sched_(.*)")
 async def schedule_cb(client: Client, cq: CallbackQuery):
     """Switch the displayed airing schedule to another weekday."""
     parts = (cq.data or "").split("_")

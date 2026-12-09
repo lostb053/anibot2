@@ -6,7 +6,7 @@ from contextlib import suppress
 
 import aiohttp
 from aiohttp import FormData
-from pyrogram import Client, filters
+from pyrogram import Client
 from pyrogram.errors import (
     MessageNotModified,
     RPCError,
@@ -22,24 +22,21 @@ from pyrogram.types import (
     Message,
 )
 
-from .. import BOT_NAME, SAUCENAO_API_KEY, TRIGGERS, anibot, get_session
+from .. import SAUCENAO_API_KEY, get_session
 from ..utils.helper import (
     BoundedDict,
     cache_get,
     cache_set,
-    check_user,
-    control_user,
     extract_user_id,
-    is_cmd_disabled,
     media_to_image,
+    on_button,
+    on_command,
     rand_key,
 )
 
 SAUCENAO_URL = "https://saucenao.com/search.php"
 SAUCE_CACHE: BoundedDict = BoundedDict(maxsize=300)
 MIN_SIMILARITY = 55.0
-
-_SAUCE_FLT = filters.command(["sauce", f"sauce{BOT_NAME}"], prefixes=TRIGGERS)
 
 
 def _read_file_bytes(file_path: str) -> bytes:
@@ -158,14 +155,9 @@ async def _query_saucenao(file_path: str) -> dict | None:
         return None
 
 
-@anibot.on_message(_SAUCE_FLT)
-@anibot.on_edited_message(_SAUCE_FLT)
-@control_user
+@on_command("sauce")
 async def sauce_cmd(client: Client, message: Message):
     """Reverse search artwork or manga panels via SauceNAO."""
-    chat_id = message.chat.id
-    if await is_cmd_disabled(chat_id, "sauce"):
-        return
     if not SAUCENAO_API_KEY:
         return await message.reply_text("SAUCENAO_API_KEY is not configured.")
 
@@ -220,8 +212,7 @@ async def sauce_cmd(client: Client, message: Message):
     )
 
 
-@anibot.on_callback_query(filters.regex(pattern=r"^sauce_(.*)"))
-@check_user
+@on_button(r"^sauce_(.*)")
 async def sauce_cb(client: Client, cq: CallbackQuery):
     """Paginate through cached SauceNAO matches."""
     parts = (cq.data or "").split("_")

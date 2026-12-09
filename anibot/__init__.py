@@ -1,6 +1,7 @@
 import asyncio
 import os
 import re
+from contextlib import suppress
 
 from aiohttp import ClientSession, ClientTimeout
 from dotenv import load_dotenv
@@ -113,10 +114,9 @@ async def get_session() -> ClientSession:
         or getattr(_session, "_loop", running_loop) is not running_loop
     ):
         if _session is not None and not _session.closed:
-            try:
+            # A broken old session must not block opening a new one.
+            with suppress(Exception):
                 await _session.close()
-            except Exception:
-                pass
         _session = ClientSession(timeout=ClientTimeout(total=20))
     return _session
 
@@ -129,7 +129,7 @@ async def close_session() -> None:
     _session = None
 
 
-plugins = dict(root="anibot/plugins")
+plugins = {"root": "anibot/plugins"}
 anibot = HanabiClient(
     "anibot",
     bot_token=BOT_TOKEN,

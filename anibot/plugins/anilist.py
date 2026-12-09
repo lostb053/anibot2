@@ -1795,10 +1795,13 @@ async def toggle_favourites_btn(
     parts = (cq.data or "").split("_")
     media_type = parts[1]
     has_list_query = (media_type == "ANIME" and len(parts) > 4) or media_type != "ANIME"
-    if has_list_query and len(parts) >= 6:
-        if await _ensure_cached_query(media_type, parts[3]) is None:
-            await cq.answer("Query Expired!!!\nCreate new one", show_alert=True)
-            return
+    if (
+        has_list_query
+        and len(parts) >= 6
+        and await _ensure_cached_query(media_type, parts[3]) is None
+    ):
+        await cq.answer("Query Expired!!!\nCreate new one", show_alert=True)
+        return
 
     media_id = int(parts[2])
     display_user_id = int(parts.pop())

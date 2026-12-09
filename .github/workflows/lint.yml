@@ -1,0 +1,45 @@
+name: Lint
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  ruff:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install ruff==0.17.6
+      - run: ruff check --output-format=github anibot tests
+
+  radon:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install radon==6.0.1
+      - name: Complexity report (grade C and worse)
+        run: |
+          {
+            echo "### Radon cyclomatic complexity (C and worse)"
+            echo '```'
+            radon cc anibot -s -n C --total-average
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Fail on grade F
+        run: |
+          worst="$(radon cc anibot -s -n F)"
+          if [ -n "$worst" ]; then
+            echo "$worst"
+            echo "::error::Split functions with complexity grade F (over 40) before merging."
+            exit 1
+          fi

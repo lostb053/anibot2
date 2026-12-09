@@ -3104,7 +3104,8 @@ def _load_self_update():
 def _git(cwd, *args):
     import subprocess
 
-    env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t",
+    inherited = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env = {**inherited, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t",
            "GIT_COMMITTER_EMAIL": "t@t"}
     subprocess.run(["git", *args], cwd=cwd, env=env, check=True, capture_output=True)
 
@@ -3203,6 +3204,7 @@ class TestSelfUpdate(unittest.TestCase):
             Path(app, "anibot").mkdir()
             Path(app, "anibot", "kept.py").write_text("one")
             Path(app, "anibot", "removed_plugin.py").write_text("old")
+            Path(app, ".gitignore").write_text("data.txt\n")  # the image's .gitignore
             Path(app, "data.txt").write_text("keep me")
             self.su.Updater(app, "", f"file://{src}", "main").pull()
             self.assertFalse(Path(app, "anibot", "removed_plugin.py").exists())
@@ -3263,6 +3265,36 @@ class TestSelfUpdate(unittest.TestCase):
                 with mock.patch.object(self.su, "sync_requirements", return_value=(True, "ok")):
                     self.assertEqual(self.su.main([str(app)]), self.su.EXIT_UPDATED)
                 self.assertEqual(Path(app, "requirements.txt").read_text(), "a\nb\n")
+
+    def test_failed_first_install_restores_the_image_code(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src, app = self._shallow_setup(tmp)
+            Path(src, "anibot", "kept.py").write_text("needs a new package")
+            _git(src, "commit", "-qam", "second")
+            Path(app, "anibot").mkdir()
+            Path(app, "anibot", "kept.py").write_text("image code")
+            updater = self.su.Updater(app, "", f"file://{src}", "main")
+            self.assertTrue(updater.pull()[0])
+            self.assertEqual(Path(app, "anibot", "kept.py").read_text(), "needs a new package")
+            updater.rollback()
+            self.assertEqual(Path(app, "anibot", "kept.py").read_text(), "image code")
+            # The baseline counts as ours, so the next run updates normally.
+            self.assertTrue(self.su.Updater(app, "", "", "main").pull()[0])
+
+    def test_inherited_git_dir_is_ignored(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src, app = self._shallow_setup(tmp)
+            other = Path(tmp, "other")
+            other.mkdir()
+            _git(other, "init", "-q")
+            with mock.patch.dict(os.environ, {"GIT_DIR": str(other / ".git"), "GIT_WORK_TREE": str(other)}):
+                self.su.Updater(app, "", f"file://{src}", "main").pull()
+            self.assertTrue(Path(app, ".git").is_dir())
+            self.assertEqual(Path(app, "anibot", "kept.py").read_text(), "one")
 
     def test_branch_names_are_validated(self):
         import tempfile
@@ -3361,7 +3393,7 @@ class TestGenerateSession(unittest.TestCase):
         async def flow():
             state = self.session.LoginState(client=login_client)
             self.session._LOGINS[12345] = state
-            for text in ("+49 170 1234567", "1 2 3 4 5", "/hunter2"):
+            for text in ("+49 170 1234567", "1 2 3 4 5", " /hunter2 "):
                 msg = self._message(text)
                 await self.session.login_reply(None, msg)
                 msg.delete.assert_awaited_once()
@@ -3373,7 +3405,7 @@ class TestGenerateSession(unittest.TestCase):
             last = asyncio.run(flow())
         login_client.send_code.assert_awaited_once_with("+491701234567")
         login_client.sign_in.assert_awaited_once_with("+491701234567", "hash", "12345")
-        login_client.check_password.assert_awaited_once_with("/hunter2")
+        login_client.check_password.assert_awaited_once_with(" /hunter2 ")
         set_config.assert_awaited_once_with("user_session", session="SESSION-STRING", account="@me", user_id=7)
         restart.assert_awaited_once()
         self.assertEqual(self.session._LOGINS, {})

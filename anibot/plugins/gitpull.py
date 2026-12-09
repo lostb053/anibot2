@@ -5,6 +5,7 @@ import html
 import importlib.util
 import logging
 import os
+import signal
 import sys
 from contextlib import suppress
 from pathlib import Path
@@ -57,10 +58,17 @@ async def run_self_update() -> tuple[int, str]:
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
+            start_new_session=True,  # its own process group, so a timeout can stop git/pip too
         )
-        stdout_bytes, _ = await asyncio.wait_for(process.communicate(), _UPDATE_TIMEOUT)
-    except (OSError, TimeoutError) as exc:
+    except OSError as exc:
         return updater.EXIT_FAILED, f"Self-update could not run: {type(exc).__name__}"
+    try:
+        stdout_bytes, _ = await asyncio.wait_for(process.communicate(), _UPDATE_TIMEOUT)
+    except TimeoutError:
+        with suppress(ProcessLookupError, PermissionError):
+            os.killpg(process.pid, signal.SIGKILL)
+        await process.wait()
+        return updater.EXIT_FAILED, f"Self-update took over {_UPDATE_TIMEOUT // 60} minutes and was stopped."
     output = stdout_bytes.decode("utf-8", errors="replace").strip()
     return process.returncode or 0, output
 

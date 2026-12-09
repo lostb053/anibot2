@@ -61,6 +61,7 @@ class LoginState:
     phone_code_hash: str = ""
     expires: float = field(default_factory=lambda: time.monotonic() + LOGIN_TIMEOUT)
     expiry_task: asyncio.Task | None = None
+    committing: bool = False  # set once the session is being saved; /cancel can no longer stop it
 
 
 _LOGINS: dict[int, LoginState] = {}
@@ -217,6 +218,7 @@ async def _handle_password(message: Message, state: LoginState, text: str) -> bo
 
 
 async def _save_session(message: Message, state: LoginState) -> None:
+    state.committing = True
     me = await state.client.get_me()
     session_string = await state.client.export_session_string()
     account = f"@{me.username}" if getattr(me, "username", None) else f"id {me.id}"
@@ -247,6 +249,10 @@ async def login_reply(client: Client, message: Message):
     if state is None:
         return
     if _is_cancel(text):
+        if state.committing:
+            await message.reply_text("Too late to cancel: the session is already being saved.")
+            message.stop_propagation()
+            return
         await _end_login(user_id)
         await message.reply_text("Session login cancelled.")
         message.stop_propagation()
@@ -271,7 +277,7 @@ async def login_reply(client: Client, message: Message):
         elif state.step == STEP_CODE:
             if await _handle_code(message, state, text):
                 await _save_session(message, state)
-        elif state.step == STEP_2FA and await _handle_password(message, state, text):
+        elif state.step == STEP_2FA and await _handle_password(message, state, message.text or ""):
             await _save_session(message, state)
     except FloodWait as exc:
         await _end_login(user_id)

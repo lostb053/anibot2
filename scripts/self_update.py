@@ -33,6 +33,10 @@ REQ_STAMP_NAME = ".anibot-requirements.sha256"
 # Every commit this script checks out gets a ref under here, so it is never mistaken for local work.
 DEPLOYED_REFS = "refs/anibot/deployed"
 _GIT_TIMEOUT = 120
+_GIT_LOCATION_VARS = frozenset(
+    {"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_COMMON_DIR",
+     "GIT_NAMESPACE", "GIT_CEILING_DIRECTORIES", "GIT_ALTERNATE_OBJECT_DIRECTORIES"}
+)
 _PIP_TIMEOUT = 900
 
 
@@ -76,7 +80,7 @@ def load_stored_git_config(db_url: str | None = None) -> dict:
         return {}
     client = None
     try:
-        client = MongoClient(db_url, serverSelectionTimeoutMS=8000)
+        client = MongoClient(db_url, serverSelectionTimeoutMS=8000, connectTimeoutMS=8000, socketTimeoutMS=15000)
         doc = client["anibot"][CONFIG_COLLECTION].find_one({"_id": GIT_DOC_ID}) or {}
     except Exception as exc:
         print(f"Could not read git settings from MongoDB ({type(exc).__name__}); using env only.")
@@ -108,7 +112,9 @@ class Updater:
         self.token = token or ""
         self.repo = repo
         self.branch = branch or "main"
-        self._env = {**os.environ, **git_auth_env(self.token)}
+        # Inherited GIT_DIR / GIT_WORK_TREE and friends would point git at another repository.
+        inherited = {key: value for key, value in os.environ.items() if key not in _GIT_LOCATION_VARS}
+        self._env = {**inherited, **git_auth_env(self.token)}
         self.previous = ""
 
     def _scrub(self, text: str) -> str:
@@ -188,11 +194,27 @@ class Updater:
                 f"Local commit {old[:7]} is not part of origin/{self.branch}; not overwriting it."
             )
 
+    def _commit_baseline(self) -> None:
+        """Record the image's own code as a commit, so a failed first update can go back to it.
+
+        Resetting from this commit to the fetched one also removes files the repo has since
+        deleted, while files .gitignore covers (downloads, .env, sessions) stay untouched.
+        """
+        self.git("add", "-A")
+        self.git(
+            "-c", "user.name=anibot", "-c", "user.email=anibot@localhost",
+            "commit", "-q", "--no-verify", "--allow-empty", "-m", "Code from the Docker image",
+        )
+        baseline = self._head()
+        self.git("update-ref", f"{DEPLOYED_REFS}/{baseline}", baseline)
+
     def pull(self) -> tuple[bool, str]:
         """Fetch the branch and move to it. Returns (changed, summary)."""
         fresh = self._prepare_repo()
         self._check_branch()
         shallow = fresh or self.git("rev-parse", "--is-shallow-repository", check=False).stdout.strip() == "true"
+        if fresh:
+            self._commit_baseline()
         old = self._head()
         self.previous = old
         if old and not fresh:
@@ -210,12 +232,8 @@ class Updater:
             self._guard_local_work(old, new, old_was_fetched)
         self.git("reset", "-q", "--hard", new)
         self.git("update-ref", f"{DEPLOYED_REFS}/{new}", new)
-        if fresh:
-            # The image's copy may hold files the fetched revision deleted; drop those from the
-            # code folders. Ignored files (downloads, .env, sessions) are kept.
-            self.git("clean", "-fdq", "--", "anibot", "scripts", "tests")
         subject = self.git("log", "-1", "--format=%s", new, check=False).stdout.strip()
-        moved = f"Updated {old[:7]} -> {new[:7]}" if old else f"Checked out {new[:7]}"
+        moved = f"Checked out {new[:7]}" if fresh else f"Updated {old[:7]} -> {new[:7]}"
         return True, f"{moved} on {self.branch}: {subject}"
 
     def rollback(self) -> str:

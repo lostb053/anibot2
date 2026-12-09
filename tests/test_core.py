@@ -3338,13 +3338,12 @@ class TestGitCommand(unittest.TestCase):
         self.ChatType = ChatType
 
     def _run(self, text, **patches):
-        import asyncio
 
         self.message.text = text
         set_config = mock.AsyncMock()
         with mock.patch.object(self.gitpull, "set_config", set_config), \
                 mock.patch.object(self.gitpull, "get_config", mock.AsyncMock(return_value={})):
-            asyncio.run(self.handler(None, self.message))
+            _drive(self.handler(None, self.message))
         return set_config
 
     def test_token_is_saved_and_message_deleted(self):
@@ -3389,7 +3388,6 @@ class TestGenerateSession(unittest.TestCase):
         self.assertEqual(self.session.clean_phone("+49 170 123-45 67"), "+491701234567")
 
     def test_full_login_with_password_saves_session_and_restarts(self):
-        import asyncio
 
         from pyrogram.errors import SessionPasswordNeeded
 
@@ -3412,7 +3410,7 @@ class TestGenerateSession(unittest.TestCase):
         with mock.patch.object(self.session, "set_config", set_config), \
                 mock.patch.object(self.session, "_restart", mock.AsyncMock()) as restart, \
                 self.assertLogs(self.session.logger, "INFO") as logs:
-            last = asyncio.run(flow())
+            last = _drive(flow())
         login_client.send_code.assert_awaited_once_with("+491701234567")
         login_client.sign_in.assert_awaited_once_with("+491701234567", "hash", "12345")
         login_client.check_password.assert_awaited_once_with(" /hunter2 ")
@@ -3425,7 +3423,6 @@ class TestGenerateSession(unittest.TestCase):
             self.assertNotIn(secret, joined)
 
     def test_undeletable_answer_stops_login(self):
-        import asyncio
 
         from pyrogram.errors import RPCError
 
@@ -3438,13 +3435,12 @@ class TestGenerateSession(unittest.TestCase):
             await self.session.login_reply(None, msg)
             return msg
 
-        msg = asyncio.run(flow())
+        msg = _drive(flow())
         self.assertEqual(self.session._LOGINS, {})
         login_client.send_code.assert_not_awaited()
         self.assertIn("could not delete", msg.reply_text.await_args.args[0])
 
     def test_cancel_during_sign_in_wins_over_saving(self):
-        import asyncio
 
         login_client = mock.AsyncMock()
         set_config = mock.AsyncMock()
@@ -3463,13 +3459,12 @@ class TestGenerateSession(unittest.TestCase):
 
         with mock.patch.object(self.session, "set_config", set_config), \
                 mock.patch.object(self.session, "_restart", mock.AsyncMock()) as restart:
-            asyncio.run(flow())
+            _drive(flow())
         set_config.assert_not_awaited()
         restart.assert_not_awaited()
         login_client.export_session_string.assert_not_awaited()
 
     def test_cancel_and_other_commands(self):
-        import asyncio
 
         login_client = mock.AsyncMock()
 
@@ -3481,14 +3476,13 @@ class TestGenerateSession(unittest.TestCase):
             self.assertIn(12345, self.session._LOGINS)
             await self.session.login_reply(None, self._message("/cancel"))
 
-        asyncio.run(flow())
+        _drive(flow())
         self.assertEqual(self.session._LOGINS, {})
         login_client.disconnect.assert_awaited()
 
 
 class TestUserSessionChoice(unittest.TestCase):
     def test_stored_session_wins_and_bad_one_falls_back_to_env(self):
-        import asyncio
 
         import anibot.__main__ as main_mod
 
@@ -3513,7 +3507,7 @@ class TestUserSessionChoice(unittest.TestCase):
                     mock.patch.object(main_mod, "ENV_USER_SESSION", env), \
                     mock.patch.object(main_mod, "build_user_client", side_effect=build), \
                     mock.patch.object(main_mod.anibot, "user_client", None):
-                client = asyncio.run(main_mod._start_user_client())
+                client = _drive(main_mod._start_user_client())
                 self.assertEqual(started, expected)
                 self.assertIs(main_mod.anibot.user_client, client)
                 self.assertEqual(client is None, not expected)

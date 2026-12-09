@@ -29,6 +29,7 @@ from pyrogram.types import Message
 from .. import API_HASH, API_ID, OWNER, TRIGGERS, anibot
 from ..utils.bot_config import USER_SESSION_DOC_ID, get_config, set_config, unset_config
 from ..utils.helper import OWNER_ONLY, PRIVATE_ONLY, on_command
+from .gitpull import _UPDATE_LOCK
 
 logger = logging.getLogger(__name__)
 
@@ -240,10 +241,12 @@ async def _save_session(message: Message, state: LoginState) -> None:
 
 async def _restart() -> None:
     """Restart so the user client and the jobs that need it start with the new session."""
-    try:
-        await anibot.restart_hanabi()
-    except Exception:
-        logger.exception("Restart after a session change failed")
+    # Share the update lock so a session restart never races /restart or a self-update.
+    async with _UPDATE_LOCK:
+        try:
+            await anibot.restart_hanabi()
+        except Exception:
+            logger.exception("Restart after a session change failed")
 
 
 @anibot.on_message(login_reply_filter & filters.user(OWNER) & filters.text, group=-1)
@@ -263,7 +266,7 @@ async def login_reply(client: Client, message: Message):
         await message.reply_text("Session login cancelled.")
         message.stop_propagation()
         return
-    if text[:1] in TRIGGERS and state.step != STEP_2FA:
+    if text.startswith(tuple(TRIGGERS)) and state.step != STEP_2FA:
         return  # another command: let its own handler run. A password may start with / or !.
     # Secrets: delete the answer before doing anything else with it.
     try:

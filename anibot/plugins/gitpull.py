@@ -45,7 +45,7 @@ def _html_mono(value: str) -> str:
 async def run_self_update() -> tuple[int, str]:
     """Run scripts/self_update.py in a child process and return (exit code, output)."""
     try:
-        process = await asyncio.create_subprocess_exec(
+        process = await asyncio.create_subprocess_exec(  # nosec B603 - fixed script path, no shell
             sys.executable,
             str(UPDATER_PATH),
             str(PROJECT_ROOT),

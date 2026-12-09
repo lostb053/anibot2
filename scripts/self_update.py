@@ -19,7 +19,7 @@ import base64
 import hashlib
 import os
 import re
-import subprocess
+import subprocess  # nosec B404 - runs git and pip with fixed argument lists
 import sys
 from pathlib import Path
 
@@ -101,12 +101,12 @@ def git_auth_env(token: str) -> dict[str, str]:
 
 
 class Updater:
-    def __init__(self, repo_dir: Path, token: str = "", repo: str = "", branch: str = "main"):
+    def __init__(self, repo_dir: Path, token: str | None = None, repo: str = "", branch: str = "main"):
         self.repo_dir = repo_dir
-        self.token = token
+        self.token = token or ""
         self.repo = repo
         self.branch = branch or "main"
-        self._env = {**os.environ, **git_auth_env(token)}
+        self._env = {**os.environ, **git_auth_env(self.token)}
 
     def _scrub(self, text: str) -> str:
         if self.token:
@@ -115,7 +115,7 @@ class Updater:
 
     def git(self, *args: str, check: bool = True) -> subprocess.CompletedProcess:
         try:
-            result = subprocess.run(
+            result = subprocess.run(  # nosec B603 B607 - git from PATH, no shell, fixed subcommands
                 ["git", *args],
                 cwd=self.repo_dir,
                 env=self._env,
@@ -209,7 +209,7 @@ def sync_requirements(repo_dir: Path) -> str:
     if previous == current:
         return "Requirements unchanged."
     try:
-        result = subprocess.run(
+        result = subprocess.run(  # nosec B603 - this interpreter's pip, no shell
             [sys.executable, "-m", "pip", "install", "--no-cache-dir", "-q", "-r", "requirements.txt"],
             cwd=repo_dir,
             capture_output=True,

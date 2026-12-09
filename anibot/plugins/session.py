@@ -36,7 +36,7 @@ LOGIN_TIMEOUT = 300  # seconds a login may wait for the next answer
 
 STEP_PHONE = "phone"
 STEP_CODE = "code"
-STEP_PASSWORD = "password"
+STEP_PASSWORD = "two_step"
 
 PROMPTS = {
     STEP_PHONE: (

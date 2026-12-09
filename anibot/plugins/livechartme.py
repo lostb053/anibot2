@@ -100,14 +100,26 @@ async def _fetch_feed(url: str) -> BeautifulSoup | None:
         return None
 
 
-async def _get_topic_id(chat_id: int) -> int | None:
-    """Return the bound forum topic thread_id for chat_id, or None."""
-    doc = await TOPIC_GROUPS.find_one({"_id": chat_id})
-    return doc.get("thread_id") if doc else None
+async def _load_topic_ids() -> dict[int, int]:
+    """Map chat_id -> bound forum topic thread_id for every chat that set one.
+
+    Loaded once per broadcast so sending to N groups costs one query, not N.
+    """
+    return {
+        doc["_id"]: doc["thread_id"]
+        async for doc in TOPIC_GROUPS.find({}, {"thread_id": 1})
+        if doc.get("thread_id") is not None
+    }
 
 
 async def _ensure_seed(coll, feed: BeautifulSoup | None, with_guid: bool = True) -> bool:
-    """Seed the last-seen marker on first run so historical RSS items are not spammed."""
+    """Seed the last-seen marker on first run so historical RSS items are not spammed.
+
+    Each *_TITLE collection holds a single "high-water mark" document: the newest
+    item already broadcast, stored as the serialized `<title>` (as `_id`) and
+    `<guid>` tags. Feeds list newest first, so processors walk items until they
+    reach that mark. Returns True when a mark already existed (safe to process).
+    """
     if feed is None:
         return False
     if await coll.find_one() is not None:
@@ -123,7 +135,12 @@ async def _ensure_seed(coll, feed: BeautifulSoup | None, with_guid: bool = True)
 
 
 async def _update_seed(coll, feed: BeautifulSoup) -> None:
-    """Record the newest RSS item as the high-water mark atomically."""
+    """Replace the stored high-water mark with the feed's newest item.
+
+    The new mark is inserted before the old one is deleted, so a crash in between
+    leaves two marks rather than none. This is not atomic: with two marks,
+    `find_one()` may return either one on the next run.
+    """
     first_item = feed.find("item")
     if not first_item:
         return
@@ -159,13 +176,20 @@ async def _prune_dead_group(grps_coll, chat_id: int) -> None:
 
 
 async def _send_text_to_group(
-    grps_coll, chat_id: int, text: str, markup: InlineKeyboardMarkup, log_tag: str
+    grps_coll,
+    chat_id: int,
+    text: str,
+    markup: InlineKeyboardMarkup,
+    log_tag: str,
+    topic_ids: dict[int, int],
 ) -> bool:
     """Send one feed message to a group with FloodWait/topic retry.
 
+    `topic_ids` comes from `_load_topic_ids()`; a stale topic is dropped from it
+    (and from TOPIC_GROUPS) so later messages in the same broadcast skip it.
     Returns True when the chat is dead (it is then pruned from grps_coll).
     """
-    thread_id = await _get_topic_id(chat_id)
+    thread_id = topic_ids.get(chat_id)
     for attempt in range(2):
         try:
             await anibot.send_message(
@@ -188,6 +212,7 @@ async def _send_text_to_group(
         except Exception as exc:
             if thread_id is not None and _is_stale_topic_error(exc) and attempt == 0:
                 await TOPIC_GROUPS.delete_one({"_id": chat_id})
+                topic_ids.pop(chat_id, None)
                 thread_id = None
                 continue
             if _is_dead_chat_error(exc):
@@ -208,13 +233,14 @@ async def _broadcast_text_feed(
     """Broadcast (text, url) notifications to subscribed groups with FloodWait retry."""
     if not messages:
         return
-    group_ids = [doc["_id"] async for doc in grps_coll.find()]
+    group_ids = [doc["_id"] async for doc in grps_coll.find({}, {"_id": 1})]
+    topic_ids = await _load_topic_ids()
     for chat_id in group_ids:
         for text, link_url in messages:
             markup = InlineKeyboardMarkup(
                 [[InlineKeyboardButton(btn_label, url=link_url)]]
             )
-            if await _send_text_to_group(grps_coll, chat_id, text, markup, log_tag):
+            if await _send_text_to_group(grps_coll, chat_id, text, markup, log_tag, topic_ids):
                 break
 
 
@@ -260,7 +286,8 @@ async def _broadcast_photo_headlines(
     """Broadcast photo headline items to subscribed groups with cleanup and FloodWait handling."""
     if not headlines or await grps_coll.find_one() is None:
         return
-    group_ids = [doc["_id"] async for doc in grps_coll.find()]
+    group_ids = [doc["_id"] async for doc in grps_coll.find({}, {"_id": 1})]
+    topic_ids = await _load_topic_ids()
     dead_chats: set[int] = set()
 
     for item in headlines:
@@ -283,7 +310,7 @@ async def _broadcast_photo_headlines(
             for chat_id in group_ids:
                 if chat_id in dead_chats:
                     continue
-                thread_id = await _get_topic_id(chat_id)
+                thread_id = topic_ids.get(chat_id)
                 for attempt in range(2):
                     try:
                         await _send_photo_with_fallback(
@@ -313,6 +340,7 @@ async def _broadcast_photo_headlines(
                             and attempt == 0
                         ):
                             await TOPIC_GROUPS.delete_one({"_id": chat_id})
+                            topic_ids.pop(chat_id, None)
                             thread_id = None
                             continue
                         if _is_dead_chat_error(exc):
@@ -375,6 +403,7 @@ def _episode_messages(raw_entries: list[tuple[list[str], str]]) -> list[tuple[st
 
 
 async def _process_livechart_episodes(episodes_feed: BeautifulSoup | None) -> None:
+    """Broadcast LiveChart.me episodes aired since the last run to AIRING_GROUPS."""
     if not await _ensure_seed(AIRING_TITLE_COLL, episodes_feed):
         return
     last_seen = await AIRING_TITLE_COLL.find_one()
@@ -489,6 +518,11 @@ async def _process_crunchyroll(crunchyroll_feed: BeautifulSoup | None) -> None:
 async def _collect_livechart_headlines(
     lc_headlines_feed: BeautifulSoup | None,
 ) -> list[dict]:
+    """Return unseen LiveChart.me headlines as photo items for `_broadcast_photo_headlines`.
+
+    An item whose guid matches the stored mark was edited after it was sent: it is
+    re-sent once with an [UPDATED] prefix, and the walk stops there.
+    """
     if not await _ensure_seed(HEADLINES_TITLE_COLL, lc_headlines_feed):
         return []
     last_seen = await HEADLINES_TITLE_COLL.find_one()
@@ -526,6 +560,7 @@ async def _collect_livechart_headlines(
 async def _collect_mal_headlines(
     mal_headlines_feed: BeautifulSoup | None,
 ) -> list[dict]:
+    """Return unseen MyAnimeList news items as photo items for `_broadcast_photo_headlines`."""
     if not await _ensure_seed(MAL_HEADLINES_TITLE_COLL, mal_headlines_feed):
         return []
     last_seen = await MAL_HEADLINES_TITLE_COLL.find_one()
@@ -637,10 +672,12 @@ scheduler.add_job(
 
 
 def start_livechart_scheduler() -> None:
+    """Start the 5-minute RSS polling job (no-op if already running)."""
     if not scheduler.running:
         scheduler.start()
 
 
 def stop_livechart_scheduler() -> None:
+    """Stop the RSS polling job without waiting for a running poll to finish."""
     if scheduler.running:
         scheduler.shutdown(wait=False)

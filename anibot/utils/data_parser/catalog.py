@@ -193,7 +193,9 @@ async def get_top_animes(
     """Fetch top-scored anime overall or filtered by genre/tag.
 
     Returns:
-        1-element `[error_msg]` on failure, or `([caption_text, has_next], image_url)` on success.
+        1-element `[error_msg]` on failure, or `([caption_text, is_nsfw], markup)` on
+        success, where `is_nsfw` marks an 18+ genre/tag and `markup` holds the page
+        buttons (None when there is only one page).
     """
     page_num = max(1, min(5, _safe_int(page, 1) or 1))
     genre_or_tag = (genre_or_tag_arg or "None").strip()

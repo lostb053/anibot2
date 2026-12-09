@@ -1383,6 +1383,72 @@ class TestInlineThrottle(unittest.TestCase):
         self.assertFalse(any(helper.is_inline_throttled(owner) for _ in range(100)))
 
 
+class TestResourceUse(unittest.TestCase):
+    """Lookups that run often or in loops should hit MongoDB once, not once per item."""
+
+    @staticmethod
+    def _cursor(docs):
+        coll = mock.MagicMock()
+        coll.find.return_value.__aiter__.return_value = docs
+        return coll
+
+    @async_test
+    async def test_pic_queue_pruned_with_one_query(self):
+        from anibot.utils import helper
+
+        queue = ["https://a", "https://b", "https://c"]
+        pic_db = self._cursor([{"_id": "https://b"}])
+        with mock.patch.object(helper, "PIC_DB", pic_db), mock.patch.object(helper, "PIC_LS", queue):
+            await helper.remove_useless_elements()
+        self.assertEqual(queue, ["https://a", "https://c"])
+        pic_db.find.assert_called_once()
+        self.assertEqual(set(pic_db.find.call_args.args[0]["_id"]["$in"]), {"https://a", "https://b", "https://c"})
+
+    @async_test
+    async def test_empty_pic_queue_skips_database(self):
+        from anibot.utils import helper
+
+        pic_db = self._cursor([])
+        with mock.patch.object(helper, "PIC_DB", pic_db), mock.patch.object(helper, "PIC_LS", []):
+            await helper.remove_useless_elements()
+        pic_db.find.assert_not_called()
+
+    @async_test
+    async def test_topic_ids_loaded_in_one_query(self):
+        from anibot.plugins import livechartme
+
+        topics = self._cursor([{"_id": -1001, "thread_id": 7}, {"_id": -1002}])
+        with mock.patch.object(livechartme, "TOPIC_GROUPS", topics):
+            self.assertEqual(await livechartme._load_topic_ids(), {-1001: 7})
+        topics.find.assert_called_once()
+
+    @async_test
+    async def test_control_user_remembers_registered_groups(self):
+        from anibot.utils import helper
+
+        chat_id = -100555
+        helper._KNOWN_GROUPS.pop(chat_id, None)
+        groups = mock.MagicMock()
+        groups.find_one = mock.AsyncMock(return_value={"_id": chat_id})
+        message = SimpleNamespace(
+            chat=SimpleNamespace(id=chat_id, type=helper.ChatType.SUPERGROUP),
+            from_user=SimpleNamespace(id=helper.OWNER[0]),
+            text="/ping",
+            caption=None,
+        )
+        handler = mock.AsyncMock()
+        handler.__name__ = "pong_"
+        wrapped = helper.control_user(handler)
+        with mock.patch.object(helper, "GROUPS", groups), \
+                mock.patch.object(helper, "is_user_ignored", mock.AsyncMock(return_value=False)), \
+                mock.patch.object(helper, "is_cmd_disabled", mock.AsyncMock(return_value=False)):
+            await wrapped(None, message)
+            await wrapped(None, message)
+        groups.find_one.assert_awaited_once()
+        self.assertEqual(handler.await_count, 2)
+        helper._KNOWN_GROUPS.pop(chat_id, None)
+
+
 class TestSauceNaoFormatting(unittest.TestCase):
     PAYLOAD: ClassVar[dict] = {
         "header": {"short_remaining": 4, "long_remaining": 95},

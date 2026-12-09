@@ -1,6 +1,12 @@
 # author LuShan (cleaned & hardened for Python 3.13+)
 # version : 1.1.9
 
+"""Minimal Google Translate client (vendored google_trans_new) for PREFERRED_LANGUAGE.
+
+It calls the translate.google.* web endpoint with blocking `requests`, so callers
+run it in a worker thread (see `data_parser._core._translate_if_configured`).
+"""
+
 import json
 import logging
 import random

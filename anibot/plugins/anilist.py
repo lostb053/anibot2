@@ -1,7 +1,39 @@
 # Base code taken from @DeletedUser420's Userge-Plugins repo
 # Originally authored by Phyco-Ninja (https://github.com/Phyco-Ninja) (@PhycoNinja13b)
 
-"""AniList search, OAuth, user profile, favourites, list status, archive, staff, and progress handlers."""
+"""AniList search, OAuth, user profile, favourites, list status, archive, staff, and progress handlers.
+
+Callback data is limited to 64 bytes, so buttons use short prefixes. Fields are
+joined with "_", and the last field is always the ID of the user (or channel)
+who may press the button (see `helper.check_user`). Prefixes handled here:
+
+    authok/authno   confirm or cancel linking an AniList account
+    scoremenu/scoreset  open the score keypad / apply a score
+    page            next/previous page of /anilist, /manga, /character, /airing
+    pgstudio        page of /studio results
+    stuani          page of one studio's anime
+    btn             open an anime card by ID (Prequel / Sequel / Back)
+    topanimu        page of /top results
+    settogl         group /settings toggles (18+ filter, airing, Crunchyroll)
+    myacc           /flex: switch to recent activity
+    myfavs/myfavqry favourites: category menu / one category's page
+    getusrbc        back to the /flex card
+    fav             add or remove a favourite
+    lsadd/lsupdt    open the list status picker (new entry / existing entry)
+    lsas/lsus/dlt   save a list status (add / update) or delete the entry
+    browse          /browse tab switch
+    desc/ls/char    card extras: description, related series, characters
+    lsc, lsca/lscm  a character's appearances, then anime/manga pages of them
+    headlines       group news feed toggles
+    cui             group card style (bullet and label case)
+    arch            /archive season pages
+    stf             /staff tabs and pages
+    progmenu, prog/progapply/progclose  progress keypad: open, adjust, save, close
+
+Search results that paginate store the query text in a cache (in RAM, backed by
+MongoDB for 24 hours) and put only its short key in the callback. That is why many
+handlers start with `_ensure_cached_query` and answer "Query Expired" once it is gone.
+"""
 
 import asyncio
 import html
@@ -676,30 +708,9 @@ def _build_browse_buttons(active_tab: str, user_id: int | str) -> InlineKeyboard
     return InlineKeyboardMarkup([button_row])
 
 
-async def _call_get_top_animes(
-    genre_or_tag: str, page: int, user_id: int | str, chat_id: int
-):
-    """Invoke `get_top_animes`, forwarding `sfw` or `cid` if supported by `data_parser`."""
-    params = inspect.signature(get_top_animes).parameters
-    if "sfw" in params:
-        return await get_top_animes(
-            genre_or_tag, page=page, user=user_id, sfw=await _is_sfw_group(chat_id)
-        )
-    if "cid" in params:
-        return await get_top_animes(
-            genre_or_tag, page=page, user=user_id, cid=chat_id
-        )
-    return await get_top_animes(genre_or_tag, page=page, user=user_id)
-
-
 async def _call_browse(tab: str, chat_id: int) -> str:
-    """Invoke `get_browse`, forwarding `sfw` or `cid` if supported by `data_parser`."""
-    params = inspect.signature(get_browse).parameters
-    if "sfw" in params:
-        return await get_browse(tab, sfw=await _is_sfw_group(chat_id))
-    if "cid" in params:
-        return await get_browse(tab, cid=chat_id)
-    return await get_browse(tab)
+    """Call `get_browse` with this chat's 18+ filter applied."""
+    return await get_browse(tab, sfw=await _is_sfw_group(chat_id))
 
 
 def _extract_anilist_uid_from_card_url(card_url: str) -> int | None:
@@ -875,13 +886,14 @@ async def top_tags_cmd(client: Client, message: Message):
     genre_or_tag = parts[1].strip() if len(parts) == 2 and parts[1].strip() else "None"
     user_id = extract_user_id(message)
 
-    result = await _call_get_top_animes(genre_or_tag, 1, user_id, chat_id)
+    sfw_group = await _is_sfw_group(chat_id)
+    result = await get_top_animes(genre_or_tag, page=1, user=user_id, sfw=sfw_group)
     if len(result) == 1:
         await _reply_ephemeral(message, result[0])
         return
 
     (reply_text, is_nsfw), buttons = result
-    if await _is_sfw_group(chat_id) and str(is_nsfw) == "True":
+    if sfw_group and str(is_nsfw) == "True":
         await message.reply_text("No nsfw stuff allowed in this group!!!")
         return
 
@@ -1651,14 +1663,15 @@ async def top_tags_btn(client: Client, cq: CallbackQuery):
     genre_or_tag, page_str, user_str = payload.rsplit("_", 2)
     chat_id = (cq.message.chat.id if cq.message else cq.from_user.id)
 
-    result = await _call_get_top_animes(
-        genre_or_tag, int(page_str), user_str, chat_id
+    sfw_group = await _is_sfw_group(chat_id)
+    result = await get_top_animes(
+        genre_or_tag, page=int(page_str), user=user_str, sfw=sfw_group
     )
     if len(result) == 1:
         await cq.answer(result[0], show_alert=True)
         return
     (reply_text, is_nsfw), buttons = result
-    if await _is_sfw_group(chat_id) and str(is_nsfw) == "True":
+    if sfw_group and str(is_nsfw) == "True":
         await cq.answer("No nsfw stuff allowed in this group!!!", show_alert=True)
         return
 
@@ -1792,6 +1805,9 @@ async def toggle_favourites_btn(
     client: Client, cq: CallbackQuery
 ):
     """Toggle AniList favourite status for an Anime, Manga, Character, Airing, or Studio."""
+    # fav_<TYPE>_<id>_<user> from a single card (e.g. /anime), or
+    # fav_<TYPE>_<id>_<query key>_<page>_<user> from a paginated search, whose
+    # cached query must still exist to redraw the card afterwards.
     parts = (cq.data or "").split("_")
     media_type = parts[1]
     has_list_query = (media_type == "ANIME" and len(parts) > 4) or media_type != "ANIME"

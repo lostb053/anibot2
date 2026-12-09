@@ -301,6 +301,9 @@ async def db_cleanup(client: Client, message: Message):
     await asyncio.sleep(5)
 
     await status_msg.edit_text("Checking 1st collection!!!")
+    # Read each collection fully before the slow loop below (2s+ per entry):
+    # a MongoDB cursor left idle that long times out, and deleting while a
+    # cursor is open can skip documents.
     group_docs = [doc async for doc in GROUPS.find()]
     for group_doc in group_docs:
         group_id = group_doc["_id"]
@@ -339,7 +342,8 @@ async def db_cleanup(client: Client, message: Message):
     await asyncio.sleep(5)
     await status_msg.edit_text("Checking 2nd collection!!!")
     # Authorization records contain credentials; report only their removal count.
-    auth_docs = [doc async for doc in AUTH_USERS.find()]
+    # Only `id` is needed here, so AniList tokens and login codes are never loaded.
+    auth_docs = [doc async for doc in AUTH_USERS.find({}, {"id": 1})]
     for auth_doc in auth_docs:
         user_id = auth_doc.get("id")
         if user_id == "pending":
@@ -528,7 +532,6 @@ async def start_(client: Client, message: Message):
     if await is_cmd_disabled(chat_id, "start"):
         return
 
-    bot_me = await client.get_me()
     is_private = message.chat.type == ChatType.PRIVATE
     user_id = (message.from_user.id if message.from_user else 0)
 
@@ -558,6 +561,9 @@ async def start_(client: Client, message: Message):
             if await _handle_start_deeplink(client, message, user_id, payload):
                 return
 
+        # Kurigram caches the bot's own account as `client.me` at startup, so the
+        # greeting needs no extra Telegram API call per /start.
+        bot_me = client.me or await client.get_me()
         await message.reply_text(
             f"Kon'nichiwa!!!\n"
             f"I'm {bot_me.first_name} bot and I can help you get info on "

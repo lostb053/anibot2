@@ -80,12 +80,14 @@ def verify_init_data(init_data: str, signing_key: str, now: float | None = None)
 
 
 def _sweep_idle_users(current: float) -> None:
+    """Forget users whose newest call is older than one rate window."""
     idle = [uid for uid, calls in _calls.items() if not calls or current - calls[-1] > _RATE_WINDOW_SECONDS]
     for uid in idle:
         del _calls[uid]
 
 
 def _rate_limited(user_id: int, now: float | None = None) -> bool:
+    """Record a call for `user_id`; True when it exceeds _RATE_MAX_CALLS per window (sliding)."""
     global _last_sweep
     current = time.monotonic() if now is None else now
     # At most one sweep per window, so a crowd of active users can't make every call O(n).
@@ -104,6 +106,7 @@ def _rate_limited(user_id: int, now: float | None = None) -> bool:
 # ---- input validation helpers -------------------------------------------------
 
 def _int(body: dict, key: str, low: int, high: int, default: int | None = None) -> int | None:
+    """Read `body[key]` as an int within [low, high]; None when absent, ApiError when invalid."""
     value = body.get(key, default)
     if value is None:
         return None
@@ -119,6 +122,7 @@ def _int(body: dict, key: str, low: int, high: int, default: int | None = None) 
 
 
 def _choice(body: dict, key: str, allowed: tuple[str, ...], default: str | None = None) -> str | None:
+    """Read `body[key]` as one of `allowed`; `default` when absent or empty, ApiError otherwise."""
     value = body.get(key, default)
     if value is None or value == "":
         return default
@@ -265,9 +269,11 @@ def _data_or_raise(response: dict) -> dict:
 
 
 async def op_search(body: dict, user_id: int, query: QueryFn, adult: bool = False) -> dict:
+    """Filtered AniList search (Discover tab); 18+ titles only when the user opted in."""
     year_from = _int(body, "yearFrom", 1940, 2100)
     year_to = _int(body, "yearTo", 1940, 2100)
-    variables = {
+    min_score = _int(body, "minScore", 0, 99)
+    variables: dict[str, Any] = {
         "page": _int(body, "page", 1, 50, 1),
         "type": _choice(body, "type", MEDIA_TYPES, "ANIME"),
         "search": _text(body, "search"),
@@ -281,16 +287,12 @@ async def op_search(body: dict, user_id: int, query: QueryFn, adult: bool = Fals
         # FuzzyDateInt is YYYYMMDD; "from 2015" means after 2014-12-31.
         "yearFrom": (year_from - 1) * 10000 + 1231 if year_from else None,
         "yearTo": (year_to + 1) * 10000 if year_to else None,
-        "minScore": _int(body, "minScore", 0, 99),
+        # averageScore_greater is strict; the page's "Min score" is inclusive.
+        "minScore": min_score - 1 if min_score else None,
         "sort": [_choice(body, "sort", SORTS, "POPULARITY_DESC")],
         # Leaving isAdult out returns both; users who opted in see 18+ titles too.
         "isAdult": None if adult else False,
     }
-    # averageScore_greater is strict; the page's "Min score" is inclusive.
-    if variables["minScore"]:
-        variables["minScore"] -= 1
-    else:
-        variables["minScore"] = None
     if variables["search"] and body.get("sort") in (None, ""):
         variables["sort"] = ["SEARCH_MATCH"]
     variables = {key: value for key, value in variables.items() if value is not None}
@@ -323,6 +325,7 @@ def _visible_recommendations(media: dict, adult: bool) -> list[dict]:
 
 
 async def op_media(body: dict, user_id: int, query: QueryFn, adult: bool = False) -> dict:
+    """One title's details, with the user's list entry when linked; 18+ data hidden unless opted in."""
     media_id = _int(body, "id", 1, 10**9)
     media = _data_or_raise(
         await query(MEDIA_QUERY, {"id": media_id}, auth=True, user=user_id)
@@ -338,6 +341,7 @@ async def op_media(body: dict, user_id: int, query: QueryFn, adult: bool = False
 
 
 async def op_character(body: dict, user_id: int, query: QueryFn, adult: bool = False) -> dict:
+    """One character's details and the titles they appear in."""
     char_id = _int(body, "id", 1, 10**9)
     character = _data_or_raise(await query(CHARACTER_QUERY, {"id": char_id})).get("Character")
     if not character:
@@ -351,6 +355,7 @@ async def op_character(body: dict, user_id: int, query: QueryFn, adult: bool = F
 
 
 async def op_schedule(body: dict, user_id: int, query: QueryFn, adult: bool = False) -> dict:
+    """Episodes airing in the requested time window."""
     start = _int(body, "start", 1, 2**31 - 90001)
     if start is None:
         raise ApiError("Invalid start")
@@ -374,6 +379,7 @@ async def op_schedule(body: dict, user_id: int, query: QueryFn, adult: bool = Fa
 
 
 async def op_taxonomy(body: dict, user_id: int, query: QueryFn, adult: bool = False) -> dict:
+    """Genre and tag names for the filter pickers."""
     data = _data_or_raise(await query(TAXONOMY_QUERY, {}))
     tags = [
         {"name": tag["name"], "category": tag.get("category") or "Other", "adult": bool(tag.get("isAdult"))}
@@ -392,6 +398,7 @@ async def _viewer(user_id: int, query: QueryFn, is_linked: Callable[[int], Await
 
 
 async def op_list(body: dict, user_id: int, query: QueryFn, is_linked) -> dict:
+    """The linked user's AniList entries for one media type and status (default CURRENT)."""
     viewer = await _viewer(user_id, query, is_linked)
     if not viewer:
         raise ApiError("Link your AniList account with /auth in the bot first.", status=401)
@@ -407,9 +414,10 @@ async def op_list(body: dict, user_id: int, query: QueryFn, is_linked) -> dict:
 
 
 async def op_save(body: dict, user_id: int, query: QueryFn, is_linked) -> dict:
+    """Create or update the linked user's list entry (status, progress, and/or 0-10 score)."""
     if not await is_linked(user_id):
         raise ApiError("Link your AniList account with /auth in the bot first.", status=401)
-    variables = {"mediaId": _int(body, "mediaId", 1, 10**9)}
+    variables: dict[str, Any] = {"mediaId": _int(body, "mediaId", 1, 10**9)}
     status = _choice(body, "status", LIST_STATUSES)
     progress = _int(body, "progress", 0, 100000)
     score = body.get("score")
@@ -432,6 +440,7 @@ async def op_save(body: dict, user_id: int, query: QueryFn, is_linked) -> dict:
 
 
 async def op_me(body: dict, user_id: int, query: QueryFn, is_linked) -> dict:
+    """The linked AniList profile, or None when the user has not run /auth."""
     return {"viewer": await _viewer(user_id, query, is_linked)}
 
 
@@ -447,11 +456,13 @@ SETTING_KEYS = {"adult": bool}
 
 
 async def op_settings(body: dict, user_id: int, prefs: PrefsStore | None) -> dict:
+    """The user's Mini App settings, with defaults for unset keys."""
     stored = await prefs.get(user_id) if prefs else {}
     return {"settings": {key: bool(stored.get(key)) for key in SETTING_KEYS}}
 
 
 async def op_set_settings(body: dict, user_id: int, prefs: PrefsStore | None) -> dict:
+    """Validate and store a partial settings update (only keys in SETTING_KEYS)."""
     if prefs is None:
         raise ApiError("Settings aren't available on this server.", status=503)
     update = {}
@@ -519,10 +530,12 @@ def register_routes(
     prefs: PrefsStore | None = None,
 ) -> None:
     """Serve the Mini App page at /app and its API at /app/api/<op>."""
+    # The page is static, so read it once instead of from disk on every visit.
+    index_html = _INDEX_HTML.read_text(encoding="utf-8")
 
     async def index(_request: web.Request) -> web.Response:
         return web.Response(
-            text=_INDEX_HTML.read_text(encoding="utf-8"),
+            text=index_html,
             content_type="text/html",
             headers={"Cache-Control": "no-cache"},
         )

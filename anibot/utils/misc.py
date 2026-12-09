@@ -1,3 +1,5 @@
+"""Process restart helper used by /restart and /gitpull."""
+
 import os
 import signal
 import subprocess

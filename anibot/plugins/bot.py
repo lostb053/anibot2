@@ -622,9 +622,13 @@ def _parse_chat_ids(tokens: list[str]) -> tuple[list[str], list[str]]:
     """Split command arguments into valid chat IDs and rejected tokens."""
     valid: list[str] = []
     invalid: list[str] = []
-    for token in dict.fromkeys(tokens):
-        (valid if _CONNECT_ID_RE.fullmatch(token) else invalid).append(token)
-    return valid, invalid
+    for token in tokens:
+        if _CONNECT_ID_RE.fullmatch(token):
+            # Canonical form, so "-0100…" and "-100…" are one stored link.
+            valid.append(str(int(token)))
+        else:
+            invalid.append(token)
+    return list(dict.fromkeys(valid)), list(dict.fromkeys(invalid))
 
 
 async def _chat_title(client: Client, chat_id: str, message: Message) -> str | None:
@@ -710,7 +714,8 @@ async def connect_(client: Client, message: Message):
         lines.append(f"Only the first {_MAX_IDS_PER_CMD} IDs were handled.")
     if invalid:
         lines.append("IDs look like `-1001234567890`. See /connect for help.")
-    await message.reply_text("\n".join(lines))
+    for chunk in _chunk_lines(lines, _LISTING_CHAR_BUDGET):
+        await message.reply_text(chunk)
 
 
 @on_command("connected")

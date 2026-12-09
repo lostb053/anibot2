@@ -2612,6 +2612,24 @@ class TestBotPlugin(unittest.TestCase):
         self.assertTrue(all(doc["_id"] in joined for doc in docs))
 
     @async_test
+    async def test_connect_normalizes_padded_ids_and_chunks_long_replies(self):
+        from pyrogram.enums import ChatMemberStatus, ChatType
+
+        junk = " ".join(f"x{n:03d}" for n in range(300))
+        msg = self._connect_msg(f"/connect -0{str(CHANNEL_ID)[1:]} {CHANNEL_ID} {junk}", 4242, ChatType.PRIVATE)
+        self.client.get_chat_member = mock.AsyncMock(
+            return_value=SimpleNamespace(status=ChatMemberStatus.OWNER)
+        )
+        collection = mock.AsyncMock()
+        with mock.patch.object(self.bot, "CONNECTED_CHANNELS", collection):
+            await inspect.unwrap(self.bot.connect_)(self.client, msg)
+        collection.update_one.assert_awaited_once()
+        self.assertEqual(collection.update_one.await_args.args[0], {"_id": str(CHANNEL_ID)})
+        texts = [c.args[0] for c in msg.reply_text.await_args_list]
+        self.assertGreater(len(texts), 1)
+        self.assertTrue(all(len(t) < 4096 for t in texts))
+
+    @async_test
     async def test_connected_lists_only_the_senders_links(self):
         from pyrogram.enums import ChatType
 

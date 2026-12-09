@@ -1051,6 +1051,20 @@ class TestNewAniListFeatures(unittest.TestCase):
         return _patch_dp("_query_anilist", mock.AsyncMock(return_value=payload))
 
     @async_test
+    async def test_callbacks_act_as_the_checked_clicker_for_chat_ids(self):
+        anilist = self.anilist
+        lookup = mock.AsyncMock(return_value=999)
+        with mock.patch.object(anilist, "get_user_from_channel", lookup):
+            # In a callback the clicker was already checked, so no second lookup.
+            for chat_id in (-1001234567890, -4567, "-4567"):
+                self.assertEqual(await anilist._resolve_auth_user(chat_id, 4242), 4242)
+            lookup.assert_not_awaited()
+            self.assertEqual(await anilist._resolve_auth_user(77, 4242), 77)
+            # Commands have no clicker and still resolve the link.
+            self.assertEqual(await anilist._resolve_auth_user(-4567), 999)
+            lookup.assert_awaited_once_with("-4567")
+
+    @async_test
     async def test_mutation_refresh_uses_current_chat_policy(self):
         cover, caption = "https://example.com/cover.jpg", "Media details"
         adult_meta = [101, False, "", False, "True"]

@@ -257,9 +257,16 @@ async def _reply_auth_required(message: Message) -> Message:
     )
 
 
-async def _resolve_auth_user(user_id: int | str) -> int:
-    """Resolve an anonymous chat ID (any negative ID) to its connected user ID."""
+async def _resolve_auth_user(user_id: int | str, clicker: int | None = None) -> int:
+    """Resolve an anonymous chat ID (any negative ID) to the account to act as.
+
+    In a callback, pass the clicker: `check_user` already confirmed they hold
+    the chat's link (or own the bot), so acting as them avoids a second link
+    lookup that a concurrent re-link could change.
+    """
     user_str = str(user_id)
+    if user_str.startswith("-") and clicker is not None:
+        return int(clicker)
     if user_str.startswith("-"):
         connected_user = await get_user_from_channel(user_str)
         if connected_user is not None:
@@ -1251,7 +1258,7 @@ async def score_btn_cb(client: Client, cq: CallbackQuery):
             await cq.message.reply_text("Pick your score (out of 10):", reply_markup=keypad)
         await cq.answer()
         return
-    auth_user_id = await _resolve_auth_user(user_id)
+    auth_user_id = await _resolve_auth_user(user_id, cq.from_user.id)
     info = await set_media_score(media_id, media_type, int(parts[3]), auth_user_id)
     if not info:
         await cq.answer("Failed to update the score.", show_alert=True)
@@ -1294,7 +1301,7 @@ async def page_btn(client: Client, cq: CallbackQuery):
     page_num = int(page_str)
     is_authorized = auth_str == "True"
     display_user_id = int(user_str)
-    auth_user_id = await _resolve_auth_user(display_user_id)
+    auth_user_id = await _resolve_auth_user(display_user_id, cq.from_user.id)
     group_context_id = chat_id if chat_id != display_user_id else None
 
     if media_type in ("ANIME", "MANGA"):
@@ -1371,7 +1378,7 @@ async def studio_pg_btn(client: Client, cq: CallbackQuery):
 
     is_authorized = auth_str == "True"
     display_user_id = int(user_str)
-    auth_user_id = await _resolve_auth_user(display_user_id)
+    auth_user_id = await _resolve_auth_user(display_user_id, cq.from_user.id)
     result = await get_studios(
         query_key,
         page=int(page_str),
@@ -1395,7 +1402,7 @@ async def studio_ani_btn(client: Client, cq: CallbackQuery):
     await _ensure_cached_query("STUDIO", query_key)
     is_authorized = auth_str == "True"
     display_user_id = int(user_str)
-    auth_user_id = await _resolve_auth_user(display_user_id)
+    auth_user_id = await _resolve_auth_user(display_user_id, cq.from_user.id)
     result = await get_studio_animes(
         int(studio_id_str),
         int(page_str),
@@ -1419,7 +1426,7 @@ async def anime_btn(client: Client, cq: CallbackQuery):
     media_id = int(parts[1])
     is_authorized = parts[2] == "True"
     display_user_id = int(parts[-1])
-    auth_user_id = await _resolve_auth_user(display_user_id)
+    auth_user_id = await _resolve_auth_user(display_user_id, cq.from_user.id)
     chat_id = (cq.message.chat.id if cq.message else cq.from_user.id)
 
     result = await get_anime(
@@ -1511,7 +1518,7 @@ async def flex_btn(client: Client, cq: CallbackQuery):
     parts = (cq.data or "").split("_")
     anilist_uid = int(parts[1])
     display_user_id = int(parts[-1])
-    auth_user_id = await _resolve_auth_user(display_user_id)
+    auth_user_id = await _resolve_auth_user(display_user_id, cq.from_user.id)
 
     photo_url, caption, buttons = await get_user_activity(
         anilist_uid, user=auth_user_id, display_user=display_user_id
@@ -1567,7 +1574,7 @@ async def favourites_btn(client: Client, cq: CallbackQuery):
         (cq.data or "").split("_")
     )
     display_user_id = int(display_user_str)
-    auth_user_id = await _resolve_auth_user(display_user_id)
+    auth_user_id = await _resolve_auth_user(display_user_id, cq.from_user.id)
     photo_url, caption, buttons = await get_user_favourites(
         anilist_uid,
         auth_user_id,
@@ -1584,7 +1591,7 @@ async def get_user_back_btn(client: Client, cq: CallbackQuery):
     """Return to `/flex` user stats card from Favourites or Activity views."""
     await cq.answer()
     display_user_str = (cq.data or "").split("_")[1]
-    auth_user_id = await _resolve_auth_user(display_user_str)
+    auth_user_id = await _resolve_auth_user(display_user_str, cq.from_user.id)
     result = await get_user(
         None, "flex", user=auth_user_id, display_user=display_user_str
     )
@@ -1615,7 +1622,7 @@ async def toggle_favourites_btn(
 
     media_id = int(parts[2])
     display_user_id = int(parts.pop())
-    auth_user_id = await _resolve_auth_user(display_user_id)
+    auth_user_id = await _resolve_auth_user(display_user_id, cq.from_user.id)
     chat_id = (cq.message.chat.id if cq.message else cq.from_user.id)
 
     outcome = await toggle_favourites(id_=media_id, media=media_type, user=auth_user_id)
@@ -1711,7 +1718,7 @@ async def update_anilist_btn(client: Client, cq: CallbackQuery):
 
     media_id = int(parts[3])
     display_user_id = int(parts.pop())
-    auth_user_id = await _resolve_auth_user(display_user_id)
+    auth_user_id = await _resolve_auth_user(display_user_id, cq.from_user.id)
     chat_id = (cq.message.chat.id if cq.message else cq.from_user.id)
     entry_id = None if request_kind == "lsas" else int(parts[4])
 
@@ -2449,7 +2456,7 @@ async def progress_menu_cb(client: Client, cq: CallbackQuery):
     """Open interactive +/- progress panel from an Anime or Manga card."""
     _, media_type, media_id_str, user_str = (cq.data or "").split("_")
     display_user_id = int(user_str)
-    auth_user_id = await _resolve_auth_user(display_user_id)
+    auth_user_id = await _resolve_auth_user(display_user_id, cq.from_user.id)
     media_id = int(media_id_str)
 
     progress_info = await get_media_progress(media_id, media_type, auth_user_id)
@@ -2498,7 +2505,7 @@ async def progress_btn_cb(client: Client, cq: CallbackQuery):
 
     if data.startswith("progapply_"):
         _, media_type, media_id_str, new_prog_str, user_str = data.split("_")
-        auth_user_id = await _resolve_auth_user(int(user_str))
+        auth_user_id = await _resolve_auth_user(int(user_str), cq.from_user.id)
         progress_info = await update_media_progress(
             int(media_id_str), media_type, int(new_prog_str), auth_user_id
         )
@@ -2522,7 +2529,7 @@ async def progress_btn_cb(client: Client, cq: CallbackQuery):
     existing_text = (cq.message.text if cq.message else "") or ""
     view = _pending_progress_view(existing_text, pending_prog) if existing_text else None
     if view is None:
-        auth_user_id = await _resolve_auth_user(display_user_id)
+        auth_user_id = await _resolve_auth_user(display_user_id, cq.from_user.id)
         progress_info = await get_media_progress(media_id, media_type, auth_user_id)
         if not progress_info:
             await cq.answer("Could not load progress info.", show_alert=True)

@@ -13,6 +13,7 @@ from typing import Any
 
 from pyrogram.enums import ParseMode
 from pyrogram.errors import (
+    MediaEmpty,
     MessageNotModified,
     RPCError,
     WebpageCurlFailed,
@@ -37,8 +38,9 @@ no_pic = [
     "https://telegra.ph/file/b5eb1e3606b7d2f1b491f.jpg",
 ]
 
-# Telegram could not download the media from the given URL.
-URL_MEDIA_ERRORS = (WebpageMediaEmpty, WebpageCurlFailed)
+# Telegram could not use the media at the given URL (unreachable, not media, or
+# empty). Every photo/preview send falls back to `failed_pic` on these.
+URL_MEDIA_ERRORS = (WebpageMediaEmpty, WebpageCurlFailed, MediaEmpty)
 
 
 def normalize_markup(

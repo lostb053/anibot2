@@ -1842,6 +1842,8 @@ class TestTelegramHelpers(unittest.TestCase):
         client.send_photo = mock.AsyncMock(side_effect=[self.tg.WebpageCurlFailed(), None])
         self.assertTrue(_drive(self.tg.send_photo_or_fallback(client, 1, "bad.jpg", caption="c")))
         client.send_photo.assert_awaited_with(1, self.tg.failed_pic, caption="c")
+        client.send_photo = mock.AsyncMock(side_effect=[self.tg.MediaEmpty(), None])
+        self.assertTrue(_drive(self.tg.send_photo_or_fallback(client, 1, "empty.jpg")))
 
 
 class TestSauceNaoFormatting(unittest.TestCase):

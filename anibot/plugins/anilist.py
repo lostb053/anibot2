@@ -48,7 +48,6 @@ import aiohttp
 from pyrogram import Client, filters
 from pyrogram.enums import ChatMemberStatus, ChatType, ParseMode
 from pyrogram.errors import (
-    MediaEmpty,
     MessageNotModified,
     QueryIdInvalid,
     RPCError,
@@ -197,8 +196,6 @@ _LIST_STATUSES = (
 )
 _LIST_STATUS_BY_CODE = dict(_LIST_STATUSES)
 
-_PHOTO_ERRORS = (*URL_MEDIA_ERRORS, MediaEmpty)
-
 _MEDIA_CACHE_MAP: dict[str, Any] = {
     "ANIME": ANIME_DB,
     "MANGA": MANGA_DB,
@@ -333,7 +330,7 @@ async def _reply_photo_safe(
         if track_cache:
             _track_pic_url(resolved_photo)
         return sent
-    except _PHOTO_ERRORS:
+    except URL_MEDIA_ERRORS:
         await clog("ANIBOT", str(photo_url), "LINK", msg=message)
         return await message.reply_photo(
             failed_pic, caption=caption, reply_markup=markup
@@ -363,7 +360,7 @@ async def _edit_media_safe(
             _track_pic_url(resolved_photo)
     except MessageNotModified:
         pass
-    except _PHOTO_ERRORS:
+    except URL_MEDIA_ERRORS:
         await clog("ANIBOT", str(photo_url), "LINK", cq=callback_query)
         try:
             await callback_query.edit_message_media(

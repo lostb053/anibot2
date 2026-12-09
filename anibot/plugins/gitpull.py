@@ -90,19 +90,21 @@ async def gitpull_or_restart(client: HanabiClient, message: Message):
     is_explicit_restart = bool(tokens and "restart" in tokens[0])
     is_forced = "force" in tokens[1:] or is_explicit_restart
 
-    async with _UPDATE_LOCK:  # two quick /restarts must not pull and pip install at once
+    # Held through the restart too: a second /restart must not start an updater that would
+    # keep running after this process is replaced.
+    async with _UPDATE_LOCK:
         return_code, output = await run_self_update()
-    with suppress(MessageNotModified):
-        await status_msg.edit_text(_html_mono(output[:4000]), parse_mode=ParseMode.HTML)
+        with suppress(MessageNotModified):
+            await status_msg.edit_text(_html_mono(output[:4000]), parse_mode=ParseMode.HTML)
 
-    if return_code != updater.EXIT_UPDATED and not is_forced:
-        return
+        if return_code != updater.EXIT_UPDATED and not is_forced:
+            return
 
-    restart_msg = await message.reply_text("Restarting...")
-    try:
-        await client.restart_hanabi()
-    except Exception as exc:
-        await restart_msg.edit_text(_html_mono(str(exc)[:4000]), parse_mode=ParseMode.HTML)
+        restart_msg = await message.reply_text("Restarting...")
+        try:
+            await client.restart_hanabi()
+        except Exception as exc:
+            await restart_msg.edit_text(_html_mono(str(exc)[:4000]), parse_mode=ParseMode.HTML)
 
 
 GIT_HELP = """<b>Self-update settings</b>

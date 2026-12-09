@@ -3146,13 +3146,68 @@ class TestSelfUpdate(unittest.TestCase):
             Path(repo, "requirements.txt").write_text("natsort\n")
             ok = SimpleNamespace(returncode=0, stdout="", stderr="")
             with mock.patch.object(self.su.subprocess, "run", return_value=ok) as run:
-                self.assertIn("reinstalled", self.su.sync_requirements(repo))
+                self.assertEqual(self.su.sync_requirements(repo)[0], True)
                 self.assertEqual(run.call_count, 1)
-                self.assertIn("unchanged", self.su.sync_requirements(repo))
+                self.assertEqual(self.su.sync_requirements(repo), (False, "Requirements unchanged."))
                 self.assertEqual(run.call_count, 1)
                 Path(repo, "requirements.txt").write_text("natsort\npsutil\n")
                 self.su.sync_requirements(repo)
                 self.assertEqual(run.call_count, 2)
+            # A failed install keeps the old stamp, so the next run retries.
+            Path(repo, "requirements.txt").write_text("natsort\npsutil\naiohttp\n")
+            failed = SimpleNamespace(returncode=1, stdout="", stderr="boom")
+            with mock.patch.object(self.su.subprocess, "run", return_value=failed), \
+                    self.assertRaises(self.su.UpdateError):
+                self.su.sync_requirements(repo)
+            with mock.patch.object(self.su.subprocess, "run", return_value=ok):
+                self.assertTrue(self.su.sync_requirements(repo)[0])
+
+    def _shallow_setup(self, tmp):
+        src, app = Path(tmp, "src"), Path(tmp, "app")
+        src.mkdir()
+        app.mkdir()
+        _git(src, "init", "-q", "-b", "main")
+        Path(src, "anibot").mkdir()
+        Path(src, "anibot", "kept.py").write_text("one")
+        _git(src, "add", ".")
+        _git(src, "commit", "-qm", "first")
+        return src, app
+
+    def test_fresh_checkout_drops_files_the_repo_deleted(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src, app = self._shallow_setup(tmp)
+            Path(app, "anibot").mkdir()
+            Path(app, "anibot", "kept.py").write_text("one")
+            Path(app, "anibot", "removed_plugin.py").write_text("old")
+            Path(app, "data.txt").write_text("keep me")
+            self.su.Updater(app, "", f"file://{src}", "main").pull()
+            self.assertFalse(Path(app, "anibot", "removed_plugin.py").exists())
+            self.assertTrue(Path(app, "data.txt").exists())
+
+    def test_shallow_checkout_keeps_local_commit(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src, app = self._shallow_setup(tmp)
+            self.su.Updater(app, "", f"file://{src}", "main").pull()
+            Path(app, "anibot", "kept.py").write_text("local work")
+            _git(app, "commit", "-qam", "local")
+            Path(src, "anibot", "kept.py").write_text("two")
+            _git(src, "commit", "-qam", "second")
+            with self.assertRaises(self.su.UpdateError):
+                self.su.Updater(app, "", "", "main").pull()
+            self.assertEqual(Path(app, "anibot", "kept.py").read_text(), "local work")
+
+    def test_branch_names_are_validated(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src, app = self._shallow_setup(tmp)
+            for bad in ("--upload-pack=touch x", "a..b", "-x"):
+                with self.subTest(bad=bad), self.assertRaises(self.su.UpdateError):
+                    self.su.Updater(app, "", f"file://{src}", bad).pull()
 
     def test_env_overrides_stored_settings(self):
         stored = {"token": "db-token", "repo": "a/db", "branch": "dev"}
@@ -3249,7 +3304,7 @@ class TestGenerateSession(unittest.TestCase):
         async def flow():
             state = self.session.LoginState(client=login_client)
             self.session._LOGINS[12345] = state
-            for text in ("+49 170 1234567", "1 2 3 4 5", "hunter2"):
+            for text in ("+49 170 1234567", "1 2 3 4 5", "/hunter2"):
                 msg = self._message(text)
                 await self.session.login_reply(None, msg)
                 msg.delete.assert_awaited_once()
@@ -3261,7 +3316,7 @@ class TestGenerateSession(unittest.TestCase):
             last = asyncio.run(flow())
         login_client.send_code.assert_awaited_once_with("+491701234567")
         login_client.sign_in.assert_awaited_once_with("+491701234567", "hash", "12345")
-        login_client.check_password.assert_awaited_once_with("hunter2")
+        login_client.check_password.assert_awaited_once_with("/hunter2")
         set_config.assert_awaited_once_with("user_session", session="SESSION-STRING", account="@me", user_id=7)
         restart.assert_awaited_once()
         self.assertEqual(self.session._LOGINS, {})
@@ -3269,6 +3324,25 @@ class TestGenerateSession(unittest.TestCase):
         joined = "\n".join(logs.output) + str(last.reply_text.await_args_list)
         for secret in ("SESSION-STRING", "hunter2", "12345\"", "1701234567"):
             self.assertNotIn(secret, joined)
+
+    def test_undeletable_answer_stops_login(self):
+        import asyncio
+
+        from pyrogram.errors import RPCError
+
+        login_client = mock.AsyncMock()
+
+        async def flow():
+            self.session._LOGINS[12345] = self.session.LoginState(client=login_client)
+            msg = self._message("+49 170 1234567")
+            msg.delete.side_effect = RPCError()
+            await self.session.login_reply(None, msg)
+            return msg
+
+        msg = asyncio.run(flow())
+        self.assertEqual(self.session._LOGINS, {})
+        login_client.send_code.assert_not_awaited()
+        self.assertIn("could not delete", msg.reply_text.await_args.args[0])
 
     def test_cancel_and_other_commands(self):
         import asyncio

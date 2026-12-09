@@ -159,28 +159,50 @@ class Updater:
                 self.git("remote", "add", "origin", self.repo)
         return False
 
+    def _check_branch(self) -> None:
+        if self.git("check-ref-format", "--branch", self.branch, check=False).returncode != 0 or self.branch.startswith("-"):
+            raise UpdateError(f"{self.branch!r} is not a valid branch name.")
+
+    def _is_known_remote_commit(self, commit: str) -> bool:
+        """True when `commit` is exactly a commit we fetched before (no local commits on top)."""
+        result = self.git("for-each-ref", "--points-at", commit, "--format=%(refname)", "refs/remotes/origin", check=False)
+        return bool(result.stdout.strip())
+
+    def _guard_local_work(self, old: str, new: str, old_was_fetched: bool) -> None:
+        """Refuse to reset over edited tracked files or commits that only exist here."""
+        dirty = self.git("status", "--porcelain", "--untracked-files=no").stdout.strip()
+        if dirty:
+            raise UpdateError("Tracked files have local changes, so the update was skipped:\n" + dirty)
+        if old_was_fetched:
+            return
+        # In a shallow checkout an unknown ancestry also fails here, which is the safe answer.
+        if self.git("merge-base", "--is-ancestor", old, new, check=False).returncode != 0:
+            raise UpdateError(
+                f"Local commit {old[:7]} is not part of origin/{self.branch}; not overwriting it."
+            )
+
     def pull(self) -> tuple[bool, str]:
         """Fetch the branch and move to it. Returns (changed, summary)."""
         fresh = self._prepare_repo()
+        self._check_branch()
         shallow = fresh or self.git("rev-parse", "--is-shallow-repository", check=False).stdout.strip() == "true"
-        fetch_args = ["fetch", "-q", "origin", self.branch]
+        old = self._head()
+        # Asked before fetching: afterwards origin/<branch> points at the new commit.
+        old_was_fetched = bool(old) and not fresh and self._is_known_remote_commit(old)
+        fetch_args = ["fetch", "-q", "origin", f"+refs/heads/{self.branch}:refs/remotes/origin/{self.branch}"]
         if shallow:
             fetch_args[2:2] = ["--depth", "1"]
         self.git(*fetch_args)
-        new = self.git("rev-parse", "FETCH_HEAD").stdout.strip()
-        old = self._head()
+        new = self.git("rev-parse", f"refs/remotes/origin/{self.branch}").stdout.strip()
         if old == new:
             return False, f"Already up to date ({new[:7]} on {self.branch})."
         if old and not fresh:
-            dirty = self.git("status", "--porcelain", "--untracked-files=no").stdout.strip()
-            if dirty:
-                raise UpdateError("Tracked files have local changes, so the update was skipped:\n" + dirty)
-            ancestor = self.git("merge-base", "--is-ancestor", old, new, check=False).returncode
-            if ancestor == 1 and not shallow:
-                raise UpdateError(
-                    f"Local commit {old[:7]} is not part of origin/{self.branch}; not overwriting it."
-                )
+            self._guard_local_work(old, new, old_was_fetched)
         self.git("reset", "-q", "--hard", new)
+        if fresh:
+            # The image's copy may hold files the fetched revision deleted; drop those from the
+            # code folders. Ignored files (downloads, .env, sessions) are kept.
+            self.git("clean", "-fdq", "--", "anibot", "scripts", "tests")
         subject = self.git("log", "-1", "--format=%s", new, check=False).stdout.strip()
         moved = f"Updated {old[:7]} -> {new[:7]}" if old else f"Checked out {new[:7]}"
         return True, f"{moved} on {self.branch}: {subject}"
@@ -196,18 +218,18 @@ def requirements_hash(repo_dir: Path) -> str:
     return hashlib.sha256(req.read_bytes()).hexdigest() if req.exists() else ""
 
 
-def sync_requirements(repo_dir: Path) -> str:
+def sync_requirements(repo_dir: Path) -> tuple[bool, str]:
     """pip install requirements.txt only when its hash differs from the last install."""
     current = requirements_hash(repo_dir)
     if not current:
-        return "No requirements.txt found."
+        return False, "No requirements.txt found."
     stamp = requirements_stamp_path(repo_dir)
     try:
         previous = stamp.read_text().strip()
     except OSError:
         previous = ""
     if previous == current:
-        return "Requirements unchanged."
+        return False, "Requirements unchanged."
     try:
         result = subprocess.run(  # nosec B603 - this interpreter's pip, no shell
             [sys.executable, "-m", "pip", "install", "--no-cache-dir", "-q", "-r", "requirements.txt"],
@@ -226,7 +248,7 @@ def sync_requirements(repo_dir: Path) -> str:
         stamp.write_text(current + "\n")
     except OSError:
         pass
-    return "Requirements changed, reinstalled."
+    return True, "Requirements changed, reinstalled."
 
 
 def resolve_settings(stored: dict) -> tuple[str, str, str]:
@@ -247,7 +269,11 @@ def main(argv: list[str] | None = None) -> int:
         token, repo, branch = resolve_settings(load_stored_git_config())
         changed, summary = Updater(repo_dir, token, repo, branch).pull()
         print(summary)
-        print(sync_requirements(repo_dir))
+        # A failed install leaves the stamp alone, so the next run retries it; a retry that
+        # installs counts as an update, so /gitpull restarts onto the matching packages.
+        reinstalled, req_summary = sync_requirements(repo_dir)
+        print(req_summary)
+        changed = changed or reinstalled
     except UpdateError as exc:
         print(f"Update failed: {exc}")
         return EXIT_FAILED

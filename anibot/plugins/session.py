@@ -253,11 +253,20 @@ async def login_reply(client: Client, message: Message):
         await _end_login(user_id)
         await message.reply_text("Session login cancelled.")
         message.stop_propagation()
-    if text[:1] in TRIGGERS:
-        return  # another command: let its own handler run
+        return
+    if text[:1] in TRIGGERS and state.step != STEP_PASSWORD:
+        return  # another command: let its own handler run. A password may start with / or !.
     # Secrets: delete the answer before doing anything else with it.
-    with suppress(RPCError):
+    try:
         await message.delete()
+    except RPCError:
+        await _end_login(user_id)
+        await message.reply_text(
+            "I could not delete your last message, so I stopped the login. Delete it yourself, "
+            "and if it was the password, consider changing it."
+        )
+        message.stop_propagation()
+        return
     state.expires = time.monotonic() + LOGIN_TIMEOUT
     try:
         if state.step == STEP_PHONE:

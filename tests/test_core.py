@@ -1298,7 +1298,7 @@ class TestTraceMoeFrames(unittest.TestCase):
                 cq = SimpleNamespace(
                     data="tracech_0_0_key_42",
                     message=SimpleNamespace(chat=SimpleNamespace(id=chat_id)),
-                    edit_message_media=mock.AsyncMock(side_effect=[tm.WebpageCurlFailed(), None]),
+                    edit_message_media=mock.AsyncMock(side_effect=[sys.modules["pyrogram.errors"].WebpageCurlFailed(), None]),
                     answer=mock.AsyncMock(),
                 )
                 group = {"_id": chat_id} if filtered else None
@@ -1527,7 +1527,7 @@ class TestResourceUse(unittest.TestCase):
                 mock.patch.object(anilist, "_SETTINGS_TOGGLE_COLLECTIONS", toggles), \
                 mock.patch.object(anilist, "_require_callback_admin", mock.AsyncMock(return_value=True)), \
                 mock.patch.object(anilist, "_build_settings_keyboard", mock.AsyncMock()), \
-                mock.patch.object(anilist, "_edit_markup_safe", mock.AsyncMock()):
+                mock.patch.object(anilist, "edit_markup_safe", mock.AsyncMock()):
             self.assertFalse(await helper.is_sfw_chat(chat_id))
             self.assertFalse(await helper.is_sfw_chat(str(chat_id)))
             self.assertEqual(sfw.find_one.await_count, 1)
@@ -1784,7 +1784,7 @@ class TestHandlerShortcuts(unittest.TestCase):
         message = SimpleNamespace(
             text="/userHanabiBot", caption=None, command=["user"], reply_text=mock.AsyncMock()
         )
-        with mock.patch.object(anilist, "_reply_ephemeral", mock.AsyncMock()) as usage, \
+        with mock.patch.object(anilist, "reply_temp", mock.AsyncMock()) as usage, \
                 mock.patch.object(anilist, "resolve_users", mock.AsyncMock()) as resolve:
             _drive(anilist.flex_cmd.__wrapped__(None, message))
         usage.assert_awaited_once()

@@ -23,8 +23,6 @@ from pyrogram.errors import (
     PeerIdInvalid,
     RPCError,
     UserNotParticipant,
-    WebpageCurlFailed,
-    WebpageMediaEmpty,
 )
 from pyrogram.types import (
     CallbackQuery,
@@ -71,8 +69,9 @@ from ..utils.helper import (
     on_button,
     on_command,
 )
+from ..utils.tg import edit_text_safe, reply_temp, send_photo_or_fallback
 from ..webapp import clear_taxonomy_cache
-from .anilist import auth_link_cmd, code_cmd, failed_pic, logout_cmd
+from .anilist import auth_link_cmd, code_cmd, logout_cmd
 from .livechartme import (
     AIRING_GROUPS,
     CRUNCHY_GROUPS,
@@ -160,13 +159,6 @@ _OWNER_HELP_TEXT = (
 )
 
 
-async def _reply_temp(message: Message, text: str, delay: float = 5.0) -> None:
-    """Reply with a temporary message and delete it after delay seconds."""
-    sent = await message.reply_text(text)
-    await asyncio.sleep(delay)
-    with suppress(RPCError):
-        await sent.delete()
-
 
 async def _is_chat_admin(client: Client, chat_id: int, message: Message) -> bool:
     """Check whether the message sender is a bot owner, group admin/owner, or anonymous chat admin."""
@@ -205,7 +197,7 @@ async def toggle_command_cmd(client: Client, message: Message):
     is_enable = "enable" in parts[0].lower()
     if len(parts) < 2 or not parts[1].strip():
         action_word = "enabled" if is_enable else "disabled"
-        await _reply_temp(message, f"No command specified to be {action_word}!!!")
+        await reply_temp(message, f"No command specified to be {action_word}!!!")
         return
 
     requested_cmds = list(dict.fromkeys(parts[1].lower().split()))
@@ -216,17 +208,17 @@ async def toggle_command_cmd(client: Client, message: Message):
     disabled_doc = await DISABLED_CMDS.find_one({"_id": chat_id})
     if disabled_doc is None:
         if is_enable:
-            await _reply_temp(message, "Command already enabled!!!")
+            await reply_temp(message, "Command already enabled!!!")
             return
         await DISABLED_CMDS.insert_one({"_id": chat_id, "cmd_list": " ".join(requested_cmds)})
         invalidate_disabled_cmds_cache(chat_id)
-        await _reply_temp(message, "Command disabled!!!")
+        await reply_temp(message, "Command disabled!!!")
         return
 
     current_disabled = disabled_doc.get("cmd_list", "").split()
     if is_enable:
         if not any(cmd in current_disabled for cmd in requested_cmds):
-            await _reply_temp(message, "Command already enabled!!!")
+            await reply_temp(message, "Command already enabled!!!")
             return
         updated_cmds = [cmd for cmd in current_disabled if cmd not in requested_cmds]
         if not updated_cmds:
@@ -237,10 +229,10 @@ async def toggle_command_cmd(client: Client, message: Message):
                 {"$set": {"cmd_list": " ".join(updated_cmds)}},
             )
         invalidate_disabled_cmds_cache(chat_id)
-        await _reply_temp(message, "Command enabled!!!")
+        await reply_temp(message, "Command enabled!!!")
     else:
         if set(requested_cmds).issubset(current_disabled):
-            await _reply_temp(message, "Command already disabled!!!")
+            await reply_temp(message, "Command already disabled!!!")
             return
         updated_cmds = list(dict.fromkeys(current_disabled + requested_cmds))
         await DISABLED_CMDS.update_one(
@@ -248,7 +240,7 @@ async def toggle_command_cmd(client: Client, message: Message):
             {"$set": {"cmd_list": " ".join(updated_cmds)}},
         )
         invalidate_disabled_cmds_cache(chat_id)
-        await _reply_temp(message, "Command disabled!!!")
+        await reply_temp(message, "Command disabled!!!")
 
 
 @on_command("disabled", only=NOT_PRIVATE)
@@ -384,20 +376,13 @@ async def db_cleanup(client: Client, message: Message):
         await status_msg.edit_text(summary)
 
 
-async def _send_photo_or_fallback(client: Client, chat_id: int, pic, **kwargs) -> None:
-    """Send `pic`, or the fallback picture if Telegram cannot fetch it."""
-    try:
-        await client.send_photo(chat_id, pic, **kwargs)
-    except (WebpageMediaEmpty, WebpageCurlFailed):
-        await client.send_photo(chat_id, failed_pic, **kwargs)
-
 
 async def _send_info_result(client: Client, user_id: int, info_result, empty_text: str) -> None:
     """Send an extra-info picture (if any) followed by its spoiler-free text."""
     pic = info_result[0] if info_result else None
     result_text = info_result[1] if info_result and len(info_result) > 1 else None
     if pic and pic != "None":
-        await _send_photo_or_fallback(client, user_id, pic)
+        await send_photo_or_fallback(client, user_id, pic)
     cleaned = (
         result_text.replace("~!", "").replace("!~", "").strip()
         if isinstance(result_text, str)
@@ -433,7 +418,7 @@ async def _start_anime(client: Client, user_id: int, media_id: str) -> None:
         await client.send_message(user_id, result[0])
         return
     buttons = get_btns("ANIME", result=result, user=user_id, auth=is_auth)
-    await _send_photo_or_fallback(
+    await send_photo_or_fallback(
         client, user_id, result[0], caption=result[1], reply_markup=buttons
     )
 
@@ -718,8 +703,7 @@ async def help_dicc_parser(client: Client, cq: CallbackQuery):
     back_markup = InlineKeyboardMarkup(
         [[InlineKeyboardButton("Back", callback_data=f"hlplist_{user_id}")]]
     )
-    with suppress(MessageNotModified):
-        await cq.edit_message_text(text=help_text, reply_markup=back_markup)
+    await edit_text_safe(cq, help_text, reply_markup=back_markup)
 
 
 @on_button(r"^hlplist_(.*)")
@@ -728,8 +712,7 @@ async def help_list_parser(client: Client, cq: CallbackQuery):
     await cq.answer()
     user_id = (cq.data or "").split("_")[-1]
     buttons = help_btns(user_id)
-    with suppress(MessageNotModified):
-        await cq.edit_message_text(text=_HELP_INTRO_TEXT, reply_markup=buttons)
+    await edit_text_safe(cq, _HELP_INTRO_TEXT, reply_markup=buttons)
 
 
 def help_btns(user_id: int | str) -> InlineKeyboardMarkup:

@@ -16,8 +16,6 @@ from pyrogram import Client
 from pyrogram.errors import (
     MessageNotModified,
     RPCError,
-    WebpageCurlFailed,
-    WebpageMediaEmpty,
 )
 from pyrogram.types import (
     CallbackQuery,
@@ -44,7 +42,7 @@ from ..utils.helper import (
     rand_key,
     take_screen_shot,
 )
-from .anilist import failed_pic, no_pic
+from ..utils.tg import URL_MEDIA_ERRORS, failed_pic, no_pic
 
 logger = logging.getLogger(__name__)
 
@@ -329,7 +327,7 @@ async def _send_trace_result(
     elif preview_url:
         try:
             await message.reply_video(preview_url, caption=caption, reply_markup=markup)
-        except (WebpageMediaEmpty, WebpageCurlFailed):
+        except URL_MEDIA_ERRORS:
             # Telegram could not fetch trace.moe's preview clip; show a placeholder image instead.
             await message.reply_photo(failed_pic, caption=caption, reply_markup=markup)
     else:
@@ -500,7 +498,7 @@ async def tracemoe_btn(client: Client, cq: CallbackQuery):
 
     try:
         await cq.edit_message_media(media_item, reply_markup=markup)
-    except (WebpageMediaEmpty, WebpageCurlFailed):
+    except URL_MEDIA_ERRORS:
         with suppress(MessageNotModified):
             await cq.edit_message_media(
                 InputMediaPhoto(failed_pic, caption=caption),

@@ -1,10 +1,8 @@
 """Random anime quote plugin powered by Animechan API."""
 
-from contextlib import suppress
 
 import aiohttp
 from pyrogram import Client
-from pyrogram.errors import MessageNotModified
 from pyrogram.types import (
     CallbackQuery,
     InlineKeyboardButton,
@@ -19,6 +17,7 @@ from ..utils.helper import (
     on_command,
     truncate_text,
 )
+from ..utils.tg import edit_text_safe
 
 ANIMECHAN_URL = "https://api.animechan.io/v1/quotes/random"
 
@@ -97,6 +96,5 @@ async def quote_btn(client: Client, cq: CallbackQuery):
     markup = InlineKeyboardMarkup(
         [[InlineKeyboardButton("Refresh", callback_data=f"quoteref_{user_id}")]]
     )
-    with suppress(MessageNotModified):
-        await cq.edit_message_text(_format_quote(quote_data), reply_markup=markup)
+    await edit_text_safe(cq, _format_quote(quote_data), reply_markup=markup)
     await cq.answer()

@@ -16,6 +16,7 @@ from ..utils.helper import (
     on_command,
     truncate_text,
 )
+from ..utils.tg import edit_text_safe
 
 
 @on_command("schedule")
@@ -66,11 +67,11 @@ async def schedule_cb(client: Client, cq: CallbackQuery):
         )
 
     buttons = get_btns("SCHEDULED", result=[day_idx], user=user_id)
-    with suppress(MessageNotModified):
-        await cq.edit_message_text(
-            truncate_text(schedule_text),
-            reply_markup=buttons,
-            parse_mode=ParseMode.HTML,
-            link_preview_options=LinkPreviewOptions(is_disabled=True),
-        )
+    await edit_text_safe(
+        cq,
+        truncate_text(schedule_text),
+        reply_markup=buttons,
+        parse_mode=ParseMode.HTML,
+        disable_web_page_preview=True,
+    )
     await cq.answer()

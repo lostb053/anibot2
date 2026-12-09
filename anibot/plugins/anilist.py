@@ -35,7 +35,6 @@ MongoDB for 24 hours) and put only its short key in the callback. That is why ma
 handlers start with `_ensure_cached_query` and answer "Query Expired" once it is gone.
 """
 
-import asyncio
 import html
 import inspect
 import re
@@ -54,8 +53,6 @@ from pyrogram.errors import (
     QueryIdInvalid,
     RPCError,
     UserNotParticipant,
-    WebpageCurlFailed,
-    WebpageMediaEmpty,
 )
 from pyrogram.types import (
     CallbackQuery,
@@ -147,6 +144,16 @@ from ..utils.helper import (
     remember_sfw_state,
     resolve_users,
 )
+from ..utils.tg import (
+    URL_MEDIA_ERRORS,
+    edit_caption_safe,
+    edit_markup_safe,
+    edit_text_safe,
+    failed_pic,
+    no_pic,
+    normalize_markup,
+    reply_temp,
+)
 from .livechartme import AIRING_GROUPS, CRUNCHY_GROUPS, HEADLINES_GROUPS, MAL_HEADLINES_GROUPS
 
 # Tokens waiting for the user to confirm which AniList account to link (10-minute TTL).
@@ -156,15 +163,6 @@ CHAT_OWNER = ChatMemberStatus.OWNER
 MEMBER = ChatMemberStatus.MEMBER
 ADMINISTRATOR = ChatMemberStatus.ADMINISTRATOR
 _ADMIN_STATUSES = (ADMINISTRATOR, CHAT_OWNER)
-
-failed_pic = "https://telegra.ph/file/09733b49f3a9d5b147d21.png"
-no_pic = [
-    "https://telegra.ph/file/0d2097f442e816ba3f946.jpg",
-    "https://telegra.ph/file/5a152016056308ef63226.jpg",
-    "https://telegra.ph/file/d2bf913b18688c59828e9.jpg",
-    "https://telegra.ph/file/d53083ea69e84e3b54735.jpg",
-    "https://telegra.ph/file/b5eb1e3606b7d2f1b491f.jpg",
-]
 
 setting_text = """
 <b>This allows you to change group settings</b>
@@ -197,7 +195,7 @@ _LIST_STATUSES = (
 )
 _LIST_STATUS_BY_CODE = dict(_LIST_STATUSES)
 
-_PHOTO_ERRORS = (WebpageMediaEmpty, WebpageCurlFailed, MediaEmpty)
+_PHOTO_ERRORS = (*URL_MEDIA_ERRORS, MediaEmpty)
 
 _MEDIA_CACHE_MAP: dict[str, Any] = {
     "ANIME": ANIME_DB,
@@ -237,15 +235,6 @@ def _extract_command_name(raw_text: str) -> str:
             break
     return first_token.split("@", 1)[0].lower()
 
-
-async def _reply_ephemeral(message: Message, text: str, delay: float = 5.0) -> None:
-    """Reply with a temporary message and delete it after `delay` seconds."""
-    sent_message = await message.reply_text(text)
-    await asyncio.sleep(delay)
-    try:
-        await sent_message.delete()
-    except RPCError:
-        pass
 
 
 def _build_start_link_markup(param: str, label: str) -> InlineKeyboardMarkup:
@@ -301,18 +290,6 @@ async def _ensure_cached_query(media_type: str, query_key: str) -> str | None:
     return persisted
 
 
-def _normalize_markup(
-    markup: InlineKeyboardMarkup | list | str | None,
-) -> InlineKeyboardMarkup | None:
-    """Coerce list/empty-string button structures into `InlineKeyboardMarkup | None`."""
-    if not markup:
-        return None
-    if isinstance(markup, InlineKeyboardMarkup):
-        return markup
-    if isinstance(markup, list):
-        return InlineKeyboardMarkup(markup)
-    return None
-
 
 def _sanitize_photo_url(photo_url: str | None) -> str:
     """Return `failed_pic` when an image URL is missing or literal `'None'`."""
@@ -345,7 +322,7 @@ async def _reply_photo_safe(
     track_cache: bool = False,
 ) -> Message:
     """Reply with a photo (preserving topic thread), falling back to `failed_pic` on bad URL."""
-    markup = _normalize_markup(reply_markup)
+    markup = normalize_markup(reply_markup)
     resolved_photo = _sanitize_photo_url(photo_url)
     try:
         sent = await message.reply_photo(
@@ -370,7 +347,7 @@ async def _edit_media_safe(
     parse_mode: ParseMode | None = None,
 ) -> None:
     """Edit callback message photo/caption, ignoring `MessageNotModified` and bad image URLs."""
-    markup = _normalize_markup(reply_markup)
+    markup = normalize_markup(reply_markup)
     resolved_photo = _sanitize_photo_url(photo_url)
     media_kwargs: dict[str, Any] = {"caption": caption}
     if parse_mode is not None:
@@ -395,53 +372,7 @@ async def _edit_media_safe(
             pass
 
 
-async def _edit_text_safe(
-    callback_query: CallbackQuery,
-    text: str,
-    reply_markup: InlineKeyboardMarkup | list | str | None = None,
-    disable_web_page_preview: bool | None = None,
-    parse_mode: ParseMode | None = None,
-) -> None:
-    """Edit callback message text, gracefully ignoring `MessageNotModified`."""
-    markup = _normalize_markup(reply_markup)
-    extra_kwargs: dict[str, Any] = {}
-    if disable_web_page_preview is not None:
-        extra_kwargs["link_preview_options"] = LinkPreviewOptions(
-            is_disabled=disable_web_page_preview
-        )
-    if parse_mode is not None:
-        extra_kwargs["parse_mode"] = parse_mode
-    try:
-        await callback_query.edit_message_text(
-            text, reply_markup=markup, **extra_kwargs
-        )
-    except MessageNotModified:
-        pass
 
-
-async def _edit_caption_safe(
-    callback_query: CallbackQuery,
-    caption: str,
-    reply_markup: InlineKeyboardMarkup | list | str | None = None,
-) -> None:
-    """Edit callback message caption, gracefully ignoring `MessageNotModified`."""
-    markup = _normalize_markup(reply_markup)
-    try:
-        await callback_query.edit_message_caption(caption, reply_markup=markup)
-    except MessageNotModified:
-        pass
-
-
-async def _edit_markup_safe(
-    callback_query: CallbackQuery,
-    reply_markup: InlineKeyboardMarkup | list | None,
-) -> None:
-    """Edit callback reply keyboard, gracefully ignoring `MessageNotModified`."""
-    markup = _normalize_markup(reply_markup)
-    try:
-        await callback_query.edit_message_reply_markup(reply_markup=markup)
-    except MessageNotModified:
-        pass
 
 
 def _is_result_adult(result: tuple | list) -> bool:
@@ -520,7 +451,7 @@ async def _handle_paginated_media_search(
     chat_id = message.chat.id
     parts = (message.text or message.caption or "").split(" ", 1)
     if len(parts) == 1 or not parts[1].strip():
-        await _reply_ephemeral(message, usage_text)
+        await reply_temp(message, usage_text)
         return
 
     search_query = parts[1].strip()
@@ -547,7 +478,7 @@ async def _handle_paginated_media_search(
         )
 
     if len(result) == 1:
-        await _reply_ephemeral(message, result[0])
+        await reply_temp(message, result[0])
         return
 
     if (
@@ -633,7 +564,7 @@ async def _refresh_media_message(
     if len(result) == 1:
         return
     if media_type == "STUDIO":
-        await _edit_text_safe(callback_query, result[0], reply_markup=result[1])
+        await edit_text_safe(callback_query, result[0], reply_markup=result[1])
         return
     if media_type in ("ANIME", "MANGA", "AIRING") and _is_result_adult(result):
         # Without the message, there is no destination chat policy to check.
@@ -707,7 +638,7 @@ async def anime_cmd(client: Client, message: Message):
     chat_id = message.chat.id
     parts = (message.text or message.caption or "").split(" ", 1)
     if len(parts) == 1 or not parts[1].strip():
-        await _reply_ephemeral(
+        await reply_temp(
             message,
             "Please give a query to search about\nexample: /anime Ao Haru Ride",
         )
@@ -728,7 +659,7 @@ async def anime_cmd(client: Client, message: Message):
         cid=chat_id if chat_id != display_user_id else None,
     )
     if len(result) == 1:
-        await _reply_ephemeral(message, result[0])
+        await reply_temp(message, result[0])
         return
 
     if await is_sfw_chat(chat_id) and _is_result_adult(result):
@@ -794,7 +725,7 @@ async def flex_cmd(client: Client, message: Message):
 
     if is_user_lookup:
         if len(parts) < 2 or not parts[1].strip():
-            await _reply_ephemeral(
+            await reply_temp(
                 message,
                 "Please give an anilist username to search about\nexample: /user Lostb053",
             )
@@ -811,7 +742,7 @@ async def flex_cmd(client: Client, message: Message):
     request_mode = "user" if is_user_lookup else "flex"
     result = await get_user(variables, request_mode, auth_user_id, display_user_id)
     if len(result) == 1:
-        await _reply_ephemeral(message, result[0])
+        await reply_temp(message, result[0])
         return
 
     photo_url, caption, buttons = result
@@ -829,7 +760,7 @@ async def top_tags_cmd(client: Client, message: Message):
     sfw_group = await is_sfw_chat(chat_id)
     result = await get_top_animes(genre_or_tag, page=1, user=user_id, sfw=sfw_group)
     if len(result) == 1:
-        await _reply_ephemeral(message, result[0])
+        await reply_temp(message, result[0])
         return
 
     (reply_text, is_nsfw), buttons = result
@@ -838,7 +769,7 @@ async def top_tags_cmd(client: Client, message: Message):
         await message.reply_text("No nsfw stuff allowed in this group!!!")
         return
 
-    await message.reply_text(reply_text, reply_markup=_normalize_markup(buttons))
+    await message.reply_text(reply_text, reply_markup=normalize_markup(buttons))
 
 
 @on_command("studio")
@@ -846,7 +777,7 @@ async def studio_cmd(client: Client, message: Message):
     """Search anime studios on AniList."""
     parts = (message.text or message.caption or "").split(" ", 1)
     if len(parts) == 1 or not parts[1].strip():
-        await _reply_ephemeral(
+        await reply_temp(
             message,
             "Please give a query to search about!!!\nExample: /studio ufotable",
         )
@@ -861,11 +792,11 @@ async def studio_cmd(client: Client, message: Message):
         query_key, 1, user=auth_user_id, display_user=display_user_id, auth=is_authorized
     )
     if len(result) == 1:
-        await _reply_ephemeral(message, "No results found!!!")
+        await reply_temp(message, "No results found!!!")
         return
 
     reply_text, buttons = result[0], result[1]
-    await message.reply_text(reply_text, reply_markup=_normalize_markup(buttons))
+    await message.reply_text(reply_text, reply_markup=normalize_markup(buttons))
 
 
 @on_command("airing")
@@ -1093,20 +1024,20 @@ async def auth_confirm_btn(client: Client, cq: CallbackQuery):
         {"_id": link_key, "user": cq.from_user.id}
     )
     if not pending or _is_pending_link_stale(pending):
-        await _edit_text_safe(cq, "This link request expired. Send /auth to start again.")
+        await edit_text_safe(cq, "This link request expired. Send /auth to start again.")
         return await cq.answer()
     if action == "authno":
-        await _edit_text_safe(cq, "Cancelled. No AniList account was linked.")
+        await edit_text_safe(cq, "Cancelled. No AniList account was linked.")
         return await cq.answer()
     if await _is_user_authorized(pending["user"]):
         # An older prompt must not silently replace a link confirmed since.
-        await _edit_text_safe(cq, _ALREADY_LINKED_TEXT)
+        await edit_text_safe(cq, _ALREADY_LINKED_TEXT)
         return await cq.answer()
     # Upsert keeps one token document per user even if two logins race.
     await AUTH_USERS.update_one(
         {"id": pending["user"]}, {"$set": {"token": pending["token"]}}, upsert=True
     )
-    await _edit_text_safe(cq, f"Linked AniList account **{pending.get('name', '')}**.")
+    await edit_text_safe(cq, f"Linked AniList account **{pending.get('name', '')}**.")
     await cq.answer("Authorization successful!")
 
 
@@ -1130,12 +1061,12 @@ async def activity_cmd(client: Client, message: Message):
 
     user_result = await get_user(None, "flex", auth_user_id, display_user_id)
     if len(user_result) == 1:
-        await _reply_ephemeral(message, user_result[0])
+        await reply_temp(message, user_result[0])
         return
 
     anilist_uid = _extract_anilist_uid_from_card_url(user_result[0])
     if anilist_uid is None:
-        await _reply_ephemeral(message, "Could not resolve AniList user profile.")
+        await reply_temp(message, "Could not resolve AniList user profile.")
         return
 
     photo_url, activity_text, _ = await get_user_activity(
@@ -1162,12 +1093,12 @@ async def favourites_cmd(client: Client, message: Message):
 
     user_result = await get_user(None, "flex", auth_user_id, display_user_id)
     if len(user_result) == 1:
-        await _reply_ephemeral(message, user_result[0])
+        await reply_temp(message, user_result[0])
         return
 
     anilist_uid = _extract_anilist_uid_from_card_url(user_result[0])
     if anilist_uid is None:
-        await _reply_ephemeral(message, "Could not resolve AniList user profile.")
+        await reply_temp(message, "Could not resolve AniList user profile.")
         return
 
     buttons = InlineKeyboardMarkup(
@@ -1326,7 +1257,7 @@ async def score_btn_cb(client: Client, cq: CallbackQuery):
     if not info:
         await cq.answer("Failed to update the score.", show_alert=True)
         return
-    await _edit_text_safe(cq, _format_score_result(info))
+    await edit_text_safe(cq, _format_score_result(info))
     await cq.answer()
 
 
@@ -1452,7 +1383,7 @@ async def studio_pg_btn(client: Client, cq: CallbackQuery):
     if len(result) == 1:
         await cq.answer("No more results available!!!", show_alert=True)
         return
-    await _edit_text_safe(cq, result[0], reply_markup=result[1])
+    await edit_text_safe(cq, result[0], reply_markup=result[1])
     await cq.answer()
 
 
@@ -1478,7 +1409,7 @@ async def studio_ani_btn(client: Client, cq: CallbackQuery):
     if len(result) == 1:
         await cq.answer("No results available!!!", show_alert=True)
         return
-    await _edit_text_safe(cq, result[0], reply_markup=result[1])
+    await edit_text_safe(cq, result[0], reply_markup=result[1])
     await cq.answer()
 
 
@@ -1538,7 +1469,7 @@ async def top_tags_btn(client: Client, cq: CallbackQuery):
         await cq.answer("No nsfw stuff allowed in this group!!!", show_alert=True)
         return
 
-    await _edit_text_safe(cq, reply_text, reply_markup=buttons)
+    await edit_text_safe(cq, reply_text, reply_markup=buttons)
     await cq.answer()
 
 
@@ -1569,9 +1500,9 @@ async def nsfw_toggle_btn(client: Client, cq: CallbackQuery):
     keyboard = await _build_settings_keyboard(chat_id)
     await cq.answer()
     if action == "call":
-        await _edit_text_safe(cq, setting_text, reply_markup=keyboard)
+        await edit_text_safe(cq, setting_text, reply_markup=keyboard)
     else:
-        await _edit_markup_safe(cq, keyboard)
+        await edit_markup_safe(cq, keyboard)
 
 
 @on_button(r"^myacc_(.*)")
@@ -1731,7 +1662,7 @@ async def list_update_anilist_btn(
         rows.append(
             [InlineKeyboardButton("Delete", callback_data=f"dlt_0_{tail}")]
         )
-    await _edit_markup_safe(cq, InlineKeyboardMarkup(rows))
+    await edit_markup_safe(cq, InlineKeyboardMarkup(rows))
     await cq.answer()
 
 
@@ -1759,7 +1690,7 @@ async def browse_btn(client: Client, cq: CallbackQuery):
 
     chat_id = (cq.message.chat.id if cq.message else cq.from_user.id)
     reply_text = await _call_browse(selected_tab, chat_id)
-    await _edit_text_safe(
+    await edit_text_safe(
         cq, reply_text, reply_markup=_build_browse_buttons(selected_tab, user_str)
     )
     await cq.answer()
@@ -2132,7 +2063,7 @@ async def headlines_btn(client: Client, cq: CallbackQuery):
             ],
         ]
     )
-    await _edit_text_safe(cq, headlines_text, reply_markup=keyboard)
+    await edit_text_safe(cq, headlines_text, reply_markup=keyboard)
     await cq.answer()
 
 
@@ -2192,7 +2123,7 @@ async def change_ui_btn(client: Client, cq: CallbackQuery):
         f"Selected bullet in this group: {current_bullet}\n"
         f"Selected text case in this group: {current_case}"
     )
-    await _edit_text_safe(cq, status_text, reply_markup=InlineKeyboardMarkup(rows))
+    await edit_text_safe(cq, status_text, reply_markup=InlineKeyboardMarkup(rows))
 
 
 # ---------------------------------------------------------------------------
@@ -2300,7 +2231,7 @@ async def archive_cb(client: Client, cq: CallbackQuery):
         bool((page_info or {}).get("hasNextPage")),
         int(user_str),
     )
-    await _edit_text_safe(
+    await edit_text_safe(
         cq, archive_text, reply_markup=buttons, disable_web_page_preview=True
     )
     await cq.answer()
@@ -2427,9 +2358,9 @@ async def staff_cb(client: Client, cq: CallbackQuery):
                 parse_mode=view_parse_mode,
             )
         else:
-            await _edit_caption_safe(cq, view_text[:1024], reply_markup=buttons)
+            await edit_caption_safe(cq, view_text[:1024], reply_markup=buttons)
     else:
-        await _edit_text_safe(
+        await edit_text_safe(
             cq,
             view_text[:4096],
             reply_markup=buttons,
@@ -2578,7 +2509,7 @@ async def progress_btn_cb(client: Client, cq: CallbackQuery):
             except RPCError:
                 pass
         else:
-            await _edit_text_safe(cq, "Closed.")
+            await edit_text_safe(cq, "Closed.")
         await cq.answer()
         return
 
@@ -2597,7 +2528,7 @@ async def progress_btn_cb(client: Client, cq: CallbackQuery):
             except RPCError:
                 pass
         else:
-            await _edit_text_safe(cq, f"Saved: {progress_info['progress']}")
+            await edit_text_safe(cq, f"Saved: {progress_info['progress']}")
         await cq.answer(f"Saved: {progress_info['progress']}")
         return
 
@@ -2621,7 +2552,7 @@ async def progress_btn_cb(client: Client, cq: CallbackQuery):
     buttons = get_progress_buttons(
         media_type, media_id, pending_prog, limit, display_user_id
     )
-    await _edit_text_safe(cq, updated_text, reply_markup=buttons)
+    await edit_text_safe(cq, updated_text, reply_markup=buttons)
     await cq.answer(f"Pending: {pending_prog}")
 
 

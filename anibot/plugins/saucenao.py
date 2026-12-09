@@ -10,8 +10,6 @@ from pyrogram import Client
 from pyrogram.errors import (
     MessageNotModified,
     RPCError,
-    WebpageCurlFailed,
-    WebpageMediaEmpty,
 )
 from pyrogram.types import (
     CallbackQuery,
@@ -33,6 +31,7 @@ from ..utils.helper import (
     on_command,
     rand_key,
 )
+from ..utils.tg import URL_MEDIA_ERRORS
 
 SAUCENAO_URL = "https://saucenao.com/search.php"
 SAUCE_CACHE: BoundedDict = BoundedDict(maxsize=300)
@@ -203,7 +202,7 @@ async def sauce_cmd(client: Client, message: Message):
         try:
             await message.reply_photo(thumb, caption=caption, reply_markup=markup)
             return
-        except (WebpageMediaEmpty, WebpageCurlFailed):
+        except URL_MEDIA_ERRORS:
             pass
     await message.reply_text(
         caption,
@@ -247,7 +246,7 @@ async def sauce_cb(client: Client, cq: CallbackQuery):
                         InputMediaPhoto(thumb, caption=caption),
                         reply_markup=markup,
                     )
-                except (WebpageMediaEmpty, WebpageCurlFailed):
+                except URL_MEDIA_ERRORS:
                     await cq.edit_message_caption(caption, reply_markup=markup)
             else:
                 await cq.edit_message_caption(caption, reply_markup=markup)

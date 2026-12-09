@@ -11,16 +11,15 @@ from urllib.parse import urlparse
 import aiohttp
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from bs4 import BeautifulSoup
-from pyrogram.errors import FloodWait, WebpageCurlFailed, WebpageMediaEmpty
+from pyrogram.errors import FloodWait
 from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from .. import anibot, get_session
 from ..utils.db import get_collection
 from ..utils.helper import clog
+from ..utils.tg import failed_pic, send_photo_or_fallback
 
 logger = logging.getLogger(__name__)
-
-failed_pic = "https://telegra.ph/file/09733b49f3a9d5b147d21.png"
 
 LIVECHART_EPISODES_URL = "https://www.livechart.me/feeds/episodes"
 CRUNCHYROLL_RSS_URL = "https://cr-news-api-service.prd.crunchyrollsvc.com/v1/en-US/rss"
@@ -297,22 +296,15 @@ async def _send_photo_with_fallback(
     """Send a photo (rewinding BytesIO per recipient) with fallback to failed_pic."""
     if isinstance(photo_source, BytesIO):
         photo_source.seek(0)
-    try:
-        await anibot.send_photo(
-            chat_id,
-            photo_source,
-            caption=caption,
-            reply_markup=markup,
-            message_thread_id=thread_id,
-        )
-    except (WebpageMediaEmpty, WebpageCurlFailed):
-        await anibot.send_photo(
-            chat_id,
-            failed_pic,
-            caption=caption,
-            reply_markup=markup,
-            message_thread_id=thread_id,
-        )
+    used_fallback = await send_photo_or_fallback(
+        anibot,
+        chat_id,
+        photo_source,
+        caption=caption,
+        reply_markup=markup,
+        message_thread_id=thread_id,
+    )
+    if used_fallback:
         await clog("ANIBOT", image_url, link_log_tag)
 
 

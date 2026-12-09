@@ -7,8 +7,8 @@ from typing import Any
 
 from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
+from ..tg import page_nav_row
 from ._core import (
-    _build_page_nav_row,
     _extract_error_message,
     _pick_title,
     _query_anilist,
@@ -138,11 +138,11 @@ async def get_user_favourites(
     target_user = user if display_user is None else display_user
     has_next = bool((fav_data.get("pageInfo") or {}).get("hasNextPage"))
     button_rows: list[list[InlineKeyboardButton]] = []
-    nav_row = _build_page_nav_row(
+    nav_row = page_nav_row(
         page_num,
         has_next,
-        prev_callback=f"myfavqry_{req}_{anilist_user_id}_{page_num - 1}_{show_back}_{target_user}",
-        next_callback=f"myfavqry_{req}_{anilist_user_id}_{page_num + 1}_{show_back}_{target_user}",
+        f"myfavqry_{req}_{anilist_user_id}_{page_num - 1}_{show_back}_{target_user}",
+        f"myfavqry_{req}_{anilist_user_id}_{page_num + 1}_{show_back}_{target_user}",
     )
     if nav_row:
         button_rows.append(nav_row)

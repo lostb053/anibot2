@@ -8,6 +8,7 @@ from typing import Any
 from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from ..helper import is_sfw_chat
+from ..tg import page_nav_row
 from ._core import (
     _FALLBACK_IMAGE_URL,
     _NOT_FOUND,
@@ -15,7 +16,6 @@ from ._core import (
     STUDIO_DB,
     _bot_or_anilist_url,
     _bot_username,
-    _build_page_nav_row,
     _clean_description,
     _extract_error_message,
     _fetch_tag_catalog,
@@ -96,11 +96,11 @@ async def get_studios(
         )
 
     has_next = bool((page_data.get("pageInfo") or {}).get("hasNextPage"))
-    nav_row = _build_page_nav_row(
+    nav_row = page_nav_row(
         page_num,
         has_next,
-        prev_callback=f"pgstudio_{page_num - 1}_{query}_{auth}_{target_user}",
-        next_callback=f"pgstudio_{page_num + 1}_{query}_{auth}_{target_user}",
+        f"pgstudio_{page_num - 1}_{query}_{auth}_{target_user}",
+        f"pgstudio_{page_num + 1}_{query}_{auth}_{target_user}",
     )
     if nav_row:
         button_rows.append(nav_row)
@@ -144,11 +144,11 @@ async def get_studio_animes(
     target_user = display_user if display_user else user
     has_next = bool((media_conn.get("pageInfo") or {}).get("hasNextPage"))
     button_rows: list[list[InlineKeyboardButton]] = []
-    nav_row = _build_page_nav_row(
+    nav_row = page_nav_row(
         page_num,
         has_next,
-        prev_callback=f"stuani_{page_num - 1}_{studio_id}_{studio_page}_{query}_{auth}_{target_user}",
-        next_callback=f"stuani_{page_num + 1}_{studio_id}_{studio_page}_{query}_{auth}_{target_user}",
+        f"stuani_{page_num - 1}_{studio_id}_{studio_page}_{query}_{auth}_{target_user}",
+        f"stuani_{page_num + 1}_{studio_id}_{studio_page}_{query}_{auth}_{target_user}",
     )
     if nav_row:
         button_rows.append(nav_row)
@@ -250,11 +250,11 @@ async def get_top_animes(
     )
 
     has_next = bool(page_info.get("hasNextPage"))
-    nav_row = _build_page_nav_row(
+    nav_row = page_nav_row(
         page_num,
         has_next,
-        prev_callback=f"topanimu_{genre_or_tag}_{page_num - 1}_{user}",
-        next_callback=f"topanimu_{genre_or_tag}_{page_num + 1}_{user}",
+        f"topanimu_{genre_or_tag}_{page_num - 1}_{user}",
+        f"topanimu_{genre_or_tag}_{page_num + 1}_{user}",
     )
     markup = InlineKeyboardMarkup([nav_row]) if nav_row else None
     return [message_text, is_nsfw], markup

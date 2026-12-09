@@ -11,7 +11,6 @@ from typing import Any
 
 import aiohttp
 from bs4 import BeautifulSoup
-from pyrogram.types import InlineKeyboardButton
 
 from ... import BOT_NAME, get_session
 from ..db import get_collection
@@ -343,20 +342,6 @@ def _clean_description(
 
     return plain, False
 
-
-def _build_page_nav_row(
-    current_page: int,
-    has_next_page: bool,
-    prev_callback: str,
-    next_callback: str,
-) -> list[InlineKeyboardButton]:
-    """Build a standard [Prev, Next] inline keyboard row."""
-    nav_row: list[InlineKeyboardButton] = []
-    if current_page > 1:
-        nav_row.append(InlineKeyboardButton("Prev", callback_data=prev_callback))
-    if has_next_page:
-        nav_row.append(InlineKeyboardButton("Next", callback_data=next_callback))
-    return nav_row
 
 
 def _split_tags(tag_entries: Any) -> tuple[list[str], list[str], set[str]]:

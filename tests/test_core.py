@@ -1298,7 +1298,7 @@ class TestTraceMoeFrames(unittest.TestCase):
                 cq = SimpleNamespace(
                     data="tracech_0_0_key_42",
                     message=SimpleNamespace(chat=SimpleNamespace(id=chat_id)),
-                    edit_message_media=mock.AsyncMock(side_effect=[tm.WebpageCurlFailed(), None]),
+                    edit_message_media=mock.AsyncMock(side_effect=[sys.modules["pyrogram.errors"].WebpageCurlFailed(), None]),
                     answer=mock.AsyncMock(),
                 )
                 group = {"_id": chat_id} if filtered else None
@@ -1527,7 +1527,7 @@ class TestResourceUse(unittest.TestCase):
                 mock.patch.object(anilist, "_SETTINGS_TOGGLE_COLLECTIONS", toggles), \
                 mock.patch.object(anilist, "_require_callback_admin", mock.AsyncMock(return_value=True)), \
                 mock.patch.object(anilist, "_build_settings_keyboard", mock.AsyncMock()), \
-                mock.patch.object(anilist, "_edit_markup_safe", mock.AsyncMock()):
+                mock.patch.object(anilist, "edit_markup_safe", mock.AsyncMock()):
             self.assertFalse(await helper.is_sfw_chat(chat_id))
             self.assertFalse(await helper.is_sfw_chat(str(chat_id)))
             self.assertEqual(sfw.find_one.await_count, 1)
@@ -1784,7 +1784,7 @@ class TestHandlerShortcuts(unittest.TestCase):
         message = SimpleNamespace(
             text="/userHanabiBot", caption=None, command=["user"], reply_text=mock.AsyncMock()
         )
-        with mock.patch.object(anilist, "_reply_ephemeral", mock.AsyncMock()) as usage, \
+        with mock.patch.object(anilist, "reply_temp", mock.AsyncMock()) as usage, \
                 mock.patch.object(anilist, "resolve_users", mock.AsyncMock()) as resolve:
             _drive(anilist.flex_cmd.__wrapped__(None, message))
         usage.assert_awaited_once()
@@ -1803,6 +1803,47 @@ class TestHandlerShortcuts(unittest.TestCase):
             if "is_cmd_disabled(" in path.read_text(encoding="utf-8")
         ]
         self.assertEqual(offenders, [])
+
+
+class TestTelegramHelpers(unittest.TestCase):
+    """Shared send/edit wrappers and keyboard rows in `anibot.utils.tg`."""
+
+    def setUp(self):
+        from anibot.utils import tg
+
+        self.tg = tg
+
+    def test_nav_row_skips_missing_sides_and_keeps_order(self):
+        self.assertEqual(self.tg.nav_row(None, None), [])
+        row = self.tg.nav_row("p", "n", prev_label="Back")
+        self.assertEqual([(b.text, b.callback_data) for b in row], [("Back", "p"), ("Next", "n")])
+        self.assertEqual([b.text for b in self.tg.nav_row(None, "n")], ["Next"])
+
+    def test_tab_label_marks_only_the_active_tab(self):
+        self.assertEqual(self.tg.tab_label("Media", True), "• Media •")
+        self.assertEqual(self.tg.tab_label("Media", False), "Media")
+
+    def test_edit_text_safe_ignores_unchanged_message(self):
+        cq = SimpleNamespace(edit_message_text=mock.AsyncMock(side_effect=self.tg.MessageNotModified()))
+        _drive(self.tg.edit_text_safe(cq, "same", reply_markup=[]))
+        cq.edit_message_text.assert_awaited_once_with("same", reply_markup=None)
+
+    def test_reply_temp_deletes_its_reply(self):
+        sent = SimpleNamespace(delete=mock.AsyncMock())
+        message = SimpleNamespace(reply_text=mock.AsyncMock(return_value=sent))
+        with mock.patch.object(self.tg.asyncio, "sleep", mock.AsyncMock()) as sleep:
+            _drive(self.tg.reply_temp(message, "bye", delay=3))
+        sleep.assert_awaited_once_with(3)
+        sent.delete.assert_awaited_once()
+
+    def test_send_photo_or_fallback_reports_the_placeholder(self):
+        client = SimpleNamespace(send_photo=mock.AsyncMock())
+        self.assertFalse(_drive(self.tg.send_photo_or_fallback(client, 1, "ok.jpg", caption="c")))
+        client.send_photo = mock.AsyncMock(side_effect=[self.tg.WebpageCurlFailed(), None])
+        self.assertTrue(_drive(self.tg.send_photo_or_fallback(client, 1, "bad.jpg", caption="c")))
+        client.send_photo.assert_awaited_with(1, self.tg.failed_pic, caption="c")
+        client.send_photo = mock.AsyncMock(side_effect=[self.tg.MediaEmpty(), None])
+        self.assertTrue(_drive(self.tg.send_photo_or_fallback(client, 1, "empty.jpg")))
 
 
 class TestSauceNaoFormatting(unittest.TestCase):
@@ -1870,6 +1911,28 @@ class TestSauceNaoFormatting(unittest.TestCase):
 # anibot/utils/data_parser.py (pure helpers)
 # ---------------------------------------------------------------------------
 
+
+    def test_paging_a_photo_card_always_replaces_the_picture(self):
+        # Result 1 has no thumbnail; result 0's picture must not stay above its caption.
+        from anibot.plugins import saucenao
+
+        for side_effect, expected in ((None, ["failed"]), ([saucenao.URL_MEDIA_ERRORS[2](), None], ["thumb", "failed"])):
+            index = 1 if side_effect is None else 0
+            cq = SimpleNamespace(
+                data=f"sauce_{index}_abc_42",
+                message=SimpleNamespace(photo=object()),
+                edit_message_media=mock.AsyncMock(side_effect=side_effect),
+                edit_message_caption=mock.AsyncMock(),
+                answer=mock.AsyncMock(),
+            )
+            with self.subTest(index=index), \
+                    mock.patch.dict(saucenao.SAUCE_CACHE, {"abc": self.PAYLOAD}):
+                _drive(saucenao.sauce_cb.__wrapped__(None, cq))
+                sent = [call.args[0].media for call in cq.edit_message_media.await_args_list]
+                self.assertEqual(
+                    ["failed" if url == saucenao.failed_pic else "thumb" for url in sent], expected
+                )
+                cq.edit_message_caption.assert_not_awaited()
 
 class TestDataParserHelpers(unittest.TestCase):
     def setUp(self):
@@ -1958,9 +2021,11 @@ class TestDataParserHelpers(unittest.TestCase):
         self.assertEqual(compact, "[JP]**Rom** (`ネイティブ`)")
 
     def test_page_nav_row(self):
-        self.assertEqual(self.dp._build_page_nav_row(1, False, "p", "n"), [])
-        self.assertEqual([b.text for b in self.dp._build_page_nav_row(1, True, "p", "n")], ["Next"])
-        self.assertEqual([b.text for b in self.dp._build_page_nav_row(3, True, "p", "n")], ["Prev", "Next"])
+        from anibot.utils.tg import page_nav_row
+
+        self.assertEqual(page_nav_row(1, False, "p", "n"), [])
+        self.assertEqual([b.text for b in page_nav_row(1, True, "p", "n")], ["Next"])
+        self.assertEqual([b.text for b in page_nav_row(3, True, "p", "n")], ["Prev", "Next"])
 
     def test_small_formatters(self):
         self.assertEqual(self.dp._format_fuzzy_date({"year": 1990, "month": 5, "day": None}), "1990-5")

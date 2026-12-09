@@ -3107,7 +3107,7 @@ def _git(cwd, *args):
     inherited = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     env = {**inherited, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t",
            "GIT_COMMITTER_EMAIL": "t@t"}
-    subprocess.run(["git", *args], cwd=cwd, env=env, check=True, capture_output=True)
+    return subprocess.run(["git", *args], cwd=cwd, env=env, check=True, capture_output=True, text=True)
 
 
 class TestSelfUpdate(unittest.TestCase):
@@ -3168,7 +3168,7 @@ class TestSelfUpdate(unittest.TestCase):
             repo = Path(tmp)
             Path(repo, "requirements.txt").write_text("natsort\n")
             ok = SimpleNamespace(returncode=0, stdout="", stderr="")
-            with mock.patch.object(self.su.subprocess, "run", return_value=ok) as run:
+            with mock.patch.object(self.su, "run_in_group", return_value=ok) as run:
                 self.assertEqual(self.su.sync_requirements(repo)[0], True)
                 self.assertEqual(run.call_count, 1)
                 self.assertEqual(self.su.sync_requirements(repo), (False, "Requirements unchanged."))
@@ -3179,10 +3179,10 @@ class TestSelfUpdate(unittest.TestCase):
             # A failed install keeps the old stamp, so the next run retries.
             Path(repo, "requirements.txt").write_text("natsort\npsutil\naiohttp\n")
             failed = SimpleNamespace(returncode=1, stdout="", stderr="boom")
-            with mock.patch.object(self.su.subprocess, "run", return_value=failed), \
+            with mock.patch.object(self.su, "run_in_group", return_value=failed), \
                     self.assertRaises(self.su.UpdateError):
                 self.su.sync_requirements(repo)
-            with mock.patch.object(self.su.subprocess, "run", return_value=ok):
+            with mock.patch.object(self.su, "run_in_group", return_value=ok):
                 self.assertTrue(self.su.sync_requirements(repo)[0])
 
     def _shallow_setup(self, tmp):
@@ -3339,6 +3339,48 @@ class TestSelfUpdate(unittest.TestCase):
             updater.rollback()
             self.assertEqual(Path(app, "f.txt").read_text(), "image")
 
+    def test_baseline_without_its_ref_still_counts_as_ours(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src, app = self._shallow_setup(tmp)
+            Path(app, "anibot").mkdir()
+            Path(app, "anibot", "kept.py").write_text("image code")
+            updater = self.su.Updater(app, "", f"file://{src}", "main")
+            updater._prepare_repo()
+            updater._commit_baseline()
+            # Simulate a crash before the deployed ref was written.
+            for ref in _git(app, "for-each-ref", "--format=%(refname)", "refs/anibot").stdout.split():
+                _git(app, "update-ref", "-d", ref)
+            self.assertTrue(self.su.Updater(app, "", "", "main").pull()[0])
+            self.assertEqual(Path(app, "anibot", "kept.py").read_text(), "one")
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "reads /proc")
+    def test_timeout_kills_the_whole_process_group(self):
+        import tempfile
+        import time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pid_file = Path(tmp, "child.pid")
+            code = (
+                "import subprocess, sys, time;"
+                "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']);"
+                f"open({str(pid_file)!r}, 'w').write(str(p.pid));"
+                "time.sleep(60)"
+            )
+            with self.assertRaises(self.su.subprocess.TimeoutExpired):
+                self.su.run_in_group([sys.executable, "-c", code], Path(tmp), 2)
+            child = int(pid_file.read_text())
+            for _ in range(50):
+                try:  # gone, or a zombie waiting for init to reap it
+                    if "\tZ" in Path(f"/proc/{child}/status").read_text().split("State:")[1][:4]:
+                        break
+                except (OSError, IndexError):
+                    break
+                time.sleep(0.1)
+            else:
+                self.fail("pip's child process survived the timeout")
+
     def test_env_overrides_stored_settings(self):
         stored = {"token": "db-token", "repo": "a/db", "branch": "dev"}
         with mock.patch.dict(os.environ, {"GIT_TOKEN": "", "GIT_REPO": "", "GIT_BRANCH": ""}):
@@ -3405,6 +3447,30 @@ class TestGenerateSession(unittest.TestCase):
         msg.reply_text = mock.AsyncMock()
         msg.delete = mock.AsyncMock()
         return msg
+
+    def test_failed_answer_of_a_replaced_login_spares_the_new_one(self):
+        from pyrogram.errors import RPCError
+
+        old_client, new_client = mock.AsyncMock(), mock.AsyncMock()
+        old = self.session.LoginState(client=old_client)
+        new = self.session.LoginState(client=new_client)
+        self.session._LOGINS[12345] = old
+
+        async def flow():
+            msg = self._message("+49 170 1234567")
+
+            async def delete():
+                # A second /generatesession replaces the login while this delete is pending.
+                self.session._LOGINS[12345] = new
+                raise RPCError()
+
+            msg.delete.side_effect = delete
+            await self.session.login_reply(None, msg)
+
+        _drive(flow())
+        self.assertIs(self.session._LOGINS[12345], new)
+        new_client.disconnect.assert_not_awaited()
+        old_client.disconnect.assert_awaited()
 
     def test_code_cleanup(self):
         self.assertEqual(self.session.clean_code("1 2 3 4 5"), "12345")

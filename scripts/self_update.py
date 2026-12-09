@@ -19,6 +19,7 @@ import base64
 import hashlib
 import os
 import re
+import signal
 import subprocess  # nosec B404 - runs git and pip with fixed argument lists
 import sys
 from pathlib import Path
@@ -31,6 +32,8 @@ CONFIG_COLLECTION = "BOT_CONFIG"
 GIT_DOC_ID = "git"
 REQ_STAMP_NAME = ".anibot-requirements.sha256"
 # Every commit this script checks out gets a ref under here, so it is never mistaken for local work.
+BASELINE_EMAIL = "anibot@localhost"
+BASELINE_SUBJECT = "Code from the Docker image"
 DEPLOYED_REFS = "refs/anibot/deployed"
 _GIT_TIMEOUT = 120
 _GIT_LOCATION_VARS = frozenset(
@@ -173,11 +176,16 @@ class Updater:
             raise UpdateError(f"{self.branch!r} is not a valid branch name.")
 
     def _is_known_remote_commit(self, commit: str) -> bool:
-        """True when `commit` is exactly a commit we fetched before (no local commits on top)."""
+        """True when `commit` is exactly a commit we fetched before, or our own image baseline."""
         result = self.git(
             "for-each-ref", "--points-at", commit, "--format=%(refname)", "refs/remotes/origin", DEPLOYED_REFS, check=False
         )
-        return bool(result.stdout.strip())
+        return bool(result.stdout.strip()) or self._is_baseline(commit)
+
+    def _is_baseline(self, commit: str) -> bool:
+        """The root commit _commit_baseline makes, even if a crash kept its ref from being written."""
+        info = self.git("log", "-1", "--format=%ae%x00%P%x00%s", commit, check=False).stdout.strip()
+        return info == f"{BASELINE_EMAIL}\x00\x00{BASELINE_SUBJECT}"
 
     def _guard_dirty(self) -> None:
         dirty = self.git("status", "--porcelain", "--untracked-files=no").stdout.strip()
@@ -202,8 +210,8 @@ class Updater:
         """
         self.git("add", "-A")
         self.git(
-            "-c", "user.name=anibot", "-c", "user.email=anibot@localhost",
-            "commit", "-q", "--no-verify", "--allow-empty", "-m", "Code from the Docker image",
+            "-c", "user.name=anibot", "-c", f"user.email={BASELINE_EMAIL}",
+            "commit", "-q", "--no-verify", "--allow-empty", "-m", BASELINE_SUBJECT,
         )
         baseline = self._head()
         self.git("update-ref", f"{DEPLOYED_REFS}/{baseline}", baseline)
@@ -255,6 +263,23 @@ def requirements_hash(repo_dir: Path) -> str:
     return hashlib.sha256(req.read_bytes()).hexdigest() if req.exists() else ""
 
 
+def run_in_group(cmd: list[str], cwd: Path, timeout: float) -> subprocess.CompletedProcess:
+    """Run cmd in its own process group; on timeout kill the whole group (pip's build workers too)."""
+    proc = subprocess.Popen(  # nosec B603 # nosemgrep - fixed argument list, no shell
+        cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True
+    )
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.communicate()
+        raise
+    return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
+
+
 def sync_requirements(repo_dir: Path, force: bool = False) -> tuple[bool, str]:
     """pip install requirements.txt when its hash differs from the last install, or when forced."""
     current = requirements_hash(repo_dir)
@@ -268,13 +293,10 @@ def sync_requirements(repo_dir: Path, force: bool = False) -> tuple[bool, str]:
     if previous == current and not force:
         return False, "Requirements unchanged."
     try:
-        result = subprocess.run(  # nosec B603 # nosemgrep - this interpreter's pip, no shell
+        result = run_in_group(
             [sys.executable, "-m", "pip", "install", "--no-cache-dir", "-q", "-r", "requirements.txt"],
-            cwd=repo_dir,
-            capture_output=True,
-            text=True,
-            timeout=_PIP_TIMEOUT,
-            check=False,
+            repo_dir,
+            _PIP_TIMEOUT,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise UpdateError(f"pip install failed: {type(exc).__name__}") from None

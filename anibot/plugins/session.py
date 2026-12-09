@@ -93,9 +93,16 @@ def _make_login_client() -> Client:
     )
 
 
-async def _end_login(user_id: int) -> None:
-    """Forget the login and disconnect its temporary client."""
-    state = _LOGINS.pop(user_id, None)
+async def _end_login(user_id: int, expected: LoginState | None = None) -> None:
+    """Forget the login and disconnect its temporary client.
+
+    With `expected`, only that login is ended: a newer /generatesession that replaced it
+    in the meantime stays untouched.
+    """
+    if expected is not None and _LOGINS.get(user_id) is not expected:
+        state = expected
+    else:
+        state = _LOGINS.pop(user_id, None)
     if state is None:
         return
     if state.expiry_task is not None and state.expiry_task is not asyncio.current_task():
@@ -145,7 +152,9 @@ async def generatesession_cmd(client: Client, message: Message):
         return
     if arg == "clear":
         await unset_config(USER_SESSION_DOC_ID)
-        await message.reply_text("Stored session removed. Restarting; the bot now uses USER_SESSION from .env, if set.")
+        # The restart is what drops the old client, so a failed reply must not skip it.
+        with suppress(RPCError):
+            await message.reply_text("Stored session removed. Restarting; the bot now uses USER_SESSION from .env, if set.")
         await _restart()
         return
     # One start at a time, so two quick /generatesession calls can't leave an orphaned client.
@@ -176,7 +185,7 @@ async def _handle_phone(message: Message, state: LoginState, text: str) -> None:
         await message.reply_text("Telegram says that phone number is invalid. Try again, or /cancel.")
         return
     except PhoneNumberBanned:
-        await _end_login(message.from_user.id)
+        await _end_login(message.from_user.id, state)
         await message.reply_text("Telegram says that number is banned. Login stopped.")
         return
     state.phone = phone
@@ -201,14 +210,14 @@ async def _handle_code(message: Message, state: LoginState, text: str) -> bool:
         await message.reply_text("That code is wrong. Send it again with spaces, or /cancel.")
         return False
     except PhoneCodeExpired:
-        await _end_login(message.from_user.id)
+        await _end_login(message.from_user.id, state)
         await message.reply_text(
             "That code expired. If you sent it without spaces, Telegram cancelled it. "
             "Send /generatesession to get a new one."
         )
         return False
     if result is False or not hasattr(result, "id"):
-        await _end_login(message.from_user.id)
+        await _end_login(message.from_user.id, state)
         await message.reply_text("That number has no Telegram account. Login stopped.")
         return False
     return True
@@ -235,7 +244,7 @@ async def _save_session(message: Message, state: LoginState) -> None:
     session_string = await state.client.export_session_string()
     account = f"@{me.username}" if getattr(me, "username", None) else f"id {me.id}"
     await set_config(USER_SESSION_DOC_ID, session=session_string, account=account, user_id=me.id)
-    await _end_login(message.from_user.id)
+    await _end_login(message.from_user.id, state)
     logger.info("Stored a new user session from /generatesession.")
     await message.reply_text(
         f"Logged in as {account} and saved the session. Restarting now to start using it...\n"
@@ -267,7 +276,7 @@ async def login_reply(client: Client, message: Message):
             await message.reply_text("Too late to cancel: the session is already being saved.")
             message.stop_propagation()
             return
-        await _end_login(user_id)
+        await _end_login(user_id, state)
         await message.reply_text("Session login cancelled.")
         message.stop_propagation()
         return
@@ -277,7 +286,7 @@ async def login_reply(client: Client, message: Message):
     try:
         await message.delete()
     except Exception:
-        await _end_login(user_id)
+        await _end_login(user_id, state)
         await message.reply_text(
             "I could not delete your last message, so I stopped the login. Delete it yourself, "
             "and if it was the password, consider changing it."
@@ -294,14 +303,14 @@ async def login_reply(client: Client, message: Message):
         elif state.step == STEP_2FA and await _handle_password(message, state, message.text or ""):
             await _save_session(message, state)
     except FloodWait as exc:
-        await _end_login(user_id)
+        await _end_login(user_id, state)
         await message.reply_text(f"Telegram asks to wait {exc.value} seconds before trying again. Login stopped.")
     except RPCError as exc:
-        await _end_login(user_id)
+        await _end_login(user_id, state)
         await message.reply_text(f"Login failed: {type(exc).__name__}. Send /generatesession to try again.")
     except Exception as exc:
         # Network or database trouble: never log the message text, only the error type.
         logger.warning("Session login failed: %s", type(exc).__name__)
-        await _end_login(user_id)
+        await _end_login(user_id, state)
         await message.reply_text("Login failed. Send /generatesession to try again.")
     message.stop_propagation()

@@ -1976,36 +1976,19 @@ def _parse_info_callback(data: str) -> dict[str, Any]:
     }
 
 
-@anibot.on_callback_query(filters.regex(pattern=r"^(desc|ls|char)_(.*)"))
-@check_user
-async def additional_info_btn(client: Client, cq: CallbackQuery):
-    """Display Description, Related Series list, or paginated Characters list."""
-    cb = _parse_info_callback(cq.data or "")
-    action, media_id, category = cb["action"], cb["media_id"], cb["category"]
+def _info_request_error(cq: CallbackQuery, action: str, category: str) -> str | None:
+    """Return an alert for an extra-info request this handler can't serve, else None."""
     if category != "ANI" and (category != "CHAR" or action != "desc"):
-        await cq.answer("Invalid detail request.", show_alert=True)
-        return
+        return "Invalid detail request."
     if category == "ANI" and (cq.message is None or cq.message.chat is None):
-        await cq.answer("Open these details from the original anime message.", show_alert=True)
-        return
-    auth_flag, char_page, user_id = cb["auth_flag"], cb["char_page"], cb["user_id"]
-    # Re-appended to every Prev/Next/Back button so the search list survives the round trip.
-    list_context = (
-        f"_{cb['list_query']}_{cb['list_page']}" if cb["list_query"] is not None else ""
-    )
-    if cb["list_query"] is not None:
-        await _ensure_cached_query("ANIME" if category == "ANI" else "CHARACTER", cb["list_query"])
+        return "Open these details from the original anime message."
+    return None
 
-    sfw = category == "ANI" and await _is_sfw_group(cq.message.chat.id)
-    info_data = await get_additional_info(media_id, category, action, page=char_page, sfw=sfw)
-    if info_data is None:
-        await cq.answer("These details are unavailable with the group's 18+ filter on.", show_alert=True)
-        return
-    photo_url, result_text = info_data[0], info_data[1]
-    if not result_text:
-        await cq.answer(_INFO_EMPTY_NOTICES.get(action, _INFO_EMPTY_NOTICES["char"]), show_alert=True)
-        return
 
+def _fit_info_text(
+    result_text: str, category: str, media_id: str, action: str
+) -> tuple[str, list[list[InlineKeyboardButton]]]:
+    """Hide spoilers and trim to caption size, adding the matching "open in PM" button."""
     buttons: list[list[InlineKeyboardButton]] = []
     has_spoiler = False
     bot_username = _bot_username()
@@ -2034,33 +2017,74 @@ async def additional_info_btn(client: Client, cq: CallbackQuery):
                     )
                 ]
             )
+    return result_text, buttons
 
+
+def _char_page_nav(
+    page_info: dict, cb: dict[str, Any], list_context: str
+) -> tuple[list[InlineKeyboardButton], str]:
+    """Build Prev/Next buttons for the cast list and its "Total Characters" footer."""
+    char_page, last_page = cb["char_page"], int(page_info.get("lastPage") or 1)
+    nav_row: list[InlineKeyboardButton] = []
+    if last_page > 1:
+        page_cb_prefix = (
+            f"{cb['action']}_{cb['media_id']}_{cb['category']}{list_context}_{cb['auth_flag']}"
+        )
+        if char_page > 1:
+            nav_row.append(
+                InlineKeyboardButton(text="Prev", callback_data=f"{page_cb_prefix}_{char_page - 1}_{cb['user_id']}")
+            )
+        if char_page < last_page:
+            nav_row.append(
+                InlineKeyboardButton(text="Next", callback_data=f"{page_cb_prefix}_{char_page + 1}_{cb['user_id']}")
+            )
+    return nav_row, f"\n\nTotal Characters: {page_info['total']}"
+
+
+def _info_back_callback(cb: dict[str, Any], list_context: str) -> str:
+    """Back returns to the media card, or to the search list it was opened from."""
+    if cb["list_query"] is None:
+        return f"btn_{cb['media_id']}_{cb['auth_flag']}_{cb['user_id']}"
+    list_media = "ANIME" if cb["category"] == "ANI" else "CHARACTER"
+    return f"page_{list_media}{list_context}_{cb['auth_flag']}_{cb['user_id']}"
+
+
+@anibot.on_callback_query(filters.regex(pattern=r"^(desc|ls|char)_(.*)"))
+@check_user
+async def additional_info_btn(client: Client, cq: CallbackQuery):
+    """Display Description, Related Series list, or paginated Characters list."""
+    cb = _parse_info_callback(cq.data or "")
+    action, media_id, category = cb["action"], cb["media_id"], cb["category"]
+    error = _info_request_error(cq, action, category)
+    if error:
+        await cq.answer(error, show_alert=True)
+        return
+    # Re-appended to every Prev/Next/Back button so the search list survives the round trip.
+    list_context = (
+        f"_{cb['list_query']}_{cb['list_page']}" if cb["list_query"] is not None else ""
+    )
+    if cb["list_query"] is not None:
+        await _ensure_cached_query("ANIME" if category == "ANI" else "CHARACTER", cb["list_query"])
+
+    sfw = category == "ANI" and await _is_sfw_group(cq.message.chat.id)
+    info_data = await get_additional_info(media_id, category, action, page=cb["char_page"], sfw=sfw)
+    if info_data is None:
+        await cq.answer("These details are unavailable with the group's 18+ filter on.", show_alert=True)
+        return
+    photo_url, result_text = info_data[0], info_data[1]
+    if not result_text:
+        await cq.answer(_INFO_EMPTY_NOTICES.get(action, _INFO_EMPTY_NOTICES["char"]), show_alert=True)
+        return
+
+    result_text, buttons = _fit_info_text(result_text, category, media_id, action)
     footer = ""
     if action == "char":
-        page_info = info_data[2]
-        last_page = int(page_info.get("lastPage") or 1)
-        if last_page > 1:
-            page_cb_prefix = f"{action}_{media_id}_{category}{list_context}_{auth_flag}"
-            nav_row: list[InlineKeyboardButton] = []
-            if char_page > 1:
-                nav_row.append(
-                    InlineKeyboardButton(text="Prev", callback_data=f"{page_cb_prefix}_{char_page - 1}_{user_id}")
-                )
-            if char_page < last_page:
-                nav_row.append(
-                    InlineKeyboardButton(text="Next", callback_data=f"{page_cb_prefix}_{char_page + 1}_{user_id}")
-                )
-            if nav_row:
-                buttons.append(nav_row)
-        footer = f"\n\nTotal Characters: {page_info['total']}"
+        nav_row, footer = _char_page_nav(info_data[2], cb, list_context)
+        if nav_row:
+            buttons.append(nav_row)
 
     caption = f"<b>{_INFO_HEADINGS.get(action, _INFO_HEADINGS['char'])}</b>:\n\n{result_text}{footer}"
-    if cb["list_query"] is None:
-        back_cb = f"btn_{media_id}_{auth_flag}_{user_id}"
-    else:
-        list_media = "ANIME" if category == "ANI" else "CHARACTER"
-        back_cb = f"page_{list_media}{list_context}_{auth_flag}_{user_id}"
-    buttons.append([InlineKeyboardButton(text="Back", callback_data=back_cb)])
+    buttons.append([InlineKeyboardButton(text="Back", callback_data=_info_back_callback(cb, list_context))])
     await _edit_media_safe(
         cq, photo_url, caption, reply_markup=InlineKeyboardMarkup(buttons)
     )
@@ -3054,6 +3078,47 @@ def _media_status_lines(item: dict, media_type: str, media_id: Any, fmt: str, st
     return lines
 
 
+def _inline_link_row(
+    deep_link: str | None, deep_label: str, site_url: str | None
+) -> list[InlineKeyboardButton]:
+    """Buttons for an inline card: an optional bot deep link, then the AniList page."""
+    btn_row: list[InlineKeyboardButton] = []
+    if deep_link:
+        btn_row.append(InlineKeyboardButton(deep_label, url=deep_link))
+    if site_url:
+        btn_row.append(InlineKeyboardButton("Official Site", url=site_url))
+    return btn_row
+
+
+def _media_deep_link(bot_handle: str, media_id, media_type: str) -> str | None:
+    """Anime has its own /start handler; manga opens via the shared description deep link."""
+    if not (bot_handle and media_id):
+        return None
+    if media_type == "ANIME":
+        return f"https://t.me/{bot_handle}?start=anime_{media_id}"
+    return f"https://t.me/{bot_handle}?start=des_ANI_{media_id}_desc"
+
+
+def _alt_title_lines(romaji: str, english: str | None, native: str | None) -> list[str]:
+    """English (if it differs) and native titles under an inline card heading."""
+    lines: list[str] = []
+    if english and english != romaji:
+        lines.append(f"<i>{html.escape(english)}</i>")
+    if native:
+        lines.append(f"<code>{html.escape(native)}</code>")
+    return lines
+
+
+def _featured_sfw_titles(char_item: dict) -> list[str]:
+    """Up to three non-adult titles a character appears in, English first."""
+    titles = []
+    for node in ((char_item.get("media") or {}).get("nodes")) or []:
+        if node and not node.get("isAdult"):
+            title = node.get("title") or {}
+            titles.append(title.get("english") or title.get("romaji"))
+    return [title for title in titles if title][:3]
+
+
 def _media_inline_article(item: dict, media_type: str, bot_handle: str) -> InlineQueryResultArticle:
     """Build one inline result card for an anime or manga search hit."""
     media_id = item.get("id")
@@ -3071,10 +3136,7 @@ def _media_inline_article(item: dict, media_type: str, bot_handle: str) -> Inlin
     thumb_url = (item.get("coverImage") or {}).get("large") or banner_url
 
     lines = [_inline_heading(banner_url, f"{flag} {romaji}")]
-    if english and english != romaji:
-        lines.append(f"<i>{html.escape(english)}</i>")
-    if native:
-        lines.append(f"<code>{html.escape(native)}</code>")
+    lines.extend(_alt_title_lines(romaji, english, native))
     lines.append("")
     lines.extend(_media_status_lines(item, media_type, media_id, fmt, status, score))
     if genres:
@@ -3082,18 +3144,9 @@ def _media_inline_article(item: dict, media_type: str, bot_handle: str) -> Inlin
     if synopsis:
         lines.append(f"\n<i>{synopsis}</i>")
 
-    btn_row: list[InlineKeyboardButton] = []
-    if bot_handle and media_id:
-        # Anime has its own /start handler; manga opens via the shared description deep link.
-        deep_target = (
-            f"https://t.me/{bot_handle}?start=anime_{media_id}"
-            if media_type == "ANIME"
-            else f"https://t.me/{bot_handle}?start=des_ANI_{media_id}_desc"
-        )
-        btn_row.append(InlineKeyboardButton("View in Bot", url=deep_target))
-    if item.get("siteUrl"):
-        btn_row.append(InlineKeyboardButton("Official Site", url=item["siteUrl"]))
-
+    btn_row = _inline_link_row(
+        _media_deep_link(bot_handle, media_id, media_type), "View in Bot", item.get("siteUrl")
+    )
     return _make_inline_article(
         article_id=f"{media_type.lower()}_{media_id}",
         title=english or romaji,
@@ -3133,12 +3186,7 @@ def _character_inline_article(char_item: dict, bot_handle: str) -> InlineQueryRe
     native_name = names.get("native")
     image_url = (char_item.get("image") or {}).get("large")
     bio = _clean_inline_text(char_item.get("description"), max_length=400)
-    featured = [
-        (node.get("title") or {}).get("english") or (node.get("title") or {}).get("romaji")
-        for node in ((char_item.get("media") or {}).get("nodes")) or []
-        if node and not node.get("isAdult")
-    ]
-    featured = [title for title in featured if title][:3]
+    featured = _featured_sfw_titles(char_item)
 
     lines = [_inline_heading(image_url, full_name)]
     if native_name:
@@ -3149,15 +3197,11 @@ def _character_inline_article(char_item: dict, bot_handle: str) -> InlineQueryRe
     if bio:
         lines.append(f"\n<i>{bio}</i>")
 
-    btn_row: list[InlineKeyboardButton] = []
-    if bot_handle and char_id:
-        btn_row.append(
-            InlineKeyboardButton(
-                "Description", url=f"https://t.me/{bot_handle}?start=des_CHAR_{char_id}_desc"
-            )
-        )
-    if char_item.get("siteUrl"):
-        btn_row.append(InlineKeyboardButton("Official Site", url=char_item["siteUrl"]))
+    btn_row = _inline_link_row(
+        f"https://t.me/{bot_handle}?start=des_CHAR_{char_id}_desc" if bot_handle and char_id else None,
+        "Description",
+        char_item.get("siteUrl"),
+    )
 
     return _make_inline_article(
         article_id=f"char_{char_id}",

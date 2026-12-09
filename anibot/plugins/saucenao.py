@@ -48,20 +48,15 @@ def _read_file_bytes(file_path: str) -> bytes:
         return fp.read()
 
 
-def _format_sauce_result(payload: dict, index: int, key: str, user: int):
-    """Format a single SauceNAO result entry into (caption, thumbnail_url, markup)."""
-    results = payload.get("results") or []
-    header = payload.get("header") or {}
-    entry = results[index]
-    res_header = entry.get("header") or {}
-    data = entry.get("data") or {}
-
+def _similarity(res_header: dict) -> float:
     try:
-        similarity = float(res_header.get("similarity", 0))
+        return float(res_header.get("similarity", 0))
     except (TypeError, ValueError):
-        similarity = 0.0
+        return 0.0
 
-    index_name = res_header.get("index_name", "Unknown Source")
+
+def _sauce_title_and_author(data: dict) -> tuple[str, str | None]:
+    """Best available title and author across SauceNAO's per-index field names."""
     title = (
         data.get("title")
         or data.get("source")
@@ -72,6 +67,48 @@ def _format_sauce_result(payload: dict, index: int, key: str, user: int):
     author = data.get("member_name") or data.get("author") or data.get("creator")
     if isinstance(author, list):
         author = ", ".join(str(item) for item in author if item)
+    return title, author
+
+
+def _source_link_rows(ext_urls: list) -> list[list[InlineKeyboardButton]]:
+    """Up to four http(s) source links, two per row."""
+    rows: list[list[InlineKeyboardButton]] = []
+    url_row: list[InlineKeyboardButton] = []
+    for url in ext_urls[:4]:
+        if not isinstance(url, str) or not url.startswith(("http://", "https://")):
+            continue
+        url_row.append(InlineKeyboardButton("Source Link", url=url))
+        if len(url_row) == 2:
+            rows.append(url_row)
+            url_row = []
+    if url_row:
+        rows.append(url_row)
+    return rows
+
+
+def _sauce_nav_row(index: int, total: int, key: str, user: int) -> list[InlineKeyboardButton]:
+    nav_row: list[InlineKeyboardButton] = []
+    if index > 0:
+        nav_row.append(
+            InlineKeyboardButton("Prev", callback_data=f"sauce_{index - 1}_{key}_{user}")
+        )
+    if index + 1 < total:
+        nav_row.append(
+            InlineKeyboardButton("Next", callback_data=f"sauce_{index + 1}_{key}_{user}")
+        )
+    return nav_row
+
+
+def _format_sauce_result(payload: dict, index: int, key: str, user: int):
+    """Format a single SauceNAO result entry into (caption, thumbnail_url, markup)."""
+    results = payload.get("results") or []
+    header = payload.get("header") or {}
+    entry = results[index]
+    res_header = entry.get("header") or {}
+    data = entry.get("data") or {}
+    similarity = _similarity(res_header)
+    index_name = res_header.get("index_name", "Unknown Source")
+    title, author = _sauce_title_and_author(data)
 
     lines = []
     if similarity < MIN_SIMILARITY:
@@ -86,28 +123,8 @@ def _format_sauce_result(payload: dict, index: int, key: str, user: int):
         f"Quota: `{header.get('short_remaining', '?')}/30s, {header.get('long_remaining', '?')}/24h`"
     )
 
-    ext_urls = data.get("ext_urls") or []
-    buttons: list[list[InlineKeyboardButton]] = []
-    url_row: list[InlineKeyboardButton] = []
-    for url in ext_urls[:4]:
-        if not isinstance(url, str) or not url.startswith(("http://", "https://")):
-            continue
-        url_row.append(InlineKeyboardButton("Source Link", url=url))
-        if len(url_row) == 2:
-            buttons.append(url_row)
-            url_row = []
-    if url_row:
-        buttons.append(url_row)
-
-    nav_row: list[InlineKeyboardButton] = []
-    if index > 0:
-        nav_row.append(
-            InlineKeyboardButton("Prev", callback_data=f"sauce_{index - 1}_{key}_{user}")
-        )
-    if index + 1 < len(results):
-        nav_row.append(
-            InlineKeyboardButton("Next", callback_data=f"sauce_{index + 1}_{key}_{user}")
-        )
+    buttons = _source_link_rows(data.get("ext_urls") or [])
+    nav_row = _sauce_nav_row(index, len(results), key, user)
     if nav_row:
         buttons.append(nav_row)
 

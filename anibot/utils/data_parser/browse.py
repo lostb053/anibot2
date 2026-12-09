@@ -196,6 +196,26 @@ async def get_airing(
     return [cover_img, caption], [site_url, has_next], meta
 
 
+def _archive_line(idx: int, media: dict[str, Any], bot_username: str | None) -> str:
+    """One numbered archive entry: linked title (trimmed to fit), format, episodes, score."""
+    title = _pick_title(media.get("title"), prefer_english=True)
+    media_format = media.get("format") or "?"
+    episodes = media.get("episodes") if media.get("episodes") is not None else "?"
+    avg_score = media.get("averageScore")
+    score_text = f"{avg_score}%" if avg_score is not None else "N/A"
+    media_id = media.get("id", "")
+    deep_link = (
+        f"https://t.me/{bot_username}?start=anime_{media_id}"
+        if bot_username and media_id
+        else (media.get("siteUrl") or f"https://anilist.co/anime/{media_id}")
+    )
+    suffix = f" — `{media_format}` | `{episodes} eps` | ⭐ `{score_text}`"
+    max_title_len = max(15, 80 - len(f"{idx}. ") - len(suffix))
+    if len(title) > max_title_len:
+        title = title[: max_title_len - 1].rstrip() + "…"
+    return f"{idx}. [{title}]({deep_link}){suffix}"
+
+
 async def get_archive(
     season: str,
     year: int,
@@ -242,21 +262,8 @@ async def get_archive(
         )
     ]
     start_index = 1 + (page_num - 1) * 10
-    for idx, media in enumerate(media_items, start=start_index):
-        title = _pick_title(media.get("title"), prefer_english=True)
-        media_format = media.get("format") or "?"
-        episodes = media.get("episodes") if media.get("episodes") is not None else "?"
-        avg_score = media.get("averageScore")
-        score_text = f"{avg_score}%" if avg_score is not None else "N/A"
-        media_id = media.get("id", "")
-        deep_link = (
-            f"https://t.me/{bot_username}?start=anime_{media_id}"
-            if bot_username and media_id
-            else (media.get("siteUrl") or f"https://anilist.co/anime/{media_id}")
-        )
-        suffix = f" — `{media_format}` | `{episodes} eps` | ⭐ `{score_text}`"
-        max_title_len = max(15, 80 - len(f"{idx}. ") - len(suffix))
-        if len(title) > max_title_len:
-            title = title[: max_title_len - 1].rstrip() + "…"
-        lines.append(f"{idx}. [{title}]({deep_link}){suffix}")
+    lines.extend(
+        _archive_line(idx, media, bot_username)
+        for idx, media in enumerate(media_items, start=start_index)
+    )
     return "\n".join(lines), page_info

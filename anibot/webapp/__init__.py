@@ -301,6 +301,27 @@ async def op_search(body: dict, user_id: int, query: QueryFn, adult: bool = Fals
     }
 
 
+def _drop_adult_tags_and_relations(media: dict) -> None:
+    media["tags"] = [tag for tag in media.get("tags") or [] if not (isinstance(tag, dict) and tag.get("isAdult"))]
+    edges = (media.get("relations") or {}).get("edges") or []
+    media["relations"] = {"edges": [
+        edge for edge in edges
+        if isinstance(edge, dict) and not (edge.get("node") or {}).get("isAdult")
+    ]}
+
+
+def _visible_recommendations(media: dict, adult: bool) -> list[dict]:
+    """Flatten recommendation nodes to their media, hiding 18+ titles unless allowed."""
+    recs = (media.get("recommendations") or {}).get("nodes") or []
+    return [
+        node["mediaRecommendation"]
+        for node in recs
+        if isinstance(node, dict)
+        and isinstance(node.get("mediaRecommendation"), dict)
+        and (adult or not node["mediaRecommendation"].get("isAdult"))
+    ]
+
+
 async def op_media(body: dict, user_id: int, query: QueryFn, adult: bool = False) -> dict:
     media_id = _int(body, "id", 1, 10**9)
     media = _data_or_raise(
@@ -311,20 +332,8 @@ async def op_media(body: dict, user_id: int, query: QueryFn, adult: bool = False
     if media.get("isAdult") and not adult:
         raise ApiError("This title is 18+. Turn on adult content in Settings to see it.", status=403)
     if not adult:
-        media["tags"] = [tag for tag in media.get("tags") or [] if not (isinstance(tag, dict) and tag.get("isAdult"))]
-        edges = (media.get("relations") or {}).get("edges") or []
-        media["relations"] = {"edges": [
-            edge for edge in edges
-            if isinstance(edge, dict) and not (edge.get("node") or {}).get("isAdult")
-        ]}
-    recs = (media.get("recommendations") or {}).get("nodes") or []
-    media["recommendations"] = [
-        node["mediaRecommendation"]
-        for node in recs
-        if isinstance(node, dict)
-        and isinstance(node.get("mediaRecommendation"), dict)
-        and (adult or not node["mediaRecommendation"].get("isAdult"))
-    ]
+        _drop_adult_tags_and_relations(media)
+    media["recommendations"] = _visible_recommendations(media, adult)
     return {"media": media}
 
 

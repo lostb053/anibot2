@@ -404,6 +404,38 @@ def _extract_item_image_url(item) -> str:
     return ""
 
 
+def _first_http_url(*candidates: str) -> str:
+    """Return the first candidate that is an http(s) URL, else ""."""
+    for candidate in candidates:
+        if candidate.startswith(("http://", "https://")):
+            return candidate
+    return ""
+
+
+def _crunchyroll_entry(item, title_tag, link_tag, guid_tag) -> tuple[str, str, str | None] | None:
+    """Return (message body, article URL, image URL or None) for one RSS item, or None to skip it."""
+    if not (title_tag and (link_tag or guid_tag)):
+        return None
+    title_text = title_tag.get_text(strip=True)
+    info_url = _first_http_url(
+        link_tag.get_text(strip=True) if link_tag else "",
+        guid_tag.get_text(strip=True) if guid_tag else "",
+    )
+    if not (title_text and info_url):
+        return None
+    desc_tag = item.find("description")
+    raw_desc = desc_tag.get_text(strip=True) if desc_tag else ""
+    clean_desc = (
+        BeautifulSoup(raw_desc, "html.parser").get_text(" ", strip=True)
+        if raw_desc
+        else ""
+    )
+    if len(clean_desc) > 350:
+        clean_desc = clean_desc[:347] + "..."
+    body = f"**{title_text}**\n\n{clean_desc}" if clean_desc else f"**{title_text}**"
+    return body, info_url, _extract_item_image_url(item)
+
+
 async def _process_crunchyroll(crunchyroll_feed: BeautifulSoup | None) -> None:
     """Process Crunchyroll News RSS items and broadcast to subscribed CRUNCHY_GROUPS."""
     if not await _ensure_seed(CRUNCHY_TITLE_COLL, crunchyroll_feed):
@@ -417,42 +449,22 @@ async def _process_crunchyroll(crunchyroll_feed: BeautifulSoup | None) -> None:
             title_tag = item.find("title")
             guid_tag = item.find("guid")
             link_tag = item.find("link")
-            desc_tag = item.find("description")
             if last_seen["_id"] == str(title_tag):
                 break
-            if title_tag and (link_tag or guid_tag):
-                title_text = title_tag.get_text(strip=True)
-                link_candidate = link_tag.get_text(strip=True) if link_tag else ""
-                guid_candidate = guid_tag.get_text(strip=True) if guid_tag else ""
-                info_url = (
-                    link_candidate
-                    if link_candidate.startswith(("http://", "https://"))
-                    else guid_candidate
-                    if guid_candidate.startswith(("http://", "https://"))
-                    else ""
-                )
-                if title_text and info_url:
-                    raw_desc = desc_tag.get_text(strip=True) if desc_tag else ""
-                    clean_desc = (
-                        BeautifulSoup(raw_desc, "html.parser").get_text(" ", strip=True)
-                        if raw_desc
-                        else ""
+            entry = _crunchyroll_entry(item, title_tag, link_tag, guid_tag)
+            if entry:
+                body, info_url, image_url = entry
+                if image_url:
+                    photo_headlines.append(
+                        {
+                            "image_url": image_url,
+                            "caption": body,
+                            "info_url": info_url,
+                            "source_url": None,
+                        }
                     )
-                    if len(clean_desc) > 350:
-                        clean_desc = clean_desc[:347] + "..."
-                    body = f"**{title_text}**\n\n{clean_desc}" if clean_desc else f"**{title_text}**"
-                    image_url = _extract_item_image_url(item)
-                    if image_url:
-                        photo_headlines.append(
-                            {
-                                "image_url": image_url,
-                                "caption": body,
-                                "info_url": info_url,
-                                "source_url": None,
-                            }
-                        )
-                    else:
-                        text_messages.append((f"{body}\n\n#Crunchyroll", info_url))
+                else:
+                    text_messages.append((f"{body}\n\n#Crunchyroll", info_url))
             if last_seen.get("guid") == str(guid_tag):
                 break
     except Exception:

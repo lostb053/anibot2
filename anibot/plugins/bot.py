@@ -402,6 +402,91 @@ async def db_cleanup(client: Client, message: Message):
 _START_FILTER = filters.command(["start", f"start{BOT_NAME}"], prefixes=TRIGGERS)
 
 
+async def _send_photo_or_fallback(client: Client, chat_id: int, pic, **kwargs) -> None:
+    """Send `pic`, or the fallback picture if Telegram cannot fetch it."""
+    try:
+        await client.send_photo(chat_id, pic, **kwargs)
+    except (WebpageMediaEmpty, WebpageCurlFailed):
+        await client.send_photo(chat_id, failed_pic, **kwargs)
+
+
+async def _send_info_result(client: Client, user_id: int, info_result, empty_text: str) -> None:
+    """Send an extra-info picture (if any) followed by its spoiler-free text."""
+    pic = info_result[0] if info_result else None
+    result_text = info_result[1] if info_result and len(info_result) > 1 else None
+    if pic and pic != "None":
+        await _send_photo_or_fallback(client, user_id, pic)
+    cleaned = (
+        result_text.replace("~!", "").replace("!~", "").strip()
+        if isinstance(result_text, str)
+        else ""
+    )
+    await client.send_message(user_id, cleaned[:4096] or empty_text)
+
+
+async def _start_code_link(message: Message, user_id: int, link_token: str) -> None:
+    """Finish an AniList login started with /auth from the callback page's deep link."""
+    if not _LOGIN_LINK_TOKEN_RE.fullmatch(link_token):
+        await message.reply_text("Invalid authorization link. Please retry /auth.")
+        return
+    auth_doc = await AUTH_USERS.find_one({"link_token": link_token, "id": "pending"})
+    if not auth_doc or not auth_doc.get("code") or _is_stale_login(auth_doc):
+        await message.reply_text(
+            "Authorization link expired or already used. Please retry /auth."
+        )
+        return
+    if auth_doc.get("owner") != user_id:
+        await message.reply_text(
+            "This login link was started from a different Telegram account.\n"
+            "Send /auth here to link your own AniList account."
+        )
+        return
+    await code_cmd(auth_doc["code"], message)
+
+
+async def _start_anime(client: Client, user_id: int, media_id: str) -> None:
+    is_auth = bool(await AUTH_USERS.find_one({"id": user_id}))
+    result = await get_anime({"id": int(media_id)}, user=user_id, auth=is_auth)
+    if len(result) == 1:
+        await client.send_message(user_id, result[0])
+        return
+    buttons = get_btns("ANIME", result=result, user=user_id, auth=is_auth)
+    await _send_photo_or_fallback(
+        client, user_id, result[0], caption=result[1], reply_markup=buttons
+    )
+
+
+async def _start_char(client: Client, user_id: int, char_id: str) -> None:
+    info_result = await get_additional_info(char_id, "CHAR")
+    await _send_info_result(client, user_id, info_result, "No character description found.")
+
+
+async def _start_watchlinks(client: Client, user_id: int, media_id: str) -> None:
+    await client.send_message(
+        user_id,
+        await get_watch_links(media_id),
+        link_preview_options=LinkPreviewOptions(is_disabled=True),
+    )
+
+
+async def _start_anirec(client: Client, user_id: int, media_id: str) -> None:
+    recommendations = await get_recommendations(media_id)
+    await client.send_message(
+        user_id,
+        recommendations[:4096],
+        link_preview_options=LinkPreviewOptions(is_disabled=True),
+    )
+
+
+# Deep links of the form "<prefix>_<numeric id>".
+_START_ID_HANDLERS = {
+    "anime": _start_anime,
+    "char": _start_char,
+    "watchlinks": _start_watchlinks,
+    "anirec": _start_anirec,
+}
+
+
 async def _handle_start_deeplink(
     client: Client, message: Message, user_id: int, payload: str
 ) -> bool:
@@ -412,111 +497,25 @@ async def _handle_start_deeplink(
     if payload == "app":
         await _send_webapp_button(message)
         return True
-    if payload == "auth":
+    if payload in ("auth", "logout"):
         USER_RATE_LIMITS.pop(user_id, None)
-        await auth_link_cmd(client, message)
+        await (auth_link_cmd if payload == "auth" else logout_cmd)(client, message)
         return True
-    if payload == "logout":
-        USER_RATE_LIMITS.pop(user_id, None)
-        await logout_cmd(client, message)
-        return True
-
     if payload.startswith("code_"):
-        link_token = payload.split("_", 1)[1]
-        if not _LOGIN_LINK_TOKEN_RE.fullmatch(link_token):
-            await message.reply_text("Invalid authorization link. Please retry /auth.")
-            return True
-        auth_doc = await AUTH_USERS.find_one({"link_token": link_token, "id": "pending"})
-        if not auth_doc or not auth_doc.get("code") or _is_stale_login(auth_doc):
-            await message.reply_text(
-                "Authorization link expired or already used. Please retry /auth."
-            )
-            return True
-        if auth_doc.get("owner") != user_id:
-            await message.reply_text(
-                "This login link was started from a different Telegram account.\n"
-                "Send /auth here to link your own AniList account."
-            )
-            return True
-        await code_cmd(auth_doc["code"], message)
+        await _start_code_link(message, user_id, payload.split("_", 1)[1])
         return True
 
     parts = payload.split("_")
-    prefix = parts[0]
-
-    if prefix == "des" and len(parts) >= 3:
+    if parts[0] == "des" and len(parts) >= 3:
         req_mode = parts[3] if len(parts) > 3 else "desc"
         info_result = await get_additional_info(parts[2], parts[1], req_mode)
-        pic = info_result[0] if info_result else None
-        result_text = info_result[1] if info_result and len(info_result) > 1 else None
-        if pic and pic != "None":
-            try:
-                await client.send_photo(user_id, pic)
-            except (WebpageMediaEmpty, WebpageCurlFailed):
-                await client.send_photo(user_id, failed_pic)
-        cleaned = (
-            result_text.replace("~!", "").replace("!~", "").strip()
-            if isinstance(result_text, str)
-            else ""
-        )
-        if cleaned:
-            await client.send_message(user_id, cleaned[:4096])
-        else:
-            await client.send_message(user_id, "No description available!!!")
+        await _send_info_result(client, user_id, info_result, "No description available!!!")
         return True
 
-    if prefix == "anime" and len(parts) >= 2 and parts[1].isdigit():
-        is_auth = bool(await AUTH_USERS.find_one({"id": user_id}))
-        result = await get_anime({"id": int(parts[1])}, user=user_id, auth=is_auth)
-        if len(result) == 1:
-            await client.send_message(user_id, result[0])
-            return True
-        pic, caption = result[0], result[1]
-        buttons = get_btns("ANIME", result=result, user=user_id, auth=is_auth)
-        try:
-            await client.send_photo(
-                user_id, pic, caption=caption, reply_markup=buttons
-            )
-        except (WebpageMediaEmpty, WebpageCurlFailed):
-            await client.send_photo(
-                user_id, failed_pic, caption=caption, reply_markup=buttons
-            )
+    handler = _START_ID_HANDLERS.get(parts[0])
+    if handler and len(parts) >= 2 and parts[1].isdigit():
+        await handler(client, user_id, parts[1])
         return True
-
-    if prefix == "char" and len(parts) >= 2 and parts[1].isdigit():
-        info_result = await get_additional_info(parts[1], "CHAR")
-        pic = info_result[0] if info_result else None
-        result_text = info_result[1] if info_result and len(info_result) > 1 else None
-        if pic and pic != "None":
-            try:
-                await client.send_photo(user_id, pic)
-            except (WebpageMediaEmpty, WebpageCurlFailed):
-                await client.send_photo(user_id, failed_pic)
-        cleaned = (
-            result_text.replace("~!", "").replace("!~", "").strip()
-            if isinstance(result_text, str)
-            else ""
-        )
-        await client.send_message(user_id, (cleaned[:4096] or "No character description found."))
-        return True
-
-    if prefix == "watchlinks" and len(parts) >= 2 and parts[1].isdigit():
-        await client.send_message(
-            user_id,
-            await get_watch_links(parts[1]),
-            link_preview_options=LinkPreviewOptions(is_disabled=True),
-        )
-        return True
-
-    if prefix == "anirec" and len(parts) >= 2 and parts[1].isdigit():
-        recommendations = await get_recommendations(parts[1])
-        await client.send_message(
-            user_id,
-            recommendations[:4096],
-            link_preview_options=LinkPreviewOptions(is_disabled=True),
-        )
-        return True
-
     return False
 
 

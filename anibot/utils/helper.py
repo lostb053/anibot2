@@ -1172,6 +1172,67 @@ async def _user_call(coro_factory: Callable[[], Any]):
                 raise
 
 
+async def _files_differ(first_path: str | None, second_path: str | None) -> bool:
+    """True if both downloads exist and their bytes differ."""
+    if not (first_path and second_path and os.path.exists(first_path) and os.path.exists(second_path)):
+        return False
+    async with aiofiles.open(first_path, "rb") as first_file:
+        first_bytes = await first_file.read()
+    async with aiofiles.open(second_path, "rb") as second_file:
+        second_bytes = await second_file.read()
+    return first_bytes != second_bytes
+
+
+async def _cleanup_pic_refresh(paths, messages) -> None:
+    """Delete the temporary downloads and Saved Messages made while checking a poster."""
+    for path in paths:
+        if path and os.path.exists(path):
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+    msg_ids = [msg.id for msg in messages if msg is not None]
+    if msg_ids:
+        try:
+            await user.delete_messages("me", msg_ids)
+        except RPCError as exc:
+            logger.debug("Failed to delete temp Saved Messages: %s", exc)
+
+
+async def _refresh_pic_link(link: str, cur_ts: float) -> None:
+    """Compare a poster with a cache-busted copy and ask @webpagebot to refresh it if they differ."""
+    me_msg = None
+    orig_msg = None
+    orig_path = None
+    busted_path = None
+    try:
+        sep = "&" if "?" in link else "?"
+        me_msg = await _user_call(
+            lambda: user.send_photo("me", f"{link}{sep}a={cur_ts}")
+        )
+        orig_msg = await _user_call(lambda: user.send_photo("me", link))
+        await PIC_DB.update_one(
+            {"_id": link},
+            {"$setOnInsert": {"_id": link}},
+            upsert=True,
+        )
+        await asyncio.sleep(7)
+        orig_path = await user.download_media(
+            orig_msg.photo,
+            file_name=os.path.join(DOWN_PATH, f"{rand_key()}_1.png"),
+        )
+        busted_path = await user.download_media(
+            me_msg.photo,
+            file_name=os.path.join(DOWN_PATH, f"{rand_key()}_2.png"),
+        )
+        if await _files_differ(orig_path, busted_path):
+            await _user_call(lambda: user.send_message("webpagebot", link))
+    except Exception:
+        logger.warning("Failed to refresh webpage preview cache for %s", link, exc_info=True)
+    finally:
+        await _cleanup_pic_refresh((orig_path, busted_path), (me_msg, orig_msg))
+
+
 async def update_pics_cache() -> None:
     """Refresh stale Telegram link previews for queued poster URLs once per month."""
     if not has_user or user is None:
@@ -1189,60 +1250,8 @@ async def update_pics_cache() -> None:
         await PIC_DB.insert_one({"_id": "month", "m": cur_month})
 
     for link in PIC_LS:
-        if (await PIC_DB.find_one({"_id": link})) is not None:
-            continue
-        me_msg = None
-        orig_msg = None
-        orig_path = None
-        busted_path = None
-        try:
-            sep = "&" if "?" in link else "?"
-            me_msg = await _user_call(
-                lambda link=link, sep=sep, cur_ts=cur_ts: user.send_photo(
-                    "me", f"{link}{sep}a={cur_ts}"
-                )
-            )
-            orig_msg = await _user_call(
-                lambda link=link: user.send_photo("me", link)
-            )
-            await PIC_DB.update_one(
-                {"_id": link},
-                {"$setOnInsert": {"_id": link}},
-                upsert=True,
-            )
-            await asyncio.sleep(7)
-            orig_path = await user.download_media(
-                orig_msg.photo,
-                file_name=os.path.join(DOWN_PATH, f"{rand_key()}_1.png"),
-            )
-            busted_path = await user.download_media(
-                me_msg.photo,
-                file_name=os.path.join(DOWN_PATH, f"{rand_key()}_2.png"),
-            )
-            if orig_path and busted_path and os.path.exists(orig_path) and os.path.exists(busted_path):
-                async with aiofiles.open(orig_path, "rb") as orig_file:
-                    orig_bytes = await orig_file.read()
-                async with aiofiles.open(busted_path, "rb") as busted_file:
-                    busted_bytes = await busted_file.read()
-                if orig_bytes != busted_bytes:
-                    await _user_call(
-                        lambda link=link: user.send_message("webpagebot", link)
-                    )
-        except Exception:
-            logger.warning("Failed to refresh webpage preview cache for %s", link, exc_info=True)
-        finally:
-            for path in (orig_path, busted_path):
-                if path and os.path.exists(path):
-                    try:
-                        os.remove(path)
-                    except OSError:
-                        pass
-            msg_ids = [msg.id for msg in (me_msg, orig_msg) if msg is not None]
-            if msg_ids:
-                try:
-                    await user.delete_messages("me", msg_ids)
-                except RPCError as exc:
-                    logger.debug("Failed to delete temp Saved Messages: %s", exc)
+        if (await PIC_DB.find_one({"_id": link})) is None:
+            await _refresh_pic_link(link, cur_ts)
 
 
 async def remove_useless_elements() -> None:

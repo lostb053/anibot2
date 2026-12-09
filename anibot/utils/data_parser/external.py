@@ -29,21 +29,8 @@ from .queries import AIRING_SCHEDULE_QUERY
 _SCHEDULE_MAX_PAGES = 4  # a busy day is ~30 entries, so 200 is plenty
 
 
-async def get_scheduled(day_index: int = 9) -> tuple[str, int]:
-    """List episodes airing on a weekday (0=Monday .. 6=Sunday, 9=today) from AniList, as HTML.
-
-    The day is the next UTC calendar day with that weekday (today included), and times are UTC.
-    Jikan's public API, which this used to call, shut down on 2026-10-01.
-    """
-    today = datetime.now(UTC).date()
-    weekday_idx = today.weekday() if day_index == 9 else int(day_index) % 7
-    day = today + timedelta(days=(weekday_idx - today.weekday()) % 7)
-    now = time.monotonic()
-    cached = _SCHEDULE_CACHE.get(day.toordinal())
-    if cached is not None and cached[1] > now and cached[2] is _query_anilist:
-        return cached[0], weekday_idx
-
-    day_start = int(datetime(day.year, day.month, day.day, tzinfo=UTC).timestamp())
+async def _fetch_day_schedules(day_start: int) -> tuple[list[Any], str | None, bool]:
+    """Page through one UTC day's airing schedule. Returns (entries, error, more_pages)."""
     schedules: list[Any] = []
     error: str | None = None
     more_pages = False
@@ -61,34 +48,31 @@ async def get_scheduled(day_index: int = 9) -> tuple[str, int]:
         more_pages = bool((page_data.get("pageInfo") or {}).get("hasNextPage"))
         if not more_pages:
             break
+    return schedules, error, more_pages
 
-    heading = f"<b>Airing on {day:%A, %d %b}</b> (UTC)\n\n"
-    bot_username = _bot_username()
-    lines: list[str] = []
-    for entry in schedules:
-        media = entry.get("media") if isinstance(entry, dict) else None
-        if not isinstance(media, dict) or media.get("isAdult") or not media.get("id"):
-            continue
-        title = _pick_title(media.get("title"), prefer_english=True)
-        url = (
-            f"https://t.me/{bot_username}?start=anime_{media['id']}"
-            if bot_username
-            else f"https://anilist.co/anime/{media['id']}"
-        )
-        aired = datetime.fromtimestamp(int(entry.get("airingAt") or 0), UTC)
-        episode = f" · Ep {entry['episode']}" if entry.get("episode") else ""
-        lines.append(
-            f'<code>{aired:%H:%M}</code> <a href="{html.escape(url, quote=True)}">'
-            f"{html.escape(title)}</a>{episode}"
-        )
 
-    if not lines:
-        if error:
-            return f"{heading}Couldn't load the schedule: {html.escape(error[:200])}\n", weekday_idx
-        return f"{heading}No episodes scheduled.\n", weekday_idx
+def _schedule_line(entry: Any, bot_username: str | None) -> str | None:
+    """One "<time> <linked title> · Ep N" line, or None for adult or malformed entries."""
+    media = entry.get("media") if isinstance(entry, dict) else None
+    if not isinstance(media, dict) or media.get("isAdult") or not media.get("id"):
+        return None
+    title = _pick_title(media.get("title"), prefer_english=True)
+    url = (
+        f"https://t.me/{bot_username}?start=anime_{media['id']}"
+        if bot_username
+        else f"https://anilist.co/anime/{media['id']}"
+    )
+    aired = datetime.fromtimestamp(int(entry.get("airingAt") or 0), UTC)
+    episode = f" · Ep {entry['episode']}" if entry.get("episode") else ""
+    return (
+        f'<code>{aired:%H:%M}</code> <a href="{html.escape(url, quote=True)}">'
+        f"{html.escape(title)}</a>{episode}"
+    )
 
-    # Cut whole lines (never mid-tag) so the HTML stays valid under Telegram's 4096 limit.
-    kept, budget = [], 3900 - len(heading)
+
+def _fit_schedule_lines(lines: list[str], budget: int) -> list[str]:
+    """Cut whole lines (never mid-tag) so the HTML stays valid under Telegram's 4096 limit."""
+    kept: list[str] = []
     for line in lines:
         if budget - len(line) - 1 < 0:
             break
@@ -96,6 +80,38 @@ async def get_scheduled(day_index: int = 9) -> tuple[str, int]:
         budget -= len(line) + 1
     if len(kept) < len(lines):
         kept.append(f"…and {len(lines) - len(kept)} more")
+    return kept
+
+
+async def get_scheduled(day_index: int = 9) -> tuple[str, int]:
+    """List episodes airing on a weekday (0=Monday .. 6=Sunday, 9=today) from AniList, as HTML.
+
+    The day is the next UTC calendar day with that weekday (today included), and times are UTC.
+    Jikan's public API, which this used to call, shut down on 2026-10-01.
+    """
+    today = datetime.now(UTC).date()
+    weekday_idx = today.weekday() if day_index == 9 else int(day_index) % 7
+    day = today + timedelta(days=(weekday_idx - today.weekday()) % 7)
+    now = time.monotonic()
+    cached = _SCHEDULE_CACHE.get(day.toordinal())
+    if cached is not None and cached[1] > now and cached[2] is _query_anilist:
+        return cached[0], weekday_idx
+
+    day_start = int(datetime(day.year, day.month, day.day, tzinfo=UTC).timestamp())
+    schedules, error, more_pages = await _fetch_day_schedules(day_start)
+
+    heading = f"<b>Airing on {day:%A, %d %b}</b> (UTC)\n\n"
+    bot_username = _bot_username()
+    lines = [
+        line for line in (_schedule_line(entry, bot_username) for entry in schedules) if line
+    ]
+
+    if not lines:
+        if error:
+            return f"{heading}Couldn't load the schedule: {html.escape(error[:200])}\n", weekday_idx
+        return f"{heading}No episodes scheduled.\n", weekday_idx
+
+    kept = _fit_schedule_lines(lines, 3900 - len(heading))
     if error:
         kept.append("<i>AniList stopped responding, so this list may be incomplete.</i>")
     elif more_pages:

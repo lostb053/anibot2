@@ -187,6 +187,21 @@ HELP_DICT["Anilist"] = """**AniList Search Commands**
 /birthdays - Characters whose birthday is today.
 """
 
+HELP_DICT["Connect"] = """**Connect a channel or group**
+
+When you post as a channel, or as an anonymous group admin, Telegram hides \
+who you are. Connecting that chat tells me it is you, so posts sent as it \
+use your AniList login, its buttons work for you, and it can open /settings.
+
+/connect - Send in a group you own (not as anonymous) to connect it.
+/connect `<id> [<id>...]` - Connect channels or groups by ID, e.g. from my PM.
+/connected - List the chats you have connected.
+/disconnect `[id]` - Remove a connection. With no ID, the current chat.
+
+IDs look like `-1001234567890`. You must own the chat and I must be an admin there. \
+Each chat links to one person; you can connect as many as you like.
+"""
+
 HELP_DICT["Oauth"] = """**AniList Account Commands**
 
 /auth - Link your AniList account.

@@ -451,7 +451,7 @@ def control_user(func):
         msg_text = message.text or message.caption or ""
         raw_cmd = _extract_raw_cmd(msg_text)
         matched_cmd = matched_command(message) or raw_cmd
-        check_cmd = "connect" if matched_cmd == "disconnect" else matched_cmd
+        check_cmd = "connect" if matched_cmd in ("disconnect", "connected") else matched_cmd
         if (
             check_cmd
             and chat_type != ChatType.PRIVATE

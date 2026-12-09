@@ -35,7 +35,7 @@ Live bot: [@klein_anibot](https://t.me/klein_anibot)
 - `/user <username>`: an AniList user's profile and stats.
 
 ### Your AniList account
-- `/auth` links your account through AniList OAuth (with a confirm step), and `/logout` unlinks it. In a channel, `/connect` lets the channel act as your account.
+- `/auth` links your account through AniList OAuth (with a confirm step), and `/logout` unlinks it. `/connect` links a channel or group you own to you, so posts sent as that chat (or by its anonymous admins) use your account; `/connected` lists your links and `/disconnect` removes one.
 - Linked accounts get **Favourite**, **List status**, **Progress** and **Score** buttons on search results.
 - `/progress <anime|manga> <id> <num>`: set episodes watched or chapters read.
 - `/score <anime|manga> <id> <0-10>`: set your score (works with any AniList score format; `0` clears it).

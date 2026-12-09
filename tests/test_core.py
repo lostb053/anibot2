@@ -2462,6 +2462,106 @@ class TestBotPlugin(unittest.TestCase):
             with self.assertRaises(FloodWait):
                 await handler(self.client, self.message)
 
+    def _connect_msg(self, text, chat_id, chat_type, user_id=4242):
+        self.message.from_user.id = user_id
+        self.message.reply_text = mock.AsyncMock()
+        self.message.chat = SimpleNamespace(id=chat_id, type=chat_type, title="Grp")
+        self.message.text = text
+        return self.message
+
+    @async_test
+    async def test_connect_accepts_several_ids_and_stores_titles(self):
+        from pyrogram.enums import ChatMemberStatus, ChatType
+
+        other = -1001111111111
+        msg = self._connect_msg(f"/connect {CHANNEL_ID} {other} nope", 4242, ChatType.PRIVATE)
+        self.client.get_chat_member = mock.AsyncMock(
+            return_value=SimpleNamespace(status=ChatMemberStatus.OWNER)
+        )
+        self.client.get_chat = mock.AsyncMock(return_value=SimpleNamespace(title="Chan"))
+        collection = mock.AsyncMock()
+        with mock.patch.object(self.bot, "CONNECTED_CHANNELS", collection):
+            await inspect.unwrap(self.bot.connect_)(self.client, msg)
+        stored = [c.args[0]["_id"] for c in collection.update_one.await_args_list]
+        self.assertEqual(stored, [str(CHANNEL_ID), str(other)])
+        self.assertEqual(collection.update_one.await_args.args[1]["$set"]["title"], "Chan")
+        reply = msg.reply_text.await_args.args[0]
+        self.assertIn("`nope`: not a chat ID.", reply)
+        self.assertEqual(reply.count(": connected."), 2)
+
+    @async_test
+    async def test_connect_and_disconnect_without_id_in_pm_show_help(self):
+        from pyrogram.enums import ChatType
+
+        for cmd in ("/connect", "/disconnect"):
+            msg = self._connect_msg(cmd, 4242, ChatType.PRIVATE)
+            collection = mock.AsyncMock()
+            with mock.patch.object(self.bot, "CONNECTED_CHANNELS", collection):
+                await inspect.unwrap(self.bot.connect_)(self.client, msg)
+            msg.reply_text.assert_awaited_once_with(self.bot.CONNECT_HELP_TEXT)
+            self.assertEqual(collection.mock_calls, [])
+
+    @async_test
+    async def test_disconnect_without_id_uses_current_chat(self):
+        from pyrogram.enums import ChatType
+
+        msg = self._connect_msg("/disconnect", CHANNEL_ID, ChatType.SUPERGROUP)
+        collection = mock.AsyncMock()
+        collection.find_one.return_value = {"_id": str(CHANNEL_ID), "usr": 4242}
+        self.client.get_chat_member = mock.AsyncMock()
+        with (
+            mock.patch.object(self.bot, "OWNER", set()),
+            mock.patch.object(self.bot, "CONNECTED_CHANNELS", collection),
+        ):
+            await inspect.unwrap(self.bot.connect_)(self.client, msg)
+        # Whoever made the link may remove it without a Telegram ownership check.
+        self.client.get_chat_member.assert_not_awaited()
+        collection.delete_one.assert_awaited_once_with({"_id": str(CHANNEL_ID)})
+
+    @async_test
+    async def test_disconnect_by_id_refuses_someone_elses_link(self):
+        from pyrogram.enums import ChatMemberStatus, ChatType
+
+        msg = self._connect_msg(f"/disconnect {CHANNEL_ID}", 4242, ChatType.PRIVATE)
+        collection = mock.AsyncMock()
+        collection.find_one.return_value = {"_id": str(CHANNEL_ID), "usr": 999}
+        self.client.get_chat_member = mock.AsyncMock(
+            return_value=SimpleNamespace(status=ChatMemberStatus.MEMBER)
+        )
+        with (
+            mock.patch.object(self.bot, "OWNER", set()),
+            mock.patch.object(self.bot, "CONNECTED_CHANNELS", collection),
+        ):
+            await inspect.unwrap(self.bot.connect_)(self.client, msg)
+        collection.delete_one.assert_not_awaited()
+        self.assertIn("someone else", msg.reply_text.await_args.args[0])
+
+    @async_test
+    async def test_connected_lists_only_the_senders_links(self):
+        from pyrogram.enums import ChatType
+
+        msg = self._connect_msg("/connected", 4242, ChatType.PRIVATE)
+        docs = [{"_id": str(CHANNEL_ID), "usr": 4242, "title": "<b>x</b>"}, {"_id": "-1001", "usr": 4242}]
+
+        class _Cursor:
+            def limit(self, _n):
+                return self
+
+            def __aiter__(self):
+                async def gen():
+                    for doc in docs:
+                        yield doc
+                return gen()
+
+        collection = mock.MagicMock()
+        collection.find.return_value = _Cursor()
+        with mock.patch.object(self.bot, "CONNECTED_CHANNELS", collection):
+            await inspect.unwrap(self.bot.connected_cmd)(self.client, msg)
+        collection.find.assert_called_once_with({"usr": 4242})
+        text = msg.reply_text.await_args.args[0]
+        self.assertIn("&lt;b&gt;x&lt;/b&gt;", text)
+        self.assertIn("Unknown chat <code>-1001</code>", text)
+
     @async_test
     async def test_legacy_and_verified_channel_links_both_authorize(self):
         from anibot.utils import helper

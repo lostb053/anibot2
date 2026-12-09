@@ -105,7 +105,7 @@ The container pulls new code by itself, so a rebuild is rarely needed.
 - `/gitpull` pulls now and restarts only when new code arrived. `/gitpull force` always restarts.
 - A failed pull is reported, and the bot starts with the code it already has.
 - Changes to the `Dockerfile` or to system packages (apt) still need a rebuild. The self-update only changes the code inside the container, so first update the folder you build from (`git pull` on the host), then `docker build` and a new `docker run`.
-- If reinstalling requirements fails, the code is moved back to the previous commit so the bot starts on code that matches its packages; the next start or `/gitpull` tries again.
+- If reinstalling requirements fails, the code is moved back to the previous commit (on a fresh container, the code that came with the image) and the previous requirements are reinstalled, so the bot starts on code that matches its packages; the next start or `/gitpull` tries again.
 - If tracked files were edited inside the checkout, or it holds a local commit that is not on the remote branch, the pull is skipped rather than overwriting them.
 
 Owner commands. `/git` works only in the bot's private chat; `/gitpull` and `/restart` work in any chat:

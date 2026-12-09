@@ -3259,9 +3259,19 @@ class TestSelfUpdate(unittest.TestCase):
                 first = Path(app, "requirements.txt").read_text()
                 Path(src, "requirements.txt").write_text("a\nb\n")
                 _git(src, "commit", "-qam", "new dependency")
-                with mock.patch.object(self.su, "sync_requirements", side_effect=self.su.UpdateError("pip")):
+                calls = []
+
+                def failing_install(repo_dir, force=False):
+                    calls.append((Path(repo_dir, "requirements.txt").read_text(), force))
+                    if not force:
+                        raise self.su.UpdateError("pip")
+                    return True, "ok"
+
+                with mock.patch.object(self.su, "sync_requirements", side_effect=failing_install):
                     self.assertEqual(self.su.main([str(app)]), self.su.EXIT_FAILED)
                 self.assertEqual(Path(app, "requirements.txt").read_text(), first)  # rolled back
+                # ...and the old requirements were reinstalled over any partial upgrade.
+                self.assertEqual(calls, [("a\nb\n", False), (first, True)])
                 with mock.patch.object(self.su, "sync_requirements", return_value=(True, "ok")):
                     self.assertEqual(self.su.main([str(app)]), self.su.EXIT_UPDATED)
                 self.assertEqual(Path(app, "requirements.txt").read_text(), "a\nb\n")

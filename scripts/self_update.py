@@ -254,8 +254,8 @@ def requirements_hash(repo_dir: Path) -> str:
     return hashlib.sha256(req.read_bytes()).hexdigest() if req.exists() else ""
 
 
-def sync_requirements(repo_dir: Path) -> tuple[bool, str]:
-    """pip install requirements.txt only when its hash differs from the last install."""
+def sync_requirements(repo_dir: Path, force: bool = False) -> tuple[bool, str]:
+    """pip install requirements.txt when its hash differs from the last install, or when forced."""
     current = requirements_hash(repo_dir)
     if not current:
         return False, "No requirements.txt found."
@@ -264,7 +264,7 @@ def sync_requirements(repo_dir: Path) -> tuple[bool, str]:
         previous = stamp.read_text().strip()
     except OSError:
         previous = ""
-    if previous == current:
+    if previous == current and not force:
         return False, "Requirements unchanged."
     try:
         result = subprocess.run(  # nosec B603 # nosemgrep - this interpreter's pip, no shell
@@ -319,6 +319,10 @@ def main(argv: list[str] | None = None) -> int:
         if changed:
             try:
                 print(updater.rollback())
+                # The failed install may have upgraded some packages already; reinstall the
+                # old requirements so the environment matches the restored code again.
+                sync_requirements(repo_dir, force=True)
+                print("Reinstalled the previous requirements.")
             except UpdateError as rollback_exc:
                 print(f"Rollback failed: {rollback_exc}")
         return EXIT_FAILED

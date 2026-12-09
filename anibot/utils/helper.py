@@ -266,6 +266,19 @@ def _extract_raw_cmd(text: str) -> str:
     return ""
 
 
+def _matched_command(message: Message) -> str:
+    """Name of the command the handler's filter matched, lowercased, without `@bot`.
+
+    Pyrogram's command filter stores it in `message.command[0]`. That is the name
+    to check against /disable: the raw text can differ, e.g. `/animeHanabiBot`
+    (the filter accepts the bot mention without `@`) or overlapping TRIGGERS.
+    """
+    matched = getattr(message, "command", None)
+    if isinstance(matched, list) and matched and isinstance(matched[0], str):
+        return matched[0].split("@", 1)[0].lower()
+    return ""
+
+
 def get_thread_id(message: Message | None) -> int | None:
     """Return forum topic thread ID only if the message belongs to a forum topic."""
     if message is None:
@@ -436,7 +449,8 @@ def control_user(func):
             return
         msg_text = message.text or message.caption or ""
         raw_cmd = _extract_raw_cmd(msg_text)
-        check_cmd = "connect" if raw_cmd == "disconnect" else raw_cmd
+        matched_cmd = _matched_command(message) or raw_cmd
+        check_cmd = "connect" if matched_cmd == "disconnect" else matched_cmd
         if (
             check_cmd
             and chat_type != ChatType.PRIVATE

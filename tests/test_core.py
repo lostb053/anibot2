@@ -1754,6 +1754,29 @@ class TestHandlerShortcuts(unittest.TestCase):
         check.assert_awaited_once_with(-100778, "connect")
         handler.assert_not_awaited()
 
+    def test_control_user_checks_the_command_the_filter_matched(self):
+        # Pyrogram also accepts `/animeHanabiBot`; the raw text would give "animehanabibot".
+        self.helper._KNOWN_GROUPS[-100779] = True
+        self.addCleanup(self.helper._KNOWN_GROUPS.pop, -100779, None)
+        message = SimpleNamespace(
+            chat=SimpleNamespace(id=-100779, type=self.helper.ChatType.SUPERGROUP),
+            from_user=SimpleNamespace(id=self.helper.OWNER[0]),
+            text="/animeHanabiBot Frieren",
+            caption=None,
+            command=["anime", "Frieren"],
+        )
+        handler = mock.AsyncMock()
+        handler.__name__ = "anime_cmd"
+        check = mock.AsyncMock(return_value=True)
+        with mock.patch.object(self.helper, "is_user_ignored", mock.AsyncMock(return_value=False)), \
+                mock.patch.object(self.helper, "is_cmd_disabled", check):
+            _drive(self.helper.control_user(handler)(None, message))
+        check.assert_awaited_once_with(-100779, "anime")
+        handler.assert_not_awaited()
+        self.assertEqual(
+            self.helper._matched_command(SimpleNamespace(command=["Flex@HanabiBot"])), "flex"
+        )
+
     def test_control_user_never_applies_disabled_commands_in_private(self):
         handler, check = self._guarded_call(self.helper.ChatType.PRIVATE, disabled=True)
         check.assert_not_awaited()

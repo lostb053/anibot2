@@ -39,8 +39,6 @@ from .. import (
     TRIGGERS,
     anibot,
     get_session,
-    has_user,
-    user,
 )
 from ..utils.db import get_collection
 from .tg import nav_row, page_nav_row
@@ -413,7 +411,8 @@ async def _execute_with_retry(
             return
 
 
-_SECRET_HANDLERS = frozenset({"man_code_cmd"})
+# Handlers whose message text holds a secret (AniList code, git token): never sent to the log.
+_SECRET_HANDLERS = {"man_code_cmd": "code", "git_cmd": "git"}
 
 
 def control_user(func):
@@ -484,10 +483,11 @@ def control_user(func):
         # /code carries an AniList authorization code: keep it out of error reports.
         # Classify by the dispatched handler too, since overlapping prefixes can
         # make the parsed command name differ from the one the filter matched.
-        secret_cmd = func.__name__ in _SECRET_HANDLERS or raw_cmd == "code"
+        secret_name = _SECRET_HANDLERS.get(func.__name__) or (raw_cmd if raw_cmd in ("code", "git") else "")
+        secret_cmd = bool(secret_name)
         await _execute_with_retry(
             lambda: func(client, message),
-            "Message:\n/code [redacted]" if secret_cmd else f"Message:\n{msg_text}",
+            f"Message:\n/{secret_name} [redacted]" if secret_cmd else f"Message:\n{msg_text}",
             "COMMAND",
             msg=None if secret_cmd else message,
             replied=reply_msg,
@@ -1339,6 +1339,7 @@ async def _files_differ(first_path: str | None, second_path: str | None) -> bool
 
 async def _cleanup_pic_refresh(paths, messages) -> None:
     """Delete the temporary downloads and Saved Messages made while checking a poster."""
+    user_client = anibot.user_client
     for path in paths:
         if path and os.path.exists(path):
             try:
@@ -1348,13 +1349,14 @@ async def _cleanup_pic_refresh(paths, messages) -> None:
     msg_ids = [msg.id for msg in messages if msg is not None]
     if msg_ids:
         try:
-            await user.delete_messages("me", msg_ids)
+            await user_client.delete_messages("me", msg_ids)
         except RPCError as exc:
             logger.debug("Failed to delete temp Saved Messages: %s", exc)
 
 
 async def _refresh_pic_link(link: str, cur_ts: float) -> None:
     """Compare a poster with a cache-busted copy and ask @webpagebot to refresh it if they differ."""
+    user_client = anibot.user_client
     me_msg = None
     orig_msg = None
     orig_path = None
@@ -1362,25 +1364,25 @@ async def _refresh_pic_link(link: str, cur_ts: float) -> None:
     try:
         sep = "&" if "?" in link else "?"
         me_msg = await _user_call(
-            lambda: user.send_photo("me", f"{link}{sep}a={cur_ts}")
+            lambda: user_client.send_photo("me", f"{link}{sep}a={cur_ts}")
         )
-        orig_msg = await _user_call(lambda: user.send_photo("me", link))
+        orig_msg = await _user_call(lambda: user_client.send_photo("me", link))
         await PIC_DB.update_one(
             {"_id": link},
             {"$setOnInsert": {"_id": link}},
             upsert=True,
         )
         await asyncio.sleep(7)
-        orig_path = await user.download_media(
+        orig_path = await user_client.download_media(
             orig_msg.photo,
             file_name=os.path.join(DOWN_PATH, f"{rand_key()}_1.png"),
         )
-        busted_path = await user.download_media(
+        busted_path = await user_client.download_media(
             me_msg.photo,
             file_name=os.path.join(DOWN_PATH, f"{rand_key()}_2.png"),
         )
         if await _files_differ(orig_path, busted_path):
-            await _user_call(lambda: user.send_message("webpagebot", link))
+            await _user_call(lambda: user_client.send_message("webpagebot", link))
     except Exception:
         logger.warning("Failed to refresh webpage preview cache for %s", link, exc_info=True)
     finally:
@@ -1389,7 +1391,7 @@ async def _refresh_pic_link(link: str, cur_ts: float) -> None:
 
 async def update_pics_cache() -> None:
     """Refresh stale Telegram link previews for queued poster URLs once per month."""
-    if not has_user or user is None:
+    if anibot.user_client is None:
         return
     now = datetime.now(UTC)
     cur_month = now.month
@@ -1433,7 +1435,7 @@ helper_scheduler.add_job(remove_useless_elements, "interval", minutes=3)
 
 def start_helper_scheduler() -> None:
     """Start the background preview cache scheduler when a user session is active."""
-    if has_user and not helper_scheduler.running:
+    if anibot.user_client is not None and not helper_scheduler.running:
         helper_scheduler.start()
 
 

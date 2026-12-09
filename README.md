@@ -90,6 +90,54 @@ Serves `/` and `/anilist` on `0.0.0.0:${PORT:-5000}` inside the same process, so
    docker build -t anibot2 .
    docker run -d --name anibot2 --restart unless-stopped --env-file .env -p 5000:5000 anibot2
    ```
+3. In the bot's private chat, as the owner, tell it where to pull updates from (see [Updating](#updating)):
+   ```
+   /git repo owner/name
+   /git token TOKEN      (only for a private repo)
+   /gitpull
+   ```
+
+## Updating
+
+The container pulls new code by itself, so a rebuild is rarely needed.
+
+- On every container start (`docker restart`, a crash restart, a reboot) and on every `/restart`, the bot fetches the configured branch and moves to it. If `requirements.txt` changed, it reinstalls the requirements before starting.
+- `/gitpull` pulls now and restarts only when new code arrived. `/gitpull force` always restarts.
+- A failed pull is reported, and the bot starts with the code it already has.
+- Changes to the `Dockerfile` or to system packages (apt) still need a rebuild. The self-update only changes the code inside the container, so first update the folder you build from (`git pull` on the host), then `docker build` and a new `docker run`.
+- If reinstalling requirements fails, the updater tries (best effort) to move the code back to the previous commit (on a fresh container, the code that came with the image) and the previous requirements are reinstalled, so the bot starts on code that matches its packages; the next start or `/gitpull` tries again.
+- If the log shows `Rollback failed`, the code and its packages may not match. Recreate the container from a known-good image: `docker rm -f anibot2`, rebuild with `docker build -t anibot2 .` from a working checkout, and start it again with the same `docker run` command plus `-e AUTO_UPDATE=false`, so the new container keeps the image's code instead of pulling the failing update again. Once the branch is fixed, recreate it without that flag to turn updates back on. Nothing is lost, because settings and the session live in MongoDB.
+- If tracked files were edited inside the checkout, or it holds a local commit that is not on the remote branch, the pull is skipped rather than overwriting them.
+
+Owner commands. `/git` works only in the bot's private chat; `/gitpull` and `/restart` work in any chat:
+
+| Command | What it does |
+| --- | --- |
+| `/git` | Shows help and the stored repo, branch and whether a token is set, noting any that `.env` overrides |
+| `/git repo <owner/name or https URL>` | Repo to pull from |
+| `/git token <TOKEN>` | GitHub token for a private repo. A fine-grained token with *Contents: Read-only* on that one repo is enough. The message is deleted right away |
+| `/git branch <name>` | Branch to pull (default `main`) |
+| `/git clear token\|repo\|branch\|all` | Removes a stored value |
+| `/gitpull`, `/restart` | Pull now; `/restart` always restarts |
+
+These are stored in MongoDB (`BOT_CONFIG` collection). With no repo stored, the bot keeps pulling from the checkout's current `origin`, which is the last repo it pulled from. `GIT_REPO`, `GIT_BRANCH` and `GIT_TOKEN` in `.env` override them. The token is sent to git as an HTTP header for that one command; it is never written to `.git/config` or the logs. Set `AUTO_UPDATE=false` to turn pulling off.
+
+The first build after this change is a one-time exception: a container built from an older image has no self-update step yet, so rebuild once.
+
+## User session (`/generatesession`)
+
+The optional user account refreshes Telegram link previews of AniList covers. To set it up from Telegram instead of pasting a session string into `.env`:
+
+1. Send `/generatesession` to the bot in its private chat (owner only).
+2. Send the account's phone number, like `+491701234567`.
+3. Send the login code **with spaces between the digits**, like `1 2 3 4 5`. Telegram cancels a code that is sent unchanged through a chat; the bot strips the spaces.
+4. If the account has two-step verification, send its password.
+
+Each answer is deleted as soon as the bot reads it. The session is saved in MongoDB (`BOT_CONFIG`) and the bot restarts to start the user account and the preview-cache job. `/cancel` stops the login, and it times out after 5 minutes of silence.
+
+At startup the bot uses the session saved by `/generatesession` first, and `USER_SESSION` from `.env` second. If the saved one stops working (for example after logging that device out), it falls back to `USER_SESSION`. `/generatesession status` shows which account is saved, and `/generatesession clear` removes it and restarts.
+
+Anyone who can read your MongoDB can use this session, the same as anyone who can read your `.env`.
 
 ## Local Setup
 
@@ -118,7 +166,11 @@ python -m anibot
 | `SAUCENAO_API_KEY` | Optional | SauceNAO API key for `/sauce` |
 | `TRIGGERS` | Optional | Command prefixes (default: `/ !`) |
 | `PREFERRED_LANGUAGE` | Optional | Target translation language code |
-| `USER_SESSION` | Optional | Pyrogram user session string for preview cache |
+| `USER_SESSION` | Optional | Pyrogram user session string for preview cache. A session saved with `/generatesession` takes precedence |
+| `GIT_REPO` | Optional | Repo the bot pulls updates from (`owner/name` or https URL). Overrides `/git repo` |
+| `GIT_BRANCH` | Optional | Branch to pull (default: `main`). Overrides `/git branch` |
+| `GIT_TOKEN` | Optional | GitHub token for a private repo. Overrides `/git token` |
+| `AUTO_UPDATE` | Optional | Set to `false` to stop pulling code on start and `/restart` (default: `true`) |
 | `WEBAPP_URL` | Optional | Public HTTPS URL of the Mini App (default: the host of your own `ANILIST_REDIRECT_URL` + `/app`). With the PIN default there is no host to derive, so set it to your server's `https://…/app` to enable `/app` |
 | `PORT` | Optional | Built-in OAuth HTTP server port (default: `5000`) |
 

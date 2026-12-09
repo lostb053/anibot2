@@ -138,19 +138,21 @@ anibot = HanabiClient(
     plugins=plugins,
 )
 
-has_user: bool = False
-user: Client | None = None
-_user_session = os.environ.get("USER_SESSION", "").strip()
-if _user_session:
-    has_user = True
-    user = Client(
+# The optional user account (preview cache). __main__ picks the session at startup:
+# the one saved by /generatesession wins, then USER_SESSION from .env. It is set on
+# `anibot.user_client`, so read it from there rather than importing a copy.
+ENV_USER_SESSION = os.environ.get("USER_SESSION", "").strip()
+
+
+def build_user_client(session_string: str) -> Client:
+    """Create the in-memory user client for a Pyrogram session string."""
+    return Client(
         "user",
-        session_string=_user_session,
+        session_string=session_string,
         api_id=API_ID,
         api_hash=API_HASH,
         in_memory=True,
     )
-    anibot.user_client = user
 
 HELP_DICT["Search"] = """**Search AniList**
 

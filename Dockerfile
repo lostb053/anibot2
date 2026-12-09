@@ -1,23 +1,34 @@
 FROM python:3.15-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1
+    PYTHONUNBUFFERED=1 \
+    VIRTUAL_ENV=/opt/venv \
+    PATH=/opt/venv/bin:$PATH
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ffmpeg \
     git \
     && rm -rf /var/lib/apt/lists/*
 
+RUN useradd -u 10001 -m appuser \
+    && python -m venv /opt/venv \
+    && chown -R 10001:10001 /opt/venv
+
 WORKDIR /app
 
 COPY requirements.txt .
+# The venv belongs to appuser so /restart can reinstall changed requirements at runtime.
+# The stamp records which requirements.txt is installed; scripts/self_update.py compares it.
 RUN pip install --no-cache-dir -r requirements.txt
+RUN sha256sum requirements.txt | cut -d' ' -f1 > /opt/venv/.anibot-requirements.sha256 \
+    && chown -R 10001:10001 /opt/venv
 
 COPY . .
 
 EXPOSE 5000
 
-RUN useradd -u 10001 -m appuser && chown -R 10001:10001 /app
+RUN chown -R 10001:10001 /app
 USER 10001
 
-CMD ["python", "-m", "anibot"]
+# Each start (docker restart, crash restart) pulls new code first; see README "Updating".
+CMD ["sh", "/app/docker-entrypoint.sh"]

@@ -15,6 +15,7 @@ import functools
 import importlib
 import importlib.util
 import inspect
+import io
 import json
 import os
 import re
@@ -920,6 +921,27 @@ class TestOAuthCodeExchange(unittest.TestCase):
         self.assertIsNone(report.kwargs["msg"])
 
     @async_test
+    async def test_git_token_errors_stay_redacted(self):
+        from pyrogram.enums import ChatType
+
+        from anibot.utils import helper
+
+        async def git_cmd(client, message):
+            raise RuntimeError("boom")
+
+        self.message.text = "/git token ghp_example"
+        self.message.caption = None
+        self.message.chat.type = ChatType.PRIVATE
+        with mock.patch.object(helper, "is_user_ignored", mock.AsyncMock(return_value=False)), \
+                mock.patch.object(helper, "_record_spam_and_check_ban", mock.AsyncMock(return_value=None)), \
+                mock.patch.object(helper, "clog", mock.AsyncMock()) as clog:
+            await helper.control_user(git_cmd)(None, self.message)
+        report = clog.await_args
+        self.assertIn("/git [redacted]", report.args[1])
+        self.assertNotIn("ghp_example", repr(report))
+        self.assertIsNone(report.kwargs["msg"])
+
+    @async_test
     async def test_manual_code_rejects_callback_code_of_another_user(self):
         self.message.text = "/code abc"
         self.message.caption = None
@@ -941,10 +963,10 @@ class TestOAuthCodeExchange(unittest.TestCase):
     def test_cover_urls_not_queued_without_user_session(self):
         url = "https://img.anili.st/media/1"
         self.anilist.PIC_LS.clear()
-        with mock.patch.object(self.anilist, "has_user", False):
+        with mock.patch.object(self.anilist.anibot, "user_client", None):
             self.anilist._track_pic_url(url)
         self.assertEqual(self.anilist.PIC_LS, [])
-        with mock.patch.object(self.anilist, "has_user", True):
+        with mock.patch.object(self.anilist.anibot, "user_client", object()):
             self.anilist._track_pic_url(url)
             self.anilist._track_pic_url(url)
         self.assertEqual(self.anilist.PIC_LS, [url])
@@ -3416,6 +3438,556 @@ class TestWebApp(unittest.TestCase):
         for sink in ("insertAdjacentHTML", "outerHTML", "document.write", "createContextualFragment", "DOMParser"):
             self.assertNotIn(sink, page)
         self.assertIn('fetch("/app/api/"', page)
+
+
+# ---------------------------------------------------------------------------
+# Self-update (scripts/self_update.py, /git, /gitpull) and /generatesession
+# ---------------------------------------------------------------------------
+
+
+def _load_self_update():
+    spec = importlib.util.spec_from_file_location("self_update_under_test", PROJECT_ROOT / "scripts" / "self_update.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _process_gone(pid, wait=5.0):
+    """True once pid has exited (or is a zombie waiting for init to reap it)."""
+    import time
+
+    deadline = time.monotonic() + wait
+    while time.monotonic() < deadline:
+        try:
+            if "\tZ" in Path(f"/proc/{pid}/status").read_text().split("State:")[1][:4]:
+                return True
+        except (OSError, IndexError):
+            return True
+        time.sleep(0.1)
+    return False
+
+
+def _git(cwd, *args):
+    import subprocess
+
+    inherited = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env = {**inherited, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t",
+           "GIT_COMMITTER_EMAIL": "t@t"}
+    return subprocess.run(["git", *args], cwd=cwd, env=env, check=True, capture_output=True, text=True)
+
+
+class TestSelfUpdate(unittest.TestCase):
+    def setUp(self):
+        self.su = _load_self_update()
+
+    def test_normalize_repo(self):
+        self.assertEqual(self.su.normalize_repo("lostb053/ani-info"), "https://github.com/lostb053/ani-info.git")
+        self.assertEqual(self.su.normalize_repo("https://github.com/a/b.git"), "https://github.com/a/b.git")
+        self.assertEqual(self.su.normalize_repo(""), "")
+        for bad in ("https://user:tok@github.com/a/b", "git@github.com:a/b.git", "http://github.com/a/b"):
+            with self.subTest(bad=bad), self.assertRaises(self.su.UpdateError):
+                self.su.normalize_repo(bad)
+
+    def test_token_goes_in_env_header_not_argv(self):
+        env = self.su.git_auth_env("secret-token")
+        self.assertEqual(env["GIT_TERMINAL_PROMPT"], "0")
+        self.assertNotIn("secret-token", " ".join(env.values()))
+        self.assertTrue(env["GIT_CONFIG_VALUE_0"].startswith("AUTHORIZATION: basic "))
+        self.assertNotIn("GIT_CONFIG_COUNT", self.su.git_auth_env(""))
+
+    def test_pull_into_folder_without_git_then_update(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src, app = Path(tmp, "src"), Path(tmp, "app")
+            src.mkdir()
+            app.mkdir()
+            _git(src, "init", "-q", "-b", "main")
+            Path(src, "f.txt").write_text("one")
+            _git(src, "add", ".")
+            _git(src, "commit", "-qm", "first")
+            Path(app, "f.txt").write_text("one")  # the image's copy, no .git
+            updater = self.su.Updater(app, "", f"file://{src}", "main")
+            changed, summary = updater.pull()
+            self.assertTrue(changed, summary)
+            changed, summary = self.su.Updater(app, "", "", "main").pull()
+            self.assertFalse(changed)
+            self.assertIn("Already up to date", summary)
+            Path(src, "f.txt").write_text("two")
+            _git(src, "commit", "-qam", "second")
+            changed, summary = self.su.Updater(app, "", "", "main").pull()
+            self.assertTrue(changed)
+            self.assertIn("second", summary)
+            self.assertEqual(Path(app, "f.txt").read_text(), "two")
+            # Local edits to tracked files are never overwritten.
+            Path(app, "f.txt").write_text("local edit")
+            Path(src, "f.txt").write_text("three")
+            _git(src, "commit", "-qam", "third")
+            with self.assertRaises(self.su.UpdateError):
+                self.su.Updater(app, "", "", "main").pull()
+            self.assertEqual(Path(app, "f.txt").read_text(), "local edit")
+
+    def test_requirements_reinstall_only_when_changed(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"VIRTUAL_ENV": tmp}):
+            repo = Path(tmp)
+            Path(repo, "requirements.txt").write_text("natsort\n")
+            ok = SimpleNamespace(returncode=0, stdout="", stderr="")
+            with mock.patch.object(self.su, "run_in_group", return_value=ok) as run:
+                self.assertEqual(self.su.sync_requirements(repo)[0], True)
+                self.assertEqual(run.call_count, 1)
+                self.assertEqual(self.su.sync_requirements(repo), (False, "Requirements unchanged."))
+                self.assertEqual(run.call_count, 1)
+                Path(repo, "requirements.txt").write_text("natsort\npsutil\n")
+                self.su.sync_requirements(repo)
+                self.assertEqual(run.call_count, 2)
+            # A failed install keeps the old stamp, so the next run retries.
+            Path(repo, "requirements.txt").write_text("natsort\npsutil\naiohttp\n")
+            failed = SimpleNamespace(returncode=1, stdout="", stderr="boom")
+            with mock.patch.object(self.su, "run_in_group", return_value=failed), \
+                    self.assertRaises(self.su.UpdateError):
+                self.su.sync_requirements(repo)
+            with mock.patch.object(self.su, "run_in_group", return_value=ok):
+                self.assertTrue(self.su.sync_requirements(repo)[0])
+
+    def _shallow_setup(self, tmp):
+        src, app = Path(tmp, "src"), Path(tmp, "app")
+        src.mkdir()
+        app.mkdir()
+        _git(src, "init", "-q", "-b", "main")
+        Path(src, "anibot").mkdir()
+        Path(src, "anibot", "kept.py").write_text("one")
+        _git(src, "add", ".")
+        _git(src, "commit", "-qm", "first")
+        return src, app
+
+    def test_fresh_checkout_drops_files_the_repo_deleted(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src, app = self._shallow_setup(tmp)
+            Path(app, "anibot").mkdir()
+            Path(app, "anibot", "kept.py").write_text("one")
+            Path(app, "anibot", "removed_plugin.py").write_text("old")
+            Path(app, ".gitignore").write_text("data.txt\n")  # the image's .gitignore
+            Path(app, "data.txt").write_text("keep me")
+            self.su.Updater(app, "", f"file://{src}", "main").pull()
+            self.assertFalse(Path(app, "anibot", "removed_plugin.py").exists())
+            self.assertTrue(Path(app, "data.txt").exists())
+
+    def test_shallow_checkout_keeps_local_commit(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src, app = self._shallow_setup(tmp)
+            self.su.Updater(app, "", f"file://{src}", "main").pull()
+            Path(app, "anibot", "kept.py").write_text("local work")
+            _git(app, "commit", "-qam", "local")
+            Path(src, "anibot", "kept.py").write_text("two")
+            _git(src, "commit", "-qam", "second")
+            with self.assertRaises(self.su.UpdateError):
+                self.su.Updater(app, "", "", "main").pull()
+            self.assertEqual(Path(app, "anibot", "kept.py").read_text(), "local work")
+
+    def test_refused_update_can_run_once_the_edit_is_gone(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src, app = self._shallow_setup(tmp)
+            self.su.Updater(app, "", f"file://{src}", "main").pull()
+            Path(src, "anibot", "kept.py").write_text("two")
+            _git(src, "commit", "-qam", "second")
+            Path(app, "anibot", "kept.py").write_text("local edit")
+            with self.assertRaises(self.su.UpdateError):
+                self.su.Updater(app, "", "", "main").pull()
+            _git(app, "checkout", "--", "anibot/kept.py")
+            changed, _ = self.su.Updater(app, "", "", "main").pull()
+            self.assertTrue(changed)
+            self.assertEqual(Path(app, "anibot", "kept.py").read_text(), "two")
+
+    def test_failed_install_rolls_back_and_next_run_retries(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
+            os.environ, {"VIRTUAL_ENV": tmp, "GIT_TOKEN": "", "GIT_BRANCH": "main", "AUTO_UPDATE": "true"}
+        ):
+            src, app = self._shallow_setup(tmp)
+            Path(src, "requirements.txt").write_text("a\n")
+            _git(src, "add", ".")
+            _git(src, "commit", "-qm", "reqs")
+            with mock.patch.dict(os.environ, {"GIT_REPO": f"file://{src}"}), \
+                    mock.patch.object(self.su, "load_stored_git_config", return_value={}), \
+                    mock.patch.object(self.su, "normalize_repo", side_effect=lambda v: v), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                with mock.patch.object(self.su, "sync_requirements", return_value=(True, "ok")):
+                    self.assertEqual(self.su.main([str(app)]), self.su.EXIT_UPDATED)
+                first = Path(app, "requirements.txt").read_text()
+                Path(src, "requirements.txt").write_text("a\nb\n")
+                _git(src, "commit", "-qam", "new dependency")
+                calls = []
+
+                def failing_install(repo_dir, force=False):
+                    calls.append((Path(repo_dir, "requirements.txt").read_text(), force))
+                    if not force:
+                        raise self.su.UpdateError("pip")
+                    return True, "ok"
+
+                with mock.patch.object(self.su, "sync_requirements", side_effect=failing_install):
+                    self.assertEqual(self.su.main([str(app)]), self.su.EXIT_FAILED)
+                self.assertEqual(Path(app, "requirements.txt").read_text(), first)  # rolled back
+                # ...and the old requirements were reinstalled over any partial upgrade.
+                self.assertEqual(calls, [("a\nb\n", False), (first, True)])
+                with mock.patch.object(self.su, "sync_requirements", return_value=(True, "ok")):
+                    self.assertEqual(self.su.main([str(app)]), self.su.EXIT_UPDATED)
+                self.assertEqual(Path(app, "requirements.txt").read_text(), "a\nb\n")
+
+    def test_failed_first_install_restores_the_image_code(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src, app = self._shallow_setup(tmp)
+            Path(src, "anibot", "kept.py").write_text("needs a new package")
+            _git(src, "commit", "-qam", "second")
+            Path(app, "anibot").mkdir()
+            Path(app, "anibot", "kept.py").write_text("image code")
+            updater = self.su.Updater(app, "", f"file://{src}", "main")
+            self.assertTrue(updater.pull()[0])
+            self.assertEqual(Path(app, "anibot", "kept.py").read_text(), "needs a new package")
+            updater.rollback()
+            self.assertEqual(Path(app, "anibot", "kept.py").read_text(), "image code")
+            # The baseline counts as ours, so the next run updates normally.
+            self.assertTrue(self.su.Updater(app, "", "", "main").pull()[0])
+
+    def test_inherited_git_dir_is_ignored(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src, app = self._shallow_setup(tmp)
+            other = Path(tmp, "other")
+            other.mkdir()
+            _git(other, "init", "-q")
+            with mock.patch.dict(os.environ, {"GIT_DIR": str(other / ".git"), "GIT_WORK_TREE": str(other)}):
+                self.su.Updater(app, "", f"file://{src}", "main").pull()
+            self.assertTrue(Path(app, ".git").is_dir())
+            self.assertEqual(Path(app, "anibot", "kept.py").read_text(), "one")
+
+    def test_branch_names_are_validated(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src, app = self._shallow_setup(tmp)
+            for bad in ("--upload-pack=touch x", "a..b", "-x"):
+                with self.subTest(bad=bad), self.assertRaises(self.su.UpdateError):
+                    self.su.Updater(app, "", f"file://{src}", bad).pull()
+
+    def test_bad_branch_leaves_folder_alone_and_retry_keeps_baseline(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src, app = Path(tmp, "src"), Path(tmp, "app")
+            src.mkdir()
+            app.mkdir()
+            _git(src, "init", "-q", "-b", "main")
+            Path(src, "f.txt").write_text("one")
+            _git(src, "add", ".")
+            _git(src, "commit", "-qm", "first")
+            Path(app, "f.txt").write_text("image")
+            with self.assertRaises(self.su.UpdateError):
+                self.su.Updater(app, "", f"file://{src}", "a..b").pull()
+            self.assertFalse(Path(app, ".git").exists())
+            # An interrupted first run (git init done, no commit yet) still records a baseline.
+            _git(app, "init", "-q")
+            _git(app, "remote", "add", "origin", f"file://{src}")
+            updater = self.su.Updater(app, "", "", "main")
+            self.assertTrue(updater.pull()[0])
+            self.assertTrue(updater.previous)
+            updater.rollback()
+            self.assertEqual(Path(app, "f.txt").read_text(), "image")
+
+    def test_baseline_without_its_ref_still_counts_as_ours(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src, app = self._shallow_setup(tmp)
+            Path(app, "anibot").mkdir()
+            Path(app, "anibot", "kept.py").write_text("image code")
+            updater = self.su.Updater(app, "", f"file://{src}", "main")
+            updater._prepare_repo()
+            updater._commit_baseline()
+            # Simulate a crash before the deployed ref was written.
+            for ref in _git(app, "for-each-ref", "--format=%(refname)", "refs/anibot").stdout.split():
+                _git(app, "update-ref", "-d", ref)
+            self.assertTrue(self.su.Updater(app, "", "", "main").pull()[0])
+            self.assertEqual(Path(app, "anibot", "kept.py").read_text(), "one")
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "reads /proc")
+    def test_timeout_kills_the_whole_process_group(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pid_file = Path(tmp, "child.pid")
+            code = (
+                "import subprocess, sys, time;"
+                "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']);"
+                f"open({str(pid_file)!r}, 'w').write(str(p.pid));"
+                "time.sleep(60)"
+            )
+            with self.assertRaises(self.su.subprocess.TimeoutExpired):
+                self.su.run_in_group([sys.executable, "-c", code], Path(tmp), 2)
+            self.assertTrue(_process_gone(int(pid_file.read_text())), "pip's child survived the timeout")
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "reads /proc")
+    def test_outer_killpg_on_the_updater_also_stops_pip(self):
+        import signal
+        import subprocess
+        import tempfile
+        import time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pid_file = Path(tmp, "child.pid")
+            pip_like = (
+                "import subprocess, sys, time;"
+                "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']);"
+                f"open({str(pid_file)!r}, 'w').write(str(p.pid));"
+                "time.sleep(60)"
+            )
+            updater_like = (
+                "import importlib.util, sys;"
+                f"spec = importlib.util.spec_from_file_location('su', {str(PROJECT_ROOT / "scripts" / "self_update.py")!r});"
+                "su = importlib.util.module_from_spec(spec); spec.loader.exec_module(su);"
+                f"su.run_in_group([sys.executable, '-c', {pip_like!r}], su.Path({tmp!r}), 120)"
+            )
+            # The bot starts the updater in its own session and kills that group on timeout.
+            updater = subprocess.Popen([sys.executable, "-c", updater_like], start_new_session=True)
+            for _ in range(100):
+                if pid_file.exists() and pid_file.read_text():
+                    break
+                time.sleep(0.1)
+            os.killpg(updater.pid, signal.SIGKILL)
+            updater.wait()
+            self.assertTrue(_process_gone(int(pid_file.read_text())), "pip's child survived the outer kill")
+
+    def test_env_overrides_stored_settings(self):
+        stored = {"token": "db-token", "repo": "a/db", "branch": "dev"}
+        with mock.patch.dict(os.environ, {"GIT_TOKEN": "", "GIT_REPO": "", "GIT_BRANCH": ""}):
+            self.assertEqual(self.su.resolve_settings(stored), ("db-token", "https://github.com/a/db.git", "dev"))
+        with mock.patch.dict(os.environ, {"GIT_TOKEN": "env", "GIT_REPO": "a/env", "GIT_BRANCH": "x"}):
+            self.assertEqual(self.su.resolve_settings(stored), ("env", "https://github.com/a/env.git", "x"))
+
+
+class TestGitCommand(unittest.TestCase):
+    def setUp(self):
+        from pyrogram.enums import ChatType
+
+        from anibot.plugins import gitpull
+
+        self.gitpull = gitpull
+        self.handler = inspect.unwrap(gitpull.git_cmd)
+        self.message = mock.MagicMock()
+        self.message.reply_text = mock.AsyncMock()
+        self.message.delete = mock.AsyncMock()
+        self.message.chat = SimpleNamespace(id=12345, type=ChatType.PRIVATE)
+        self.ChatType = ChatType
+
+    def _run(self, text, **patches):
+
+        self.message.text = text
+        set_config = mock.AsyncMock()
+        with mock.patch.object(self.gitpull, "set_config", set_config), \
+                mock.patch.object(self.gitpull, "get_config", mock.AsyncMock(return_value={})):
+            _drive(self.handler(None, self.message))
+        return set_config
+
+    def test_token_is_saved_and_message_deleted(self):
+        set_config = self._run("/git token ghp_secret")
+        self.message.delete.assert_awaited_once()
+        set_config.assert_awaited_once_with("git", token="ghp_secret")
+        self.assertNotIn("ghp_secret", str(self.message.reply_text.await_args))
+
+    def test_repo_and_help(self):
+        set_config = self._run("/git repo lostb053/ani-info")
+        set_config.assert_awaited_once_with("git", repo="https://github.com/lostb053/ani-info.git")
+        self._run("/git")
+        self.assertIn("/git token TOKEN", self.message.reply_text.await_args.args[0])
+        self.message.delete.assert_not_awaited()
+
+
+class TestGenerateSession(unittest.TestCase):
+    def setUp(self):
+        from pyrogram.enums import ChatType
+
+        from anibot.plugins import session
+
+        self.session = session
+        self.ChatType = ChatType
+        session._LOGINS.clear()
+
+    def tearDown(self):
+        self.session._LOGINS.clear()
+
+    def _message(self, text):
+        msg = mock.MagicMock()
+        msg.text = text
+        msg.from_user.id = 12345
+        msg.chat = SimpleNamespace(id=12345, type=self.ChatType.PRIVATE)
+        msg.reply_text = mock.AsyncMock()
+        msg.delete = mock.AsyncMock()
+        return msg
+
+    def test_failed_answer_of_a_replaced_login_spares_the_new_one(self):
+        from pyrogram.errors import RPCError
+
+        old_client, new_client = mock.AsyncMock(), mock.AsyncMock()
+        old = self.session.LoginState(client=old_client)
+        new = self.session.LoginState(client=new_client)
+        self.session._LOGINS[12345] = old
+
+        async def flow():
+            msg = self._message("+49 170 1234567")
+
+            async def delete():
+                # A second /generatesession replaces the login while this delete is pending.
+                self.session._LOGINS[12345] = new
+                raise RPCError()
+
+            msg.delete.side_effect = delete
+            await self.session.login_reply(None, msg)
+
+        _drive(flow())
+        self.assertIs(self.session._LOGINS[12345], new)
+        new_client.disconnect.assert_not_awaited()
+        old_client.disconnect.assert_awaited()
+
+    def test_code_cleanup(self):
+        self.assertEqual(self.session.clean_code("1 2 3 4 5"), "12345")
+        self.assertEqual(self.session.clean_code("1-2-3"), "123")
+        self.assertEqual(self.session.clean_phone("+49 170 123-45 67"), "+491701234567")
+
+    def test_full_login_with_password_saves_session_and_restarts(self):
+
+        from pyrogram.errors import SessionPasswordNeeded
+
+        login_client = mock.AsyncMock()
+        login_client.send_code.return_value = SimpleNamespace(phone_code_hash="hash")
+        login_client.sign_in.side_effect = SessionPasswordNeeded()
+        login_client.get_me.return_value = SimpleNamespace(id=7, username="me")
+        login_client.export_session_string.return_value = "SESSION-STRING"
+        set_config = mock.AsyncMock()
+
+        async def flow():
+            state = self.session.LoginState(client=login_client)
+            self.session._LOGINS[12345] = state
+            for text in ("+49 170 1234567", "1 2 3 4 5", " /hunter2 "):
+                msg = self._message(text)
+                await self.session.login_reply(None, msg)
+                msg.delete.assert_awaited_once()
+            return msg
+
+        with mock.patch.object(self.session, "set_config", set_config), \
+                mock.patch.object(self.session, "_restart", mock.AsyncMock()) as restart, \
+                self.assertLogs(self.session.logger, "INFO") as logs:
+            last = _drive(flow())
+        login_client.send_code.assert_awaited_once_with("+491701234567")
+        login_client.sign_in.assert_awaited_once_with("+491701234567", "hash", "12345")
+        login_client.check_password.assert_awaited_once_with(" /hunter2 ")
+        set_config.assert_awaited_once_with("user_session", session="SESSION-STRING", account="@me", user_id=7)
+        restart.assert_awaited_once()
+        self.assertEqual(self.session._LOGINS, {})
+        login_client.disconnect.assert_awaited()
+        joined = "\n".join(logs.output) + str(last.reply_text.await_args_list)
+        for secret in ("SESSION-STRING", "hunter2", "12345\"", "1701234567"):
+            self.assertNotIn(secret, joined)
+
+    def test_undeletable_answer_stops_login(self):
+
+        from pyrogram.errors import RPCError
+
+        login_client = mock.AsyncMock()
+
+        async def flow():
+            self.session._LOGINS[12345] = self.session.LoginState(client=login_client)
+            msg = self._message("+49 170 1234567")
+            msg.delete.side_effect = RPCError()
+            await self.session.login_reply(None, msg)
+            return msg
+
+        msg = _drive(flow())
+        self.assertEqual(self.session._LOGINS, {})
+        login_client.send_code.assert_not_awaited()
+        self.assertIn("could not delete", msg.reply_text.await_args.args[0])
+
+    def test_cancel_during_sign_in_wins_over_saving(self):
+
+        login_client = mock.AsyncMock()
+        set_config = mock.AsyncMock()
+
+        async def flow():
+            state = self.session.LoginState(client=login_client, step=self.session.STEP_CODE)
+            self.session._LOGINS[12345] = state
+
+            async def sign_in(*args):
+                # /cancel lands while Telegram is still checking the code.
+                await self.session.login_reply(None, self._message("/cancel"))
+                return SimpleNamespace(id=7)
+
+            login_client.sign_in.side_effect = sign_in
+            await self.session.login_reply(None, self._message("1 2 3 4 5"))
+
+        with mock.patch.object(self.session, "set_config", set_config), \
+                mock.patch.object(self.session, "_restart", mock.AsyncMock()) as restart:
+            _drive(flow())
+        set_config.assert_not_awaited()
+        restart.assert_not_awaited()
+        login_client.export_session_string.assert_not_awaited()
+
+    def test_cancel_and_other_commands(self):
+
+        login_client = mock.AsyncMock()
+
+        async def flow():
+            self.session._LOGINS[12345] = self.session.LoginState(client=login_client)
+            other = self._message("/anime naruto")
+            await self.session.login_reply(None, other)
+            other.delete.assert_not_awaited()
+            self.assertIn(12345, self.session._LOGINS)
+            await self.session.login_reply(None, self._message("/cancel"))
+
+        _drive(flow())
+        self.assertEqual(self.session._LOGINS, {})
+        login_client.disconnect.assert_awaited()
+
+
+class TestUserSessionChoice(unittest.TestCase):
+    def test_stored_session_wins_and_bad_one_falls_back_to_env(self):
+
+        import anibot.__main__ as main_mod
+
+        started = []
+
+        def build(session_string):
+            client = mock.AsyncMock()
+            if session_string == "stored-bad":
+                client.start.side_effect = RuntimeError("revoked")
+            client.start.side_effect = client.start.side_effect or (lambda: started.append(session_string))
+            return client
+
+        for stored, env, expected in (
+            ("stored-ok", "env", ["stored-ok"]),
+            ("stored-bad", "env", ["env"]),
+            ("", "env", ["env"]),
+            ("", "", []),
+        ):
+            started.clear()
+            with self.subTest(stored=stored, env=env), \
+                    mock.patch.object(main_mod, "get_stored_user_session", mock.AsyncMock(return_value=stored)), \
+                    mock.patch.object(main_mod, "ENV_USER_SESSION", env), \
+                    mock.patch.object(main_mod, "build_user_client", side_effect=build), \
+                    mock.patch.object(main_mod.anibot, "user_client", None):
+                client = _drive(main_mod._start_user_client())
+                self.assertEqual(started, expected)
+                self.assertIs(main_mod.anibot.user_client, client)
+                self.assertEqual(client is None, not expected)
 
 
 if __name__ == "__main__":

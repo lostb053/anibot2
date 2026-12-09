@@ -4,13 +4,15 @@ import asyncio
 import logging
 import os
 import secrets
+from contextlib import suppress
 from datetime import UTC, datetime
 
 from aiohttp import web
-from pyrogram import idle
+from pyrogram import Client, idle
 
-from . import BOT_NAME, BOT_TOKEN, anibot, close_session, has_user, user
+from . import BOT_NAME, BOT_TOKEN, ENV_USER_SESSION, anibot, build_user_client, close_session
 from .plugins.livechartme import start_livechart_scheduler, stop_livechart_scheduler
+from .utils.bot_config import get_stored_user_session
 from .utils.data_parser import get_taxonomy_response
 from .utils.db import _close_db, get_collection, init_db
 from .utils.helper import (
@@ -122,19 +124,49 @@ async def _start_oauth_server() -> web.AppRunner:
     return runner
 
 
+async def _start_user_client() -> Client | None:
+    """Start the optional user account: the /generatesession one first, then USER_SESSION.
+
+    A stored session that no longer works (logged out from another device, say) falls
+    back to the .env one, so a stale database entry cannot take the preview cache down.
+    """
+    try:
+        stored = await get_stored_user_session()
+    except Exception:
+        logger.warning("Could not read the stored user session; using USER_SESSION", exc_info=True)
+        stored = ""
+    candidates = [("stored /generatesession", stored), ("USER_SESSION from .env", ENV_USER_SESSION)]
+    seen: set[str] = set()
+    for label, session_string in candidates:
+        if not session_string or session_string in seen:
+            continue
+        seen.add(session_string)
+        client = build_user_client(session_string)
+        try:
+            await client.start()
+        except Exception as exc:
+            logger.warning("User session (%s) failed to start: %s", label, type(exc).__name__)
+            with suppress(Exception):
+                await client.stop()
+            continue
+        logger.info("User client started with the %s session.", label)
+        anibot.user_client = client
+        return client
+    anibot.user_client = None
+    return None
+
+
 async def main() -> None:
     """Initialize database, web server, Telegram clients, schedulers, and idle loop."""
     bot_started = False
-    user_started = False
+    user: Client | None = None
     oauth_runner: web.AppRunner | None = None
     try:
         await init_db()
         oauth_runner = await _start_oauth_server()
         await anibot.start()
         bot_started = True
-        if has_user and user is not None:
-            await user.start()
-            user_started = True
+        user = await _start_user_client()
         start_helper_scheduler()
         start_livechart_scheduler()
         await idle()
@@ -146,7 +178,7 @@ async def main() -> None:
                 await oauth_runner.cleanup()
             except Exception:
                 logger.exception("Error while stopping OAuth server")
-        if user_started and user is not None:
+        if user is not None:
             try:
                 await user.stop()
             except ConnectionError:

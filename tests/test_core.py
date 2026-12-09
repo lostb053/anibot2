@@ -8,21 +8,26 @@ in a sandbox without network access, MongoDB, or Telegram credentials.
     python -W error -m unittest discover -s tests -v
 """
 
-from types import SimpleNamespace
 import ast
+import contextlib
 import enum
 import functools
 import importlib
 import importlib.util
+import inspect
 import json
 import os
-from pathlib import Path
 import re
+import secrets
 import sys
 import types
 import unittest
-from unittest import mock
 import warnings
+from datetime import UTC, datetime
+from pathlib import Path
+from types import SimpleNamespace
+from typing import ClassVar
+from unittest import mock
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 PACKAGE_ROOT = PROJECT_ROOT / "anibot"
@@ -39,6 +44,7 @@ os.environ.setdefault("OWNER_ID", "12345")
 
 CHANNEL_ID = -1002147483647  # worst-case realistic owner token in callback_data
 MAX_CALLBACK_BYTES = 64
+FAKE_BEARER = "fake-anilist-bearer"  # dummy OAuth value used by the auth tests
 
 
 # ---------------------------------------------------------------------------
@@ -61,6 +67,31 @@ def _register(name: str, module: types.ModuleType) -> types.ModuleType:
     return module
 
 
+@contextlib.contextmanager
+def _patch_dp(name, new=mock.DEFAULT, **kwargs):
+    """Patch `name` in every data_parser module that holds it.
+
+    data_parser is a package of topic modules that import shared helpers by name,
+    so patching only the package attribute would miss the copies the functions use.
+    """
+    from anibot.utils import data_parser
+
+    original = getattr(data_parser, name)
+    if new is mock.DEFAULT:
+        factory = mock.AsyncMock if inspect.iscoroutinefunction(original) else mock.MagicMock
+        new = factory(**kwargs)
+    # The package imports all of its submodules, so they are already in sys.modules.
+    prefix = data_parser.__name__ + "."
+    modules = [data_parser] + [
+        module for module_name, module in list(sys.modules.items()) if module_name.startswith(prefix)
+    ]
+    with contextlib.ExitStack() as stack:
+        for module in modules:
+            if getattr(module, name, None) is original:
+                stack.enter_context(mock.patch.object(module, name, new))
+        yield new
+
+
 class _Filter:
     """Composable stand-in for pyrogram filters (supports &, |, ~ and calling)."""
 
@@ -81,6 +112,13 @@ class _Filter:
 
 
 def _install_pyrogram_stub() -> None:
+    _install_pyrogram_client()
+    _install_pyrogram_filters_and_enums()
+    _install_pyrogram_errors()
+    _install_pyrogram_types()
+
+
+def _install_pyrogram_client() -> None:
     pyrogram = _register("pyrogram", types.ModuleType("pyrogram"))
 
     class Client:
@@ -108,6 +146,8 @@ def _install_pyrogram_stub() -> None:
     pyrogram.Client = Client
     pyrogram.idle = idle
 
+
+def _install_pyrogram_filters_and_enums() -> None:
     filters_mod = _register("pyrogram.filters", types.ModuleType("pyrogram.filters"))
     for attr in ("command", "regex", "user", "private", "group", "text", "chat", "create"):
         setattr(filters_mod, attr, _Filter())
@@ -124,6 +164,8 @@ def _install_pyrogram_stub() -> None:
     _register("pyrogram.enums.parse_mode", types.ModuleType("pyrogram.enums.parse_mode"))
     sys.modules["pyrogram.enums.parse_mode"].ParseMode = enums_mod.ParseMode
 
+
+def _install_pyrogram_errors() -> None:
     errors_mod = _register("pyrogram.errors", types.ModuleType("pyrogram.errors"))
 
     class RPCError(Exception):
@@ -147,6 +189,8 @@ def _install_pyrogram_stub() -> None:
 
     errors_mod.__getattr__ = _errors_getattr
 
+
+def _install_pyrogram_types() -> None:
     types_mod = _register("pyrogram.types", types.ModuleType("pyrogram.types"))
 
     class InlineKeyboardButton:
@@ -321,15 +365,26 @@ class TestCoreRuntimeConfig(unittest.TestCase):
     def test_empty_env_overrides_fall_back_to_defaults(self):
         _, triggers, redirect = self._reload_anibot(TRIGGERS="", ANILIST_REDIRECT_URL="")
         self.assertEqual(triggers, ["/", "!"])
-        self.assertTrue(redirect.startswith("https://"))
+        self.assertEqual(redirect, "https://anilist.co/api/v2/oauth/pin")
+        self.assertEqual(self._reload_anibot(ANILIST_REDIRECT_URL="https://me.example/anilist")[2],
+                         "https://me.example/anilist")
+
+    def test_webapp_url_never_derives_from_the_pin_page(self):
+        import anibot
+
+        with mock.patch.dict(os.environ, {"WEBAPP_URL": ""}):
+            for redirect, expected in (("", ""), ("https://anilist.co/api/v2/oauth/pin", ""),
+                                       ("https://me.example/anilist", "https://me.example/app")):
+                with self.subTest(redirect=redirect), mock.patch.dict(os.environ, {"ANILIST_REDIRECT_URL": redirect}):
+                    self.assertEqual(anibot._default_webapp_url(), expected)
 
     def test_invalid_integer_env_raises_clear_error(self):
         import anibot
 
         try:
-            with mock.patch.dict(os.environ, {"API_ID": "not-a-number"}):
-                with self.assertRaisesRegex(RuntimeError, "API_ID"):
-                    importlib.reload(anibot)
+            with mock.patch.dict(os.environ, {"API_ID": "not-a-number"}), \
+                    self.assertRaisesRegex(RuntimeError, "API_ID"):
+                importlib.reload(anibot)
         finally:
             importlib.reload(anibot)
 
@@ -482,9 +537,9 @@ class TestHelperUtilities(unittest.TestCase):
         )
         char_result = ("https://img/c", ["caption", True], [999999, True])
         markups = [
-            get_btns("ANIME", CHANNEL_ID, anime_result, lsqry="abcdef", lspage=99, auth=True),
-            get_btns("AIRING", CHANNEL_ID, airing_result, lsqry="abcdef", lspage=99, auth=True),
-            get_btns("CHARACTER", CHANNEL_ID, char_result, lsqry="abcdef", lspage=99, auth=True),
+            get_btns("ANIME", CHANNEL_ID, anime_result, list_query="abcdef", list_page=99, auth=True),
+            get_btns("AIRING", CHANNEL_ID, airing_result, list_query="abcdef", list_page=99, auth=True),
+            get_btns("CHARACTER", CHANNEL_ID, char_result, list_query="abcdef", list_page=99, auth=True),
             get_btns("SCHEDULED", CHANNEL_ID, [3]),
         ]
         for markup in markups:
@@ -519,28 +574,41 @@ class TestHelperUtilities(unittest.TestCase):
         self.assertRegex(key, r"^[0-9a-f]{6}$")
 
     def test_ordinals_and_durations(self):
-        from anibot.utils.helper import make_it_rw, pos_no
+        from anibot.utils.helper import format_duration_ms, ordinal_suffix
 
-        self.assertEqual([pos_no(n) for n in (1, 2, 3, 4, 11, 12, 13, 21, 22, 101)],
+        self.assertEqual([ordinal_suffix(n) for n in (1, 2, 3, 4, 11, 12, 13, 21, 22, 101)],
                          ["st", "nd", "rd", "th", "th", "th", "th", "st", "nd", "st"])
-        self.assertEqual(pos_no(""), "th")
-        self.assertEqual(make_it_rw(0), "0 Seconds")
-        self.assertEqual(make_it_rw(-5), "0 Seconds")
+        self.assertEqual(ordinal_suffix(""), "th")
+        self.assertEqual(format_duration_ms(0), "0 Seconds")
+        self.assertEqual(format_duration_ms(-5), "0 Seconds")
         self.assertEqual(
-            make_it_rw(((1 * 24 + 1) * 60 + 1) * 60 * 1000 + 1000 + 1),
+            format_duration_ms(((1 * 24 + 1) * 60 + 1) * 60 * 1000 + 1000 + 1),
             "1 Days, 1 Hours, 1 Minutes, 1 Seconds, 1 ms",
         )
 
-    def test_season_and_day_helpers(self):
-        from anibot.utils.helper import cflag, day_, season_
+    def test_format_countdown_drops_seconds(self):
+        from anibot.utils.helper import format_countdown
 
-        season, year = season_()
+        self.assertEqual(format_countdown(0), "")
+        self.assertEqual(format_countdown(-3), "")
+        self.assertEqual(format_countdown(45), "Less than a minute")
+        self.assertEqual(format_countdown(60), "1 Minutes")
+        self.assertEqual(format_countdown(372800), "4 Days, 7 Hours, 33 Minutes")
+
+    def test_season_and_day_helpers(self):
+        from anibot.utils.helper import (
+            country_to_flag,
+            get_current_season,
+            get_weekday_name,
+        )
+
+        season, year = get_current_season()
         self.assertIn(season, ("WINTER", "SPRING", "SUMMER", "FALL"))
         self.assertIsInstance(year, int)
-        self.assertEqual(day_(0), "Monday")
-        self.assertEqual(day_(6), "Sunday")
-        self.assertEqual(cflag("XX"), "")
-        self.assertTrue(cflag("JP"))
+        self.assertEqual(get_weekday_name(0), "Monday")
+        self.assertEqual(get_weekday_name(6), "Sunday")
+        self.assertEqual(country_to_flag("XX"), "")
+        self.assertTrue(country_to_flag("JP"))
 
     def test_get_thread_id_requires_topic_message(self):
         from anibot.utils.helper import get_thread_id
@@ -591,8 +659,732 @@ class TestHelperUtilities(unittest.TestCase):
 # ---------------------------------------------------------------------------
 
 
+class TestOAuthState(unittest.TestCase):
+    def setUp(self):
+        from anibot.utils import helper
+
+        self.helper = helper
+
+    @async_test
+    async def test_create_and_consume_once(self):
+        from datetime import datetime
+
+        store = {}
+
+        async def insert_one(doc):
+            store[doc["_id"]] = doc
+
+        async def find_one_and_delete(query):
+            return store.pop(query["_id"], None)
+
+        coll = mock.MagicMock(insert_one=insert_one, find_one_and_delete=find_one_and_delete)
+        with mock.patch.object(self.helper, "OAUTH_STATES", coll):
+            token = await self.helper.create_oauth_state(4242)
+            self.assertGreaterEqual(len(token), 32)
+            self.assertRegex(token, r"^[A-Za-z0-9_-]+$")  # safe in a URL without encoding
+            self.assertEqual(await self.helper.consume_oauth_state(token), 4242)
+            self.assertIsNone(await self.helper.consume_oauth_state(token))
+            self.assertIsNone(await self.helper.consume_oauth_state(""))
+
+            token = await self.helper.create_oauth_state(4242)
+            store[token]["created_at"] = datetime(2000, 1, 1, tzinfo=UTC)
+            self.assertIsNone(await self.helper.consume_oauth_state(token))
+
+            token = await self.helper.create_oauth_state(4242)
+            store[token]["created_at"] = store[token]["created_at"].replace(tzinfo=None)
+            self.assertEqual(await self.helper.consume_oauth_state(token), 4242)
+
+    @async_test
+    async def test_callback_server_requires_valid_state(self):
+        import anibot.__main__ as entry
+
+        request = mock.MagicMock()
+        request.query = {"code": "abc", "state": "bogus"}
+        with mock.patch.object(entry, "BOT_NAME", "@testbot"), \
+                mock.patch.object(entry, "consume_oauth_state", mock.AsyncMock(return_value=None)), \
+                mock.patch.object(entry, "AUTH_USERS") as auth_users:
+            auth_users.insert_one = mock.AsyncMock()
+            response = await entry._oauth_anilist(request)
+        self.assertEqual(response.status, 400)
+        auth_users.insert_one.assert_not_awaited()
+
+    @async_test
+    async def test_callback_server_stores_owner_and_random_link_token(self):
+        from aiohttp import web
+
+        import anibot.__main__ as entry
+
+        request = mock.MagicMock()
+        request.query = {"code": "abc", "state": "good"}
+        with mock.patch.object(entry, "BOT_NAME", "@testbot"), \
+                mock.patch.object(entry, "consume_oauth_state", mock.AsyncMock(return_value=4242)), \
+                mock.patch.object(entry, "AUTH_USERS") as auth_users:
+            auth_users.insert_one = mock.AsyncMock()
+            with self.assertRaises(web.HTTPFound) as redirect:
+                await entry._oauth_anilist(request)
+        doc = auth_users.insert_one.await_args.args[0]
+        self.assertEqual((doc["code"], doc["id"], doc["owner"]), ("abc", "pending", 4242))
+        self.assertGreaterEqual(len(doc["link_token"]), 32)
+        self.assertEqual(
+            redirect.exception.location,
+            f"https://telegram.me/testbot?start=code_{doc['link_token']}",
+        )
+
+
+class TestOAuthCodeExchange(unittest.TestCase):
+    def setUp(self):
+        from anibot.plugins import anilist
+
+        self.anilist = anilist
+        self.message = mock.MagicMock()
+        self.message.from_user.id = 4242
+        self.message.reply_text = mock.AsyncMock()
+
+    @async_test
+    async def test_already_authorized_still_consumes_pending_code(self):
+        with mock.patch.object(self.anilist, "_is_user_authorized", mock.AsyncMock(return_value=True)), \
+                mock.patch.object(self.anilist, "AUTH_USERS") as auth_users:
+            auth_users.find_one_and_delete = mock.AsyncMock()
+            await self.anilist.code_cmd(" abc ", self.message)
+        self.assertIn("/logout first", self.message.reply_text.await_args.args[0])
+        auth_users.find_one_and_delete.assert_awaited_once_with({"code": "abc", "id": "pending"})
+
+    @async_test
+    async def test_timeout_shows_retry_and_consumes_pending_code(self):
+        import asyncio
+
+        session = mock.MagicMock()
+        session.post.side_effect = asyncio.TimeoutError
+        with mock.patch.object(self.anilist, "_is_user_authorized", mock.AsyncMock(return_value=False)), \
+                mock.patch.object(self.anilist, "get_session", mock.AsyncMock(return_value=session)), \
+                mock.patch.object(self.anilist, "AUTH_USERS") as auth_users:
+            auth_users.find_one_and_delete = mock.AsyncMock()
+            auth_users.insert_one = mock.AsyncMock()
+            await self.anilist.code_cmd("abc", self.message)
+        self.assertIn("retry", self.message.reply_text.await_args.args[0])
+        auth_users.insert_one.assert_not_awaited()
+        auth_users.find_one_and_delete.assert_awaited_once_with({"code": "abc", "id": "pending"})
+
+    @async_test
+    async def test_successful_exchange_asks_for_confirmation_first(self):
+        response = mock.MagicMock()
+        response.json = mock.AsyncMock(return_value={"access_token": FAKE_BEARER})
+        ctx = mock.MagicMock()
+        ctx.__aenter__ = mock.AsyncMock(return_value=response)
+        ctx.__aexit__ = mock.AsyncMock(return_value=False)
+        session = mock.MagicMock()
+        session.post.return_value = ctx
+        profile = {"name": "SomeUser", "siteUrl": "https://anilist.co/user/SomeUser"}
+        with mock.patch.object(self.anilist, "_is_user_authorized", mock.AsyncMock(return_value=False)), \
+                mock.patch.object(self.anilist, "get_session", mock.AsyncMock(return_value=session)), \
+                mock.patch.object(self.anilist, "_fetch_viewer_profile", mock.AsyncMock(return_value=profile)), \
+                mock.patch.object(self.anilist, "OAUTH_PENDING_LINKS") as pending, \
+                mock.patch.object(self.anilist, "AUTH_USERS") as auth_users:
+            pending.insert_one = mock.AsyncMock()
+            auth_users.find_one_and_delete = mock.AsyncMock()
+            auth_users.update_one = mock.AsyncMock()
+            await self.anilist.code_cmd("abc", self.message)
+        auth_users.update_one.assert_not_awaited()
+        doc = pending.insert_one.await_args.args[0]
+        self.assertEqual((doc["user"], doc["token"], doc["name"]), (4242, FAKE_BEARER, "SomeUser"))
+        reply = self.message.reply_text.await_args
+        self.assertIn("SomeUser", reply.args[0])
+        buttons = reply.kwargs["reply_markup"].inline_keyboard[0]
+        self.assertEqual(
+            [b.callback_data for b in buttons],
+            [f"authok_{doc['_id']}_4242", f"authno_{doc['_id']}_4242"],
+        )
+
+    def _confirm_cq(self, data):
+        cq = mock.MagicMock()
+        cq.data = data
+        cq.from_user.id = 4242
+        cq.answer = mock.AsyncMock()
+        cq.edit_message_text = mock.AsyncMock()
+        return cq
+
+    @async_test
+    async def test_confirm_button_saves_token(self):
+        doc = {"_id": "k1", "user": 4242, "token": FAKE_BEARER, "name": "SomeUser", "created_at": _utcnow()}
+        cq = self._confirm_cq("authok_k1_4242")
+        with mock.patch.object(self.anilist, "OAUTH_PENDING_LINKS") as pending, \
+                mock.patch.object(self.anilist, "AUTH_USERS") as auth_users:
+            pending.find_one_and_delete = mock.AsyncMock(return_value=doc)
+            auth_users.find_one = mock.AsyncMock(return_value=None)
+            auth_users.update_one = mock.AsyncMock()
+            await self.anilist.auth_confirm_btn.__wrapped__(None, cq)
+        pending.find_one_and_delete.assert_awaited_once_with({"_id": "k1", "user": 4242})
+        auth_users.update_one.assert_awaited_once_with(
+            {"id": 4242}, {"$set": {"token": FAKE_BEARER}}, upsert=True
+        )
+        self.assertIn("SomeUser", cq.edit_message_text.await_args.args[0])
+
+    @async_test
+    async def test_cancel_or_stale_button_saves_nothing(self):
+        from datetime import timedelta
+
+        fresh = {"_id": "k1", "user": 4242, "token": FAKE_BEARER, "name": "X", "created_at": _utcnow()}
+        stale = dict(fresh, created_at=_utcnow() - timedelta(minutes=11))
+        for data, doc, expected in (
+            ("authno_k1_4242", fresh, "Cancelled"),
+            ("authok_k1_4242", stale, "expired"),
+            ("authok_k1_4242", None, "expired"),
+        ):
+            cq = self._confirm_cq(data)
+            with self.subTest(data=data, doc=bool(doc)), \
+                    mock.patch.object(self.anilist, "OAUTH_PENDING_LINKS") as pending, \
+                    mock.patch.object(self.anilist, "AUTH_USERS") as auth_users:
+                pending.find_one_and_delete = mock.AsyncMock(return_value=doc)
+                auth_users.update_one = mock.AsyncMock()
+                await self.anilist.auth_confirm_btn.__wrapped__(None, cq)
+                auth_users.update_one.assert_not_awaited()
+                self.assertIn(expected, cq.edit_message_text.await_args.args[0])
+
+    @async_test
+    async def test_confirm_refuses_when_already_linked(self):
+        doc = {"_id": "k1", "user": 4242, "token": FAKE_BEARER, "name": "Other", "created_at": _utcnow()}
+        cq = self._confirm_cq("authok_k1_4242")
+        with mock.patch.object(self.anilist, "OAUTH_PENDING_LINKS") as pending, \
+                mock.patch.object(self.anilist, "AUTH_USERS") as auth_users:
+            pending.find_one_and_delete = mock.AsyncMock(return_value=doc)
+            auth_users.find_one = mock.AsyncMock(return_value={"id": 4242, "token": FAKE_BEARER})
+            auth_users.update_one = mock.AsyncMock()
+            await self.anilist.auth_confirm_btn.__wrapped__(None, cq)
+        auth_users.update_one.assert_not_awaited()
+        self.assertIn("/logout first", cq.edit_message_text.await_args.args[0])
+
+    @async_test
+    async def test_auth_cmd_refuses_when_already_linked(self):
+        for chat_id in (4242, -100123):  # private chat and group
+            self.message.reset_mock()
+            self.message.chat.id = chat_id
+            with self.subTest(chat_id=chat_id), \
+                    mock.patch.object(self.anilist, "_is_user_authorized", mock.AsyncMock(return_value=True)), \
+                    mock.patch.object(self.anilist, "create_oauth_state", mock.AsyncMock()) as create_state:
+                await self.anilist.auth_link_cmd.__wrapped__(None, self.message)
+                create_state.assert_not_awaited()
+                self.assertEqual(
+                    self.message.reply_text.await_args.args[0],
+                    "Please /logout first to connect a different account with /auth",
+                )
+
+    @async_test
+    async def test_auth_cmd_explains_code_step_for_pin_redirect(self):
+        self.message.chat.id = 4242
+        for redirect, mentions_code in (("https://anilist.co/api/v2/oauth/pin", True), ("https://me.example/anilist", False)):
+            self.message.reset_mock()
+            with self.subTest(redirect=redirect), \
+                    mock.patch.object(self.anilist, "ANILIST_REDIRECT_URL", redirect), \
+                    mock.patch.object(self.anilist, "TRIGGERS", ["/"]), \
+                    mock.patch.object(self.anilist, "_is_user_authorized", mock.AsyncMock(return_value=False)), \
+                    mock.patch.object(self.anilist, "create_oauth_state", mock.AsyncMock(return_value="st")):
+                await self.anilist.auth_link_cmd.__wrapped__(None, self.message)
+                self.assertEqual("/code" in self.message.reply_text.await_args.kwargs["text"], mentions_code)
+        with mock.patch.object(self.anilist, "ANILIST_REDIRECT_URL", "https://anilist.co/api/v2/oauth/pin"), \
+                mock.patch.object(self.anilist, "TRIGGERS", ["!"]), \
+                mock.patch.object(self.anilist, "_is_user_authorized", mock.AsyncMock(return_value=False)), \
+                mock.patch.object(self.anilist, "create_oauth_state", mock.AsyncMock(return_value="st")):
+            await self.anilist.auth_link_cmd.__wrapped__(None, self.message)
+            self.assertIn("!code your-code", self.message.reply_text.await_args.kwargs["text"])
+
+    @async_test
+    async def test_code_errors_stay_redacted_with_overlapping_prefixes(self):
+        from pyrogram.enums import ChatType
+
+        from anibot.utils import helper
+
+        async def man_code_cmd(client, message):
+            raise RuntimeError("boom")
+
+        self.message.text = "/code example-pin"
+        self.message.caption = None
+        self.message.chat.type = ChatType.PRIVATE
+        with mock.patch.object(helper, "TRIGGERS", ["/", "/c"]), \
+                mock.patch.object(helper, "is_user_ignored", mock.AsyncMock(return_value=False)), \
+                mock.patch.object(helper, "_record_spam_and_check_ban", mock.AsyncMock(return_value=None)), \
+                mock.patch.object(helper, "clog", mock.AsyncMock()) as clog:
+            self.assertEqual(helper._extract_raw_cmd(self.message.text), "ode")
+            await helper.control_user(man_code_cmd)(None, self.message)
+        clog.assert_awaited_once()
+        report = clog.await_args
+        self.assertIn("/code [redacted]", report.args[1])
+        self.assertIn("RuntimeError", report.args[1])
+        self.assertNotIn("example-pin", repr(report))
+        self.assertIsNone(report.kwargs["msg"])
+
+    @async_test
+    async def test_manual_code_rejects_callback_code_of_another_user(self):
+        self.message.text = "/code abc"
+        self.message.caption = None
+        with mock.patch.object(self.anilist, "AUTH_USERS") as auth_users, \
+                mock.patch.object(self.anilist, "code_cmd", mock.AsyncMock()) as code_cmd:
+            auth_users.find_one = mock.AsyncMock(return_value={"code": "abc", "id": "pending", "owner": 111})
+            await self.anilist.man_code_cmd.__wrapped__(None, self.message)
+            code_cmd.assert_not_awaited()
+            self.assertIn("different Telegram account", self.message.reply_text.await_args.args[0])
+
+            auth_users.find_one = mock.AsyncMock(return_value={"code": "abc", "id": "pending"})
+            await self.anilist.man_code_cmd.__wrapped__(None, self.message)
+            code_cmd.assert_not_awaited()  # pre-deploy record with no owner
+
+            auth_users.find_one = mock.AsyncMock(return_value={"code": "abc", "id": "pending", "owner": 4242})
+            await self.anilist.man_code_cmd.__wrapped__(None, self.message)
+            code_cmd.assert_awaited_once_with("abc", self.message)
+
+    def test_cover_urls_not_queued_without_user_session(self):
+        url = "https://img.anili.st/media/1"
+        self.anilist.PIC_LS.clear()
+        with mock.patch.object(self.anilist, "has_user", False):
+            self.anilist._track_pic_url(url)
+        self.assertEqual(self.anilist.PIC_LS, [])
+        with mock.patch.object(self.anilist, "has_user", True):
+            self.anilist._track_pic_url(url)
+            self.anilist._track_pic_url(url)
+        self.assertEqual(self.anilist.PIC_LS, [url])
+        self.anilist.PIC_LS.clear()
+
+
+class TestMediaToImage(unittest.TestCase):
+    """Pin every branch of helper.media_to_image (download, sticker/video conversion, failures)."""
+
+    def setUp(self):
+        import tempfile
+
+        from anibot.utils import helper
+
+        self.helper = helper
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def _run(self, replied, download_ext=".bin", download_ok=True, convert_ok=True, replace_ok=True):
+        tmp = self.tmp.name
+        status = mock.MagicMock()
+        status.edit_text = mock.AsyncMock()
+        status.delete = mock.AsyncMock()
+        client = mock.MagicMock()
+
+        async def download(media, file_name):
+            if not download_ok:
+                return None
+            path = file_name + download_ext
+            Path(path).write_bytes(b"data")
+            return path
+
+        conversions = []
+
+        async def make_output(*args):
+            conversions.append(args)
+            if convert_ok:
+                Path(args[-1]).write_bytes(b"img")
+
+        client.download_media = mock.AsyncMock(side_effect=download)
+        replace = os.replace if replace_ok else mock.MagicMock(side_effect=OSError)
+        with mock.patch.object(self.helper, "DOWN_PATH", tmp), \
+                mock.patch.object(self.helper, "_exec_args", mock.AsyncMock(side_effect=make_output)), \
+                mock.patch.object(self.helper, "take_screen_shot", mock.AsyncMock(side_effect=make_output)), \
+                mock.patch.object(self.helper.asyncio, "sleep", mock.AsyncMock()), \
+                mock.patch.object(self.helper.os, "replace", replace):
+            result = _drive(self.helper.media_to_image(client, None, status, replied))
+        edits = [c.args[0] for c in status.edit_text.await_args_list]
+        leftovers = sorted(name.rsplit(".", 1)[-1] for name in os.listdir(tmp))
+        suffix = os.path.splitext(result)[1] if result else None
+        for args in conversions:
+            # Every converter reads the downloaded file and writes the path that gets returned.
+            source, target = (args[-2], args[-1]) if len(args) > 3 else (args[0], args[2])
+            self.assertTrue(source.startswith(os.path.join(tmp, "")) and source.endswith(download_ext))
+            self.assertEqual(target if convert_ok else None, result)
+            if len(args) > 3:
+                self.assertEqual(args[:-2], ("lottie_convert.py", "--frame", "0", "-if", "lottie", "-of", "png"))
+        return suffix, edits, leftovers, status.delete.await_count
+
+    @staticmethod
+    def _replied(**kwargs):
+        fields = {"photo": None, "sticker": None, "animation": None, "video": None}
+        fields.update(kwargs)
+        return SimpleNamespace(**fields)
+
+    @staticmethod
+    def _sticker(file_name="s.webp", animated=False, video=False):
+        return SimpleNamespace(file_name=file_name, is_animated=animated, is_video=video)
+
+    def test_branches(self):
+        photo = self._replied(photo=object())
+        tgs = self._replied(sticker=self._sticker("a.tgs", animated=True))
+        webm = self._replied(sticker=self._sticker("v.webm", video=True))
+        webp = self._replied(sticker=self._sticker("s.webp"))
+        video = self._replied(video=object())
+        cases = [
+            (self._replied(), {}, (None, ["Media Type Is Invalid !"], [], 1)),
+            (photo, {"download_ok": False}, (None, ["Failed to download media."], [], 1)),
+            (photo, {"download_ext": ".jpg"}, (".jpg", [], ["jpg"], 0)),
+            (tgs, {}, (".png", [], ["png"], 0)),
+            (tgs, {"convert_ok": False}, (None, ["Failed to convert animated sticker to image."], [], 1)),
+            (webm, {}, (".jpg", ["`Converting Media To Image ...`"], ["jpg"], 0)),
+            (video, {"convert_ok": False},
+             (None, ["`Converting Media To Image ...`", "Failed to extract image frame from media."], [], 1)),
+            (webp, {"download_ext": ".webp"}, (".png", [], ["png"], 0)),
+            (webp, {"download_ext": ".webp", "replace_ok": False}, (None, ["```Sticker not found...```"], [], 1)),
+        ]
+        for replied, kwargs, expected in cases:
+            for name in os.listdir(self.tmp.name):
+                os.remove(os.path.join(self.tmp.name, name))
+            with self.subTest(replied=replied, **kwargs):
+                self.assertEqual(self._run(replied, **kwargs), expected)
+
+
+class TestNewAniListFeatures(unittest.TestCase):
+    def setUp(self):
+        from anibot.plugins import anilist
+        from anibot.utils import data_parser
+
+        self.dp = data_parser
+        self.anilist = anilist
+
+    def _query(self, payload):
+        return _patch_dp("_query_anilist", mock.AsyncMock(return_value=payload))
+
+    @async_test
+    async def test_mutation_refresh_uses_current_chat_policy(self):
+        cover, caption = "https://example.com/cover.jpg", "Media details"
+        adult_meta = [101, False, "", False, "True"]
+        safe_meta = [101, False, "", False, "False"]
+        filtered_chat, open_chat = -10011, -10022
+        cases = [
+            ("ANIME", (cover, caption, adult_meta, 99, None), None, filtered_chat, True),
+            ("ANIME", (cover, [caption, True], adult_meta), "abc", filtered_chat, True),
+            ("MANGA", (cover, [caption, True, "https://example.com"], adult_meta), "abc", filtered_chat, True),
+            ("AIRING", ([cover, caption], ["https://example.com", True], adult_meta), "abc", filtered_chat, True),
+            ("ANIME", (cover, caption, adult_meta, None, None), None, open_chat, False),
+            ("ANIME", (cover, caption, safe_meta, None, None), None, filtered_chat, False),
+            ("CHARACTER", (cover, [caption, True], [101, True]), "abc", filtered_chat, False),
+            ("ANIME", (cover, caption, adult_meta, None, None), None, None, True),
+        ]
+        for media_type, result, query, chat_id, restricted in cases:
+            with self.subTest(media_type=media_type, query=query, chat_id=chat_id, restricted=restricted):
+                cq = SimpleNamespace(
+                    message=None if chat_id is None else SimpleNamespace(chat=SimpleNamespace(id=chat_id)),
+                    from_user=SimpleNamespace(id=7),
+                    edit_message_media=mock.AsyncMock(),
+                )
+                lookup = mock.AsyncMock(
+                    side_effect=lambda key: key if key["_id"] == filtered_chat else None
+                )
+                with mock.patch.object(self.anilist.SFW_GROUPS, "find_one", lookup):
+                    await self.anilist._refresh_media_message(
+                        cq, media_type, result, query, 1 if query else None, 7
+                    )
+                if chat_id is None:
+                    cq.edit_message_media.assert_not_awaited()
+                    continue
+                cq.edit_message_media.assert_awaited_once()
+                args, kwargs = cq.edit_message_media.await_args
+                photo, markup = args[0], kwargs["reply_markup"]
+                if restricted:
+                    lookup.assert_awaited_once_with({"_id": chat_id})
+                    self.assertIn(photo.media, self.anilist.no_pic)
+                    self.assertIn("18+", photo.caption)
+                    self.assertNotIn(caption, photo.caption)
+                    if query:
+                        self.assertEqual(
+                            [btn.text for row in markup.inline_keyboard for btn in row], ["Next"]
+                        )
+                    else:
+                        self.assertIsNone(markup)
+                else:
+                    self.assertEqual((photo.media, photo.caption), (cover, caption))
+
+    @async_test
+    async def test_anime_details_follow_current_group_filter(self):
+        chat_id = -100123
+        buttons = self.anilist.get_btns("ANIME", user=123, result=[None, None, [101]])
+        media = {
+            "description": "Synopsis",
+            "characters": {"edges": [{"node": {"name": {"full": "Cast member"}}}]},
+            "relations": {"edges": [{"node": {"title": {"romaji": "Related title"}}}]},
+        }
+        for callback in _all_callback_data(buttons):
+            for filtered, rating, allowed in (
+                (True, {"isAdult": True}, False),
+                (True, {}, False),
+                (True, {"isAdult": False}, True),
+                (False, {"isAdult": True}, True),
+            ):
+                with self.subTest(action=callback.split("_")[0], filtered=filtered, rating=rating):
+                    cq = SimpleNamespace(
+                        data=callback,
+                        message=SimpleNamespace(chat=SimpleNamespace(id=chat_id)),
+                        answer=mock.AsyncMock(),
+                    )
+                    policy = mock.AsyncMock(return_value={"_id": chat_id} if filtered else None)
+                    with self._query({"data": {"Media": media | rating}}) as query, \
+                         mock.patch.object(self.anilist.SFW_GROUPS, "find_one", policy), \
+                         mock.patch.object(self.anilist, "_edit_media_safe", mock.AsyncMock()) as edit:
+                        await self.anilist.additional_info_btn.__wrapped__(None, cq)
+                    policy.assert_awaited_once_with({"_id": chat_id})
+                    self.assertRegex(query.await_args.args[0], r"\bisAdult\b")
+                    if allowed:
+                        edit.assert_awaited_once()
+                        self.assertEqual(edit.await_args.args[1], "https://img.anili.st/media/101")
+                    else:
+                        edit.assert_not_awaited()
+                        self.assertTrue(cq.answer.await_args.kwargs["show_alert"])
+
+    def test_relations_drop_adult_and_unrated_titles_in_filtered_groups(self):
+        media = {"isAdult": False, "relations": {"edges": [
+            {"node": {"title": {"romaji": "Safe"}, "type": "ANIME", "isAdult": False}, "relationType": "SEQUEL"},
+            {"node": {"title": {"romaji": "Adult"}, "type": "ANIME", "isAdult": True}, "relationType": "SPIN_OFF"},
+            {"node": {"title": {"romaji": "Unrated"}, "type": "MANGA"}, "relationType": "SOURCE"},
+        ]}}
+        with self._query({"data": {"Media": media}}) as query:
+            _, filtered, _ = _drive(self.dp.get_additional_info(1, "ANI", "ls", sfw=True))
+            _, unfiltered, _ = _drive(self.dp.get_additional_info(1, "ANI", "ls"))
+        self.assertRegex(query.await_args.args[0], r"type\s+isAdult\s+}")
+        self.assertEqual(filtered, "• Safe (ANIME) `SEQUEL`\n")
+        for title in ("Safe", "Adult", "Unrated"):
+            self.assertIn(title, unfiltered)
+
+    def test_watch_links_lists_enabled_streaming_sites_once(self):
+        links = [
+            {"site": "Crunchyroll", "url": "https://cr/x", "type": "STREAMING", "language": "English"},
+            {"site": "Crunchyroll", "url": "https://cr/x", "type": "STREAMING"},
+            {"site": "Netflix", "url": "https://nf/x?a=1&b=2", "type": "STREAMING", "isDisabled": True},
+            {"site": "HIDIVE", "url": "https://hd/x", "type": "STREAMING"},
+            {"site": "Twitter", "url": "https://tw/x", "type": "SOCIAL"},
+        ]
+        payload = {"data": {"Media": {"id": 1, "title": {"romaji": "R", "english": "E & F"}, "externalLinks": links}}}
+        with self._query(payload):
+            text = _drive(self.dp.get_watch_links("1"))
+        self.assertEqual(
+            text,
+            "<b>Where to watch E &amp; F</b>\n\n"
+            '• <a href="https://cr/x">Crunchyroll</a> (English)\n'
+            '• <a href="https://hd/x">HIDIVE</a>',
+        )
+        payload["data"]["Media"]["externalLinks"] = links[4:]
+        with self._query(payload):
+            self.assertEqual(
+                _drive(self.dp.get_watch_links(1)),
+                "No official streaming links are listed on AniList for <b>E &amp; F</b>.\n"
+                '<a href="https://anilist.co/anime/1">AniList page</a>',
+            )
+        self.assertEqual(_drive(self.dp.get_watch_links("abc")), "Invalid anime ID.")
+
+    def test_birthdays_hide_adult_media_in_sfw_chats(self):
+        chars = [
+            {"id": 1, "name": {"full": "A"}, "favourites": 1234, "media": {"nodes": [{"title": {"romaji": "Show"}}]}},
+            {"id": 2, "name": {"full": "B"}, "favourites": 5, "media": {"nodes": [{"title": {"romaji": "H"}, "isAdult": True}]}},
+            {"id": 3, "name": {"full": "C"}, "media": {"nodes": []}},
+        ]
+        payload = {"data": {"Page": {"characters": chars}}}
+        with self._query(payload), _patch_dp("_bot_username", return_value="bot"):
+            full = _drive(self.dp.get_birthday_characters())
+            sfw = _drive(self.dp.get_birthday_characters(sfw=True))
+        self.assertIn('<a href="https://t.me/bot?start=char_1">A</a> — <i>Show</i> (❤ 1,234)', full)
+        self.assertIn(">B</a>", full)
+        self.assertNotIn(">B</a>", sfw)
+        self.assertIn(">A</a> — <i>Show</i>", sfw)
+        self.assertIn(">C</a> (❤ 0)", sfw)
+
+    def test_feature_lookups_report_anilist_failures(self):
+        down = {"errors": [{"message": "AniList API is temporarily unreachable."}]}
+        missing = {"errors": [{"message": "Not Found.", "status": 404}], "data": {"Media": None}}
+        with self._query(down):
+            self.assertEqual(
+                _drive(self.dp.get_watch_links(1)),
+                "Couldn't load streaming links: AniList API is temporarily unreachable.",
+            )
+            self.assertEqual(
+                _drive(self.dp.get_birthday_characters()),
+                "Couldn't load today's birthdays: AniList API is temporarily unreachable.",
+            )
+        with self._query(missing):
+            self.assertEqual(_drive(self.dp.get_watch_links(1)), "Anime not found.")
+
+    def test_set_score_uses_raw_scale_and_requires_list_entry(self):
+        info = {"id": 9, "type": "ANIME", "title": "T", "total": 12, "progress": 3, "status": None}
+        progress = mock.AsyncMock(return_value=dict(info))
+        with _patch_dp("get_media_progress", progress), self._query({}) as query:
+            result = _drive(self.dp.set_media_score(9, "ANIME", 8.5, 1))
+        self.assertTrue(result["not_in_list"])
+        query.assert_not_awaited()
+
+        progress.return_value = dict(info, status="CURRENT")
+        saved = {"data": {"SaveMediaListEntry": {"score": 8.5}}}
+        with _patch_dp("get_media_progress", progress), self._query(saved) as query:
+            result = _drive(self.dp.set_media_score(9, "ANIME", 8.5, 1))
+        self.assertEqual(query.await_args.args[1], {"id": 9, "scoreRaw": 85})
+        self.assertEqual(result["score"], 8.5)
+        self.assertEqual(self.anilist._format_score_result(result), "Scored **T** `8.5/10`.")
+        self.assertIn("Cleared", self.anilist._format_score_result(dict(result, score=0)))
+
+    def test_progress_capped_at_aired_episodes_when_total_unknown(self):
+        media = {"data": {"Media": {"id": 9, "type": "ANIME", "title": {"romaji": "T"}, "episodes": None,
+                                    "nextAiringEpisode": {"episode": 8}, "mediaListEntry": {"progress": 3}}}}
+        with self._query(media):
+            info = _drive(self.dp.get_media_progress(9, "ANIME", 1))
+        self.assertEqual((info["total"], info["aired"]), (None, 7))
+        self.assertEqual(self.dp.progress_limit(info), 7)
+        self.assertEqual(self.dp.progress_limit(dict(info, progress=9)), 9)  # never below current
+        self.assertEqual(self.dp.progress_limit(dict(info, aired=None)), None)
+        self.assertEqual(self.dp.progress_limit(dict(info, total=12)), 12)
+        self.assertIsNone(self.dp._aired_episodes({"nextAiringEpisode": {"episode": 1}}, "ANIME", None))
+        self.assertIn("`3 / ?` (7 aired)", self.anilist._format_progress_text(info))
+
+        saved = {"data": {"SaveMediaListEntry": {"progress": 7, "status": "CURRENT"}}}
+        with _patch_dp("get_media_progress", mock.AsyncMock(return_value=dict(info))), \
+                self._query(saved) as query:
+            _drive(self.dp.update_media_progress(9, "ANIME", 50, 1))
+        self.assertEqual(query.await_args.args[1], {"id": 9, "progress": 7, "status": "CURRENT"})
+
+        manga = {"data": {"Media": {"id": 2, "type": "MANGA", "title": {"romaji": "M"}, "chapters": None,
+                                    "nextAiringEpisode": None, "mediaListEntry": None}}}
+        with self._query(manga):
+            self.assertIsNone(_drive(self.dp.get_media_progress(2, "MANGA", 1))["aired"])
+
+    def test_progress_panel_rebuilds_from_its_own_text(self):
+        view = self.anilist._pending_progress_view
+        text, limit = view("Frieren\nEpisodes: 3 / ? (7 aired)\nStatus: CURRENT", 5)
+        self.assertEqual(limit, 7)
+        self.assertEqual(text, "**Frieren**\n**Episodes:** `5 / ?` (7 aired)\n**Status:** `CURRENT`")
+        text, limit = view("One Piece\nChapters: 10 / 1100\nStatus: CURRENT", 11)
+        self.assertEqual(limit, 1100)
+        self.assertIn("`11 / 1100`", text)
+        self.assertEqual(view("Some Manga\nChapters: 4 / ?\nStatus: PAUSED", 5)[1], None)
+        self.assertIsNone(view("Closed.", 1))
+
+    def test_parse_score(self):
+        parse = self.anilist._parse_score
+        self.assertEqual([parse(v) for v in ("0", "7", "8.5", "10")], [0, 7, 8.5, 10])
+        self.assertEqual([parse(v) for v in ("-1", "10.5", "8.25", "x")], [None] * 4)
+
+    def test_score_button_only_for_listed_entries(self):
+        from anibot.utils.helper import get_auth_btns
+
+        listed = [b.callback_data for b in get_auth_btns("ANIME", 5, [101, True, 9, False])]
+        unlisted = [b.callback_data for b in get_auth_btns("ANIME", 5, [101, False, "", False])]
+        self.assertIn("scoremenu_ANIME_101_5", listed)
+        self.assertFalse(any(d.startswith("scoremenu_") for d in unlisted))
+
+    def test_score_keypad_fits_callback_limit(self):
+        keypad = self.anilist._score_keypad("MANGA", 123456789, CHANNEL_ID)
+        data = _all_callback_data(keypad)
+        self.assertEqual(len(data), 12)
+        self.assertTrue(all(len(d.encode()) <= MAX_CALLBACK_BYTES for d in data))
+
+
+class TestTraceMoeFrames(unittest.TestCase):
+    def test_callback_media_retry_respects_group_filter(self):
+        from anibot.plugins import tracemoepy as tm
+
+        chat_id = -100123
+        entry = {
+            "anilist": {"id": 21, "title": {"romaji": "Adult match"}, "isAdult": True},
+            "similarity": 0.9,
+            "episode": 5,
+            "video": "https://example.com/preview.mp4",
+        }
+        handler = inspect.unwrap(tm.tracemoe_btn)
+        for filtered in (True, False):
+            with self.subTest(filtered=filtered):
+                cq = SimpleNamespace(
+                    data="tracech_0_0_key_42",
+                    message=SimpleNamespace(chat=SimpleNamespace(id=chat_id)),
+                    edit_message_media=mock.AsyncMock(side_effect=[tm.WebpageCurlFailed(), None]),
+                    answer=mock.AsyncMock(),
+                )
+                group = {"_id": chat_id} if filtered else None
+                with mock.patch.object(tm, "TRACE_MOE", {"key": [[entry]]}), \
+                        mock.patch.object(tm.SFW_GROUPS, "find_one", mock.AsyncMock(return_value=group)):
+                    _drive(handler(None, cq))
+
+                first, retry = cq.edit_message_media.await_args_list
+                self.assertIsInstance(retry.args[0], tm.InputMediaPhoto)
+                self.assertEqual(retry.args[0].media, tm.failed_pic)
+                if filtered:
+                    self.assertIn(first.args[0].media, tm.no_pic)
+                    self.assertEqual(
+                        retry.args[0].caption,
+                        "The results seems to be 18+ and not allowed in this group",
+                    )
+                else:
+                    self.assertEqual(first.args[0].media, entry["video"])
+                    self.assertIn("Adult match", retry.args[0].caption)
+                self.assertEqual(first.args[0].caption, retry.args[0].caption)
+                cq.answer.assert_awaited_once_with()
+
+    def test_callback_parsing_and_frame_caption(self):
+        from anibot.plugins import tracemoepy as tm
+
+        self.assertEqual(tm._parse_trace_callback("tracech_2_1_key_42"), ("2", "1", "key", "42"))
+        self.assertEqual(tm._parse_trace_callback("tracech_2_key_42"), ("2", "0", "key", "42"))
+        self.assertIsNone(tm._parse_trace_callback("tracech_2_key"))
+        self.assertIsNone(tm._parse_trace_callback(None))
+        self.assertEqual(tm._frame_caption("cap", 0, 1), "cap")
+        self.assertTrue(tm._frame_caption("cap", 0, 3).endswith("\n\ncap"))
+        self.assertTrue(tm._frame_caption("cap", 50, 60).startswith("**Frame 51**"))
+
+    def test_caption_links_anilist_id_to_bot_card(self):
+        from anibot.plugins import tracemoepy as tm
+
+        entry = {"anilist": {"id": 21, "title": {"romaji": "One Piece"}}, "similarity": 0.9, "episode": 5}
+        with mock.patch.object(tm, "BOT_NAME", "@bot"):
+            caption = tm._extract_entry_details(entry)[0]
+        self.assertIn("**Anilist ID:** [21](https://t.me/bot?start=anime_21)", caption)
+        with mock.patch.object(tm, "BOT_NAME", ""):
+            caption = tm._extract_entry_details(entry)[0]
+        self.assertIn("[21](https://anilist.co/anime/21)", caption)
+        self.assertIn("**Anilist ID:** `N/A`", tm._extract_entry_details({"filename": "x"})[0])
+
+    def test_search_frames_retries_server_error_once(self):
+        from anibot.plugins import tracemoepy as tm
+
+        server_error = tm.ServerError
+        tracer = mock.MagicMock()
+        tracer.search = mock.AsyncMock(side_effect=[
+            server_error(), {"result": [{"a": 1}]},   # frame 1: retry succeeds
+            server_error(), server_error(),            # frame 2: skipped
+            {"result": []},                            # frame 3: no match
+        ])
+        with mock.patch.object(tm, "get_session", mock.AsyncMock()), \
+                mock.patch.object(tm.tracemoepy, "AsyncTrace", return_value=tracer):
+            self.assertEqual(_drive(tm._search_frames(["f1", "f2", "f3"])), [[{"a": 1}]])
+
+    def test_frame_timestamps_scale_with_duration(self):
+        from anibot.plugins.tracemoepy import frame_timestamps
+
+        self.assertEqual(frame_timestamps(0.0), [0.0])
+        self.assertEqual(frame_timestamps(0.8), [0.4])
+        self.assertEqual(frame_timestamps(0.1), [0.05])  # midpoint, not clamped to 0
+        self.assertEqual(frame_timestamps(3.0), [0.0, 1.0, 2.0, 2.9])
+        self.assertEqual(frame_timestamps(1.0), [0.0, 0.33, 0.67, 0.9])
+        self.assertEqual(frame_timestamps(10.0), [0.0, 2.0, 4.0, 6.0, 8.0, 9.9])
+        self.assertEqual(len(frame_timestamps(5.0)), 4)
+        self.assertEqual(len(frame_timestamps(5.01)), 6)
+
+
+class TestInlineThrottle(unittest.TestCase):
+    def test_soft_limit_without_ban(self):
+        from anibot.utils import helper
+
+        user_id = 987654321
+        helper.INLINE_RATE_LIMITS.pop(user_id, None)
+        with mock.patch.object(helper, "monotonic", return_value=1000.0):
+            results = [helper.is_inline_throttled(user_id) for _ in range(helper._INLINE_MAX_QUERIES + 5)]
+        self.assertEqual(results.count(False), helper._INLINE_MAX_QUERIES)
+        self.assertTrue(all(results[helper._INLINE_MAX_QUERIES:]))
+        self.assertNotIn(user_id, helper.USER_RATE_LIMITS)
+        with mock.patch.object(helper, "monotonic", return_value=1000.0 + helper._INLINE_WINDOW_SECONDS + 1):
+            self.assertFalse(helper.is_inline_throttled(user_id))
+
+    def test_owner_never_throttled(self):
+        from anibot.utils import helper
+
+        owner = helper.OWNER[0]
+        self.assertFalse(any(helper.is_inline_throttled(owner) for _ in range(100)))
+
+
 class TestSauceNaoFormatting(unittest.TestCase):
-    PAYLOAD = {
+    PAYLOAD: ClassVar[dict] = {
         "header": {"short_remaining": 4, "long_remaining": 95},
         "results": [
             {
@@ -726,13 +1518,13 @@ class TestDataParserHelpers(unittest.TestCase):
             {"relationType": "PREQUEL", "node": {"type": "ANIME", "id": 3, "title": {"romaji": "Second"}}},
             {"relationType": "SEQUEL", "node": {"type": "ANIME", "title": {"romaji": "No Id"}}},
         ]
-        pre_line, pre_id, seq_line, seq_id = self.dp._extract_relations(edges, list(labels))
+        pre_line, pre_id, seq_line, seq_id = self.dp._extract_relations(edges, dict(labels))
         self.assertEqual(pre_id, 2)
         self.assertIn("`S0`", pre_line)
-        self.assertIn(labels[10], pre_line)
+        self.assertIn(labels["prequel"], pre_line)
         self.assertEqual(seq_id, "None")
         self.assertIn("No Id", seq_line)
-        self.assertEqual(self.dp._extract_relations([], list(labels)), ("", "None", "", "None"))
+        self.assertEqual(self.dp._extract_relations([], dict(labels)), ("", "None", "", "None"))
 
     def test_pick_title_and_heading(self):
         self.assertEqual(self.dp._pick_title(None), "Unknown")
@@ -754,7 +1546,7 @@ class TestDataParserHelpers(unittest.TestCase):
         self.assertEqual(self.dp._format_fuzzy_date(None), "Unknown")
         self.assertEqual(self.dp._extract_error_message({"errors": [{"message": "Bad"}]}), "Bad")
         self.assertIsNone(self.dp._extract_error_message({"data": {}}))
-        labels = list(self.dp._UI_LABELS)
+        labels = dict(self.dp._UI_LABELS)
         self.assertEqual(self.dp._format_user_entry({}, False, "", "", labels), (False, "", ""))
         in_list, entry_id, line = self.dp._format_user_entry(
             {"mediaListEntry": {"status": "CURRENT", "score": 8, "id": 5}}, True, ", in Favourites", "• ", labels
@@ -787,30 +1579,84 @@ class TestDataParserAsync(unittest.TestCase):
             ({"data": {"Media": {"isAdult": False}}}, "False"),
             ({"data": {"Media": {"isAdult": True}}}, "True"),
         ):
-            with mock.patch.object(self.dp, "_query_anilist", mock.AsyncMock(return_value=response)):
+            with _patch_dp("_query_anilist", mock.AsyncMock(return_value=response)):
                 self.assertEqual(await self.dp.check_if_adult(101), expected)
 
     @async_test
     async def test_get_scheduled_empty_and_error(self):
-        with mock.patch.object(self.dp, "_fetch_json", mock.AsyncMock(return_value=None)):
+        self.dp._SCHEDULE_CACHE.clear()
+        down = {"errors": [{"message": "AniList API is temporarily unreachable."}]}
+        with _patch_dp("_query_anilist", mock.AsyncMock(return_value=down)):
             text, day_idx = await self.dp.get_scheduled(2)
         self.assertEqual(day_idx, 2)
         self.assertIn("Wednesday", text)
-        self.assertIn("No scheduled animes found.", text)
+        self.assertIn("Couldn't load the schedule: AniList API is temporarily unreachable.", text)
 
-        with mock.patch.object(self.dp, "_fetch_json", mock.AsyncMock(return_value={"data": []})):
+        empty = {"data": {"Page": {"pageInfo": {"hasNextPage": False}, "airingSchedules": []}}}
+        with _patch_dp("_query_anilist", mock.AsyncMock(return_value=empty)):
             text, _ = await self.dp.get_scheduled(0)
-        self.assertIn("No scheduled animes found.", text)
+        self.assertIn("No episodes scheduled.", text)
 
     @async_test
-    async def test_get_scheduled_lists_titles(self):
-        payload = {"data": [{"titles": [{"title": "Frieren"}]}, {"title": "Dandadan"}, "junk", {}]}
-        with mock.patch.object(self.dp, "_fetch_json", mock.AsyncMock(return_value=payload)):
-            text, day_idx = await self.dp.get_scheduled(13)
-        self.assertEqual(day_idx, 6)
-        self.assertIn("• `Frieren`", text)
-        self.assertIn("• `Dandadan`", text)
-        self.assertIn("• `Unknown`", text)
+    async def test_get_scheduled_lists_episodes_from_anilist(self):
+        self.dp._SCHEDULE_CACHE.clear()
+        frozen = datetime(2026, 12, 8, 10, 0, tzinfo=UTC)  # a Tuesday
+
+        class _FrozenDatetime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return frozen
+
+        def page(n, items, more):
+            return {"data": {"Page": {"pageInfo": {"hasNextPage": more}, "airingSchedules": items}}}
+
+        first = [
+            {"airingAt": 1796912700, "episode": 10, "media": {"id": 1, "title": {"romaji": "R", "english": "A & B"}}},
+            {"airingAt": 1796914800, "episode": 3, "media": {"id": 2, "isAdult": True, "title": {"romaji": "H"}}},
+        ]
+        second = [{"airingAt": 1796918400, "media": {"id": 3, "title": {"romaji": "[Oshi no Ko]"}}}, "junk"]
+        query = mock.AsyncMock(side_effect=[page(1, first, True), page(2, second, False)])
+        with _patch_dp("_query_anilist", query), \
+                _patch_dp("datetime", _FrozenDatetime), \
+                _patch_dp("_bot_username", return_value="bot"):
+            text, day_idx = await self.dp.get_scheduled(3)
+            cached, _ = await self.dp.get_scheduled(3)
+        self.assertEqual(day_idx, 3)
+        self.assertEqual(query.await_count, 2)  # second call served from cache
+        self.assertEqual(cached, text)
+        start = query.await_args_list[0].args[1]["start"]
+        self.assertEqual(start + 1, int(datetime(2026, 12, 10, tzinfo=UTC).timestamp()))
+        self.assertTrue(text.startswith("<b>Airing on Thursday, 10 Dec</b> (UTC)"))
+        self.assertIn('<a href="https://t.me/bot?start=anime_1">A &amp; B</a> · Ep 10', text)
+        self.assertIn('<a href="https://t.me/bot?start=anime_3">[Oshi no Ko]</a>\n', text)
+        self.assertNotIn("anime_2", text)
+
+    def test_get_scheduled_partial_failure_is_flagged_and_not_cached(self):
+        self.dp._SCHEDULE_CACHE.clear()
+        first = {"data": {"Page": {"pageInfo": {"hasNextPage": True}, "airingSchedules": [
+            {"airingAt": 1796912700, "episode": 2, "media": {"id": 7, "title": {"romaji": "Ok"}}},
+        ]}}}
+        down = {"errors": [{"message": "AniList API is temporarily unreachable."}]}
+        query = mock.AsyncMock(side_effect=[first, down, first, down])
+        with _patch_dp("_query_anilist", query), \
+                _patch_dp("_bot_username", return_value=""):
+            text, _ = _drive(self.dp.get_scheduled(4))
+            _drive(self.dp.get_scheduled(4))
+        self.assertIn('<a href="https://anilist.co/anime/7">Ok</a> · Ep 2', text)
+        self.assertIn("may be incomplete", text)
+        self.assertEqual(query.await_count, 4)  # nothing cached, so the second call refetched
+
+    def test_get_scheduled_trims_whole_lines(self):
+        self.dp._SCHEDULE_CACHE.clear()
+        items = [
+            {"airingAt": 1796912700, "episode": 1, "media": {"id": n, "title": {"romaji": "T" * 150}}}
+            for n in range(1, 60)
+        ]
+        response = {"data": {"Page": {"pageInfo": {"hasNextPage": False}, "airingSchedules": items}}}
+        with _patch_dp("_query_anilist", mock.AsyncMock(return_value=response)):
+            text, _ = _drive(self.dp.get_scheduled(1))
+        self.assertLessEqual(len(text), 4096)
+        self.assertRegex(text, r"</a> · Ep 1\n…and \d+ more\n$")
 
     @async_test
     async def test_search_filler_skips_entries_without_links(self):
@@ -821,10 +1667,10 @@ class TestDataParserAsync(unittest.TestCase):
             '<li><a href="/shows/bleach">Bleach</a></li>'
             "</ul></div>"
         )
-        with mock.patch.object(self.dp, "_fetch_text", mock.AsyncMock(return_value=html_doc)):
+        with _patch_dp("_fetch_text", mock.AsyncMock(return_value=html_doc)):
             self.assertEqual(await self.dp.search_filler("naruto"), {"Naruto Shippuden": "naruto-shippuden"})
             self.assertEqual(await self.dp.search_filler("   "), {})
-        with mock.patch.object(self.dp, "_fetch_text", mock.AsyncMock(return_value="")):
+        with _patch_dp("_fetch_text", mock.AsyncMock(return_value="")):
             self.assertEqual(await self.dp.search_filler("naruto"), {})
 
     @async_test
@@ -839,21 +1685,22 @@ class TestDataParserAsync(unittest.TestCase):
                 }
             }
         }
-        with mock.patch.object(self.dp, "_query_anilist", mock.AsyncMock(return_value=char_response)):
+        with _patch_dp("_query_anilist", mock.AsyncMock(return_value=char_response)):
             result = await self.dp.get_additional_info(101, "ANI", "char", page=2)
         self.assertEqual(len(result), 3)
         self.assertIn("`Frieren` (MAIN)", result[1])
         self.assertEqual(result[2]["lastPage"], 3)
 
         desc_response = {"data": {"Media": {"description": "Hello<br>World"}}}
-        with mock.patch.object(self.dp, "_query_anilist", mock.AsyncMock(return_value=desc_response)):
-            pic, text = await self.dp.get_additional_info(101, "ANI", "desc")
+        with _patch_dp("_query_anilist", mock.AsyncMock(return_value=desc_response)):
+            pic, text, page_info = await self.dp.get_additional_info(101, "ANI", "desc")
         self.assertEqual(pic, "https://img.anili.st/media/101")
         self.assertEqual(text, "Hello\nWorld")
+        self.assertIsNone(page_info)
 
-        with mock.patch.object(self.dp, "_query_anilist", mock.AsyncMock(return_value={"data": None})):
-            _, empty = await self.dp.get_additional_info(101, "ANI", "desc")
-            _, relations = await self.dp.get_additional_info(101, "ANI", "ls")
+        with _patch_dp("_query_anilist", mock.AsyncMock(return_value={"data": None})):
+            _, empty, _ = await self.dp.get_additional_info(101, "ANI", "desc")
+            _, relations, _ = await self.dp.get_additional_info(101, "ANI", "ls")
         self.assertIsNone(empty)
         self.assertEqual(relations, "No related series found.")
 
@@ -868,14 +1715,14 @@ class TestDataParserAsync(unittest.TestCase):
 
         os.environ["PREFERRED_LANGUAGE"] = "es"
         with mock.patch.object(self.dp.asyncio, "to_thread", _inline_to_thread), \
-                mock.patch.object(self.dp.tr, "translate", side_effect=google_new_transError("boom")):
+                mock.patch.object(self.dp.translator, "translate", side_effect=google_new_transError("boom")):
             self.assertEqual(await self.dp._translate_if_configured("Original"), "Original")
 
     @async_test
     async def test_translate_joins_list_results(self):
         os.environ["PREFERRED_LANGUAGE"] = "es"
         with mock.patch.object(self.dp.asyncio, "to_thread", _inline_to_thread), \
-                mock.patch.object(self.dp.tr, "translate", return_value=["Hola", "mundo"]):
+                mock.patch.object(self.dp.translator, "translate", return_value=["Hola", "mundo"]):
             translated = await self.dp._translate_if_configured("Hello world")
         self.assertNotIn("[", translated)
         self.assertIn("Hola", translated)
@@ -884,11 +1731,11 @@ class TestDataParserAsync(unittest.TestCase):
     @async_test
     async def test_sfw_passes_is_adult_false_to_graphql(self):
         mock_query = mock.AsyncMock(return_value={"data": {"Page": {"media": []}}})
-        with mock.patch.object(self.dp, "_query_anilist", mock_query):
+        with _patch_dp("_query_anilist", mock_query):
             await self.dp.get_archive("WINTER", 2024, page=1, sfw=True)
             self.assertIs(mock_query.await_args.args[1].get("isAdult"), False)
 
-            await self.dp.browse_("trending", sfw=True)
+            await self.dp.get_browse("trending", sfw=True)
             self.assertIs(mock_query.await_args.args[1].get("isAdult"), False)
 
             await self.dp.get_top_animes("Action", 1, 99, sfw=True)
@@ -1016,9 +1863,9 @@ class TestGoogleTransNew(unittest.TestCase):
     def test_translate_parse_error_raises_library_error(self):
         tr = self.gt.google_translator()
         session = _FakeSession(_FakeResponse([b'[["wrb.fr","MkEWBc","not json",null]]']))
-        with mock.patch.object(self.gt.requests, "Session", return_value=session):
-            with self.assertRaises(self.gt.google_new_transError):
-                tr.translate("Hi", lang_tgt="es")
+        with mock.patch.object(self.gt.requests, "Session", return_value=session), \
+                self.assertRaises(self.gt.google_new_transError):
+            tr.translate("Hi", lang_tgt="es")
 
     def test_detect_parses_language(self):
         tr = self.gt.google_translator()
@@ -1043,6 +1890,12 @@ class TestGoogleTransNew(unittest.TestCase):
 # ---------------------------------------------------------------------------
 
 
+def _utcnow():
+    from datetime import datetime
+
+    return datetime.now(UTC)
+
+
 class TestBotPlugin(unittest.TestCase):
     def setUp(self):
         from anibot.plugins import bot
@@ -1054,6 +1907,162 @@ class TestBotPlugin(unittest.TestCase):
     def test_disable_registry_covers_newer_commands(self):
         for cmd in ("archive", "staff", "progress", "sauce", "studio", "reverse", "watch"):
             self.assertIn(cmd, self.bot.CMD)
+
+    @async_test
+    async def test_connect_checks_owner_before_each_enrollment(self):
+        from pyrogram.enums import ChatMemberStatus, ChatType
+        from pyrogram.errors import ChatAdminRequired
+
+        user_id = 4242
+        self.message.from_user.id = user_id
+        self.message.reply_text = mock.AsyncMock()
+        handler = inspect.unwrap(self.bot.connect_)
+        for chat_type in (ChatType.PRIVATE, ChatType.SUPERGROUP):
+            for status in (ChatMemberStatus.ADMINISTRATOR, None, ChatMemberStatus.OWNER):
+                with self.subTest(chat_type=chat_type, status=status):
+                    private = chat_type == ChatType.PRIVATE
+                    self.message.chat = SimpleNamespace(
+                        id=user_id if private else CHANNEL_ID, type=chat_type
+                    )
+                    self.message.text = f"/connect {CHANNEL_ID}" if private else "/connect"
+                    self.client.get_chat_member = mock.AsyncMock(
+                        return_value=SimpleNamespace(status=status),
+                        side_effect=ChatAdminRequired if status is None else None,
+                    )
+                    collection = mock.AsyncMock()
+                    with (
+                        mock.patch.object(self.bot, "OWNER", {user_id}),
+                        mock.patch.object(self.bot, "is_cmd_disabled", mock.AsyncMock(return_value=False)),
+                        mock.patch.object(self.bot, "CONNECTED_CHANNELS", collection),
+                    ):
+                        await handler(self.client, self.message)
+                    self.client.get_chat_member.assert_awaited_once_with(CHANNEL_ID, user_id)
+                    if status == ChatMemberStatus.OWNER:
+                        collection.update_one.assert_awaited_once()
+                        query, update = collection.update_one.await_args.args
+                        self.assertEqual(query["_id"], str(CHANNEL_ID))
+                        self.assertEqual(update["$set"], {
+                            "usr": user_id, "ownership_verified": True,
+                        })
+                    else:
+                        self.assertEqual(collection.mock_calls, [])
+
+    @async_test
+    async def test_private_connect_lets_a_verified_owner_take_over_the_link(self):
+        from pyrogram.enums import ChatMemberStatus, ChatType
+        from pyrogram.errors import FloodWait
+
+        user_id = 4242
+        self.message.from_user.id = user_id
+        self.message.reply_text = mock.AsyncMock()
+        self.message.chat = SimpleNamespace(id=user_id, type=ChatType.PRIVATE)
+        self.message.text = f"/connect {CHANNEL_ID}"
+        handler = inspect.unwrap(self.bot.connect_)
+        collection = mock.AsyncMock()
+        self.client.get_chat_member = mock.AsyncMock(
+            return_value=SimpleNamespace(status=ChatMemberStatus.OWNER)
+        )
+        with (
+            mock.patch.object(self.bot, "is_cmd_disabled", mock.AsyncMock(return_value=False)),
+            mock.patch.object(self.bot, "CONNECTED_CHANNELS", collection),
+        ):
+            await handler(self.client, self.message)
+            # The whole link is replaced, whoever held it before.
+            collection.update_one.assert_awaited_once_with(
+                {"_id": str(CHANNEL_ID)},
+                {"$set": {"usr": user_id, "ownership_verified": True}},
+                upsert=True,
+            )
+            self.client.get_chat_member.side_effect = FloodWait(value=3)
+            with self.assertRaises(FloodWait):
+                await handler(self.client, self.message)
+
+    @async_test
+    async def test_legacy_and_verified_channel_links_both_authorize(self):
+        from anibot.utils import helper
+
+        user_id = 4242
+        channel = SimpleNamespace(id=CHANNEL_ID)
+        message = SimpleNamespace(from_user=None, sender_chat=channel, chat=channel)
+        callback = SimpleNamespace(
+            from_user=SimpleNamespace(id=user_id),
+            data=f"progress_{CHANNEL_ID}",
+            answer=mock.AsyncMock(),
+        )
+        with (
+            mock.patch.object(helper, "CONNECTED_CHANNELS", mock.AsyncMock()) as collection,
+            mock.patch.object(helper, "OWNER", set()),
+            mock.patch.object(helper, "is_user_ignored", mock.AsyncMock(return_value=False)),
+            mock.patch.object(helper, "_record_spam_and_check_ban", mock.AsyncMock()),
+            mock.patch.object(helper, "_run_callback", mock.AsyncMock()) as run_callback,
+        ):
+            guarded = helper.check_user(mock.AsyncMock())
+            for verified in (False, True):
+                doc = {"_id": str(CHANNEL_ID), "usr": user_id}
+                if verified:
+                    doc["ownership_verified"] = True
+                collection.find_one.return_value = doc
+                run_callback.reset_mock()
+                self.assertEqual(await helper.resolve_users(message), (CHANNEL_ID, user_id))
+                await guarded(self.client, callback)
+                run_callback.assert_awaited_once()
+            # A link held by someone else never authorizes this user.
+            collection.find_one.return_value = {"_id": str(CHANNEL_ID), "usr": 7, "ownership_verified": True}
+            run_callback.reset_mock()
+            await guarded(self.client, callback)
+            run_callback.assert_not_awaited()
+
+    @async_test
+    async def test_db_cleanup_keeps_auth_records_out_of_reports(self):
+        pending_code, link_token = secrets.token_hex(8), secrets.token_hex(8)
+        auth_docs = [
+            {"_id": "pending", "id": "pending", "code": pending_code,
+             "link_token": link_token, "owner": 4242},
+            {"_id": "linked", "id": 4242, "token": FAKE_BEARER},
+        ]
+        for group_title in (None, "Removed group", "G" * 4096):
+            with self.subTest(report="none" if group_title is None else len(group_title)):
+                groups = [] if group_title is None else [{"_id": -1001, "grp": group_title}]
+                status = mock.AsyncMock()
+                self.message.reply_text = mock.AsyncMock(return_value=status)
+                self.client.get_chat.side_effect = self.bot.PeerIdInvalid
+                self.client.get_users.side_effect = self.bot.PeerIdInvalid
+
+                def collection(docs=()):
+                    coll = mock.MagicMock()
+                    coll.find.return_value.__aiter__.return_value = docs
+                    coll.delete_one = mock.AsyncMock()
+                    coll.estimated_document_count = mock.AsyncMock(return_value=0)
+                    return coll
+
+                with contextlib.ExitStack() as stack:
+                    for name in (
+                        "GROUPS", "SFW_GROUPS", "GROUP_UI_COLL", "DISABLED_CMDS",
+                        "AIRING_GROUPS", "HEADLINES_GROUPS", "MAL_HEADLINES_GROUPS",
+                        "CRUNCHY_GROUPS", "TOPIC_GROUPS", "AUTH_USERS",
+                    ):
+                        docs = groups if name == "GROUPS" else auth_docs if name == "AUTH_USERS" else ()
+                        stack.enter_context(mock.patch.object(self.bot, name, collection(docs)))
+                    stack.enter_context(mock.patch.object(self.bot.asyncio, "sleep", mock.AsyncMock()))
+
+                    async def read_attachment(document, expected=str(groups[0]) if groups else ""):
+                        self.assertEqual(document.read().decode("utf-8"), expected)
+
+                    status.reply_document.side_effect = read_attachment
+                    await self.bot.db_cleanup.__wrapped__(self.client, self.message)
+                    self.assertEqual(self.bot.AUTH_USERS.delete_one.await_args_list, [
+                        mock.call({"_id": "pending"}), mock.call({"_id": "linked"}),
+                    ])
+
+                summary = status.edit_text.await_args.args[0]
+                self.assertIn(f"{2 + len(groups)} entries removed", summary)
+                for secret in (FAKE_BEARER, pending_code, link_token):
+                    self.assertNotIn(secret, summary)
+                if group_title == "Removed group":
+                    status.reply_text.assert_awaited_once_with(str(groups[0]))
+                else:
+                    status.reply_text.assert_not_awaited()
+                self.assertEqual(status.reply_document.await_count, int(group_title == "G" * 4096))
 
     @async_test
     async def test_des_char_deeplink_accepts_three_tuple(self):
@@ -1089,6 +2098,55 @@ class TestBotPlugin(unittest.TestCase):
         self.assertTrue(handled)
         self.message.reply_text.assert_awaited_once()
         self.assertIn("Invalid", self.message.reply_text.await_args.args[0])
+
+    @async_test
+    async def test_code_deeplink_rejects_other_telegram_account(self):
+        self.message.reply_text = mock.AsyncMock()
+        doc = {"code": "abc", "id": "pending", "owner": 111, "created_at": _utcnow()}
+        with mock.patch.object(self.bot.AUTH_USERS, "find_one", mock.AsyncMock(return_value=doc)), \
+                mock.patch.object(self.bot, "code_cmd", mock.AsyncMock()) as code_cmd:
+            handled = await self.bot._handle_start_deeplink(
+                self.client, self.message, 222, "code_507f1f77bcf86cd799439011"
+            )
+        self.assertTrue(handled)
+        code_cmd.assert_not_awaited()
+        self.assertIn("different Telegram account", self.message.reply_text.await_args.args[0])
+
+    @async_test
+    async def test_code_deeplink_accepts_owner(self):
+        doc = {"code": "abc", "id": "pending", "owner": 111, "created_at": _utcnow()}
+        with mock.patch.object(self.bot.AUTH_USERS, "find_one", mock.AsyncMock(return_value=doc)), \
+                mock.patch.object(self.bot, "code_cmd", mock.AsyncMock()) as code_cmd:
+            await self.bot._handle_start_deeplink(
+                self.client, self.message, 111, "code_507f1f77bcf86cd799439011"
+            )
+        code_cmd.assert_awaited_once_with("abc", self.message)
+
+    @async_test
+    async def test_code_deeplink_rejects_stale_pending_record(self):
+        from datetime import timedelta
+
+        self.message.reply_text = mock.AsyncMock()
+        doc = {"code": "abc", "id": "pending", "owner": 111,
+               "created_at": (_utcnow() - timedelta(minutes=11)).replace(tzinfo=None)}
+        with mock.patch.object(self.bot.AUTH_USERS, "find_one", mock.AsyncMock(return_value=doc)), \
+                mock.patch.object(self.bot, "code_cmd", mock.AsyncMock()) as code_cmd:
+            await self.bot._handle_start_deeplink(
+                self.client, self.message, 111, "code_507f1f77bcf86cd799439011"
+            )
+        code_cmd.assert_not_awaited()
+        self.assertIn("expired", self.message.reply_text.await_args.args[0])
+
+    @async_test
+    async def test_code_deeplink_rejects_legacy_doc_without_owner(self):
+        self.message.reply_text = mock.AsyncMock()
+        doc = {"code": "abc", "id": "pending", "created_at": _utcnow()}
+        with mock.patch.object(self.bot.AUTH_USERS, "find_one", mock.AsyncMock(return_value=doc)), \
+                mock.patch.object(self.bot, "code_cmd", mock.AsyncMock()) as code_cmd:
+            await self.bot._handle_start_deeplink(
+                self.client, self.message, 111, "code_507f1f77bcf86cd799439011"
+            )
+        code_cmd.assert_not_awaited()
 
     @async_test
     async def test_unknown_deeplink_not_handled(self):
@@ -1222,7 +2280,8 @@ class TestSourceHygiene(unittest.TestCase):
             "stf_char_abc123_1_123", "progmenu_ANIME_101_123", "prog_ANIME_101_5_123",
             "help_Anilist_123", "hlplist_123", "fill_abc123_0_123", "quoteref_123",
             "sauce_1_abc123_123", "tracech_1_abc123_123", "watch_5_0_123", "wol_abc123_123",
-            "sched_2_123",
+            "sched_2_123", "authok_abc123def456_123", "authno_abc123def456_123",
+            "scoremenu_ANIME_101_123", "scoreset_MANGA_101_7_123", "progclose_123",
         ]
         patterns = self._callback_patterns()
         self.assertGreater(len(patterns), 20)
@@ -1230,6 +2289,277 @@ class TestSourceHygiene(unittest.TestCase):
             matches = [f"{f}:{ln} {p}" for f, ln, p in patterns if re.search(p, data)]
             with self.subTest(callback=data):
                 self.assertEqual(len(matches), 1, f"{data!r} matched {matches}")
+
+    def test_callback_patterns_are_anchored(self):
+        # Unanchored patterns can steal callbacks whose payload embeds user text
+        # (e.g. an /anilist query containing "sauce_").
+        for filename, lineno, pattern in self._callback_patterns():
+            with self.subTest(handler=f"{filename}:{lineno}"):
+                self.assertTrue(pattern.startswith("^"), pattern)
+
+    def test_handlers_do_not_shadow_imported_names(self):
+        # A handler named like an imported helper rebinds the module global, so later
+        # calls to the helper silently hit the decorated handler instead.
+        for path in sorted((PACKAGE_ROOT / "plugins").glob("*.py")):
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            imported = {
+                alias.asname or alias.name
+                for node in tree.body
+                if isinstance(node, ast.ImportFrom)
+                for alias in node.names
+            }
+            for node in tree.body:
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    with self.subTest(handler=f"{path.name}:{node.name}"):
+                        self.assertNotIn(node.name, imported)
+
+
+
+class TestLivechartEpisodeMessages(unittest.TestCase):
+    def test_groups_batches_into_ranges(self):
+        from anibot.plugins.livechartme import _episode_messages
+
+        raw = [
+            (["Show A", "12"], "u12"), (["Show A", "11"], "u11"), (["Show A", "10"], "u10"),
+            (["Show B", "3"], "b3"), (["Movie C"], "c"), (["Show D", "SP"], "d2"), (["Show D", "OVA"], "d1"),
+        ]
+        self.assertEqual(_episode_messages(raw), [
+            ("Movie C just aired", "c"),
+            ("\nEpisode 10 - 12 of Show A just aired", "u12"),
+            ("\nEpisode 3 of Show B just aired", "b3"),
+            ("\nEpisode OVA - SP of Show D just aired", "d2"),
+        ])
+
+
+def _signed_init_data(signing_key, user, auth_date, **extra):
+    import hashlib
+    import hmac
+    from urllib.parse import urlencode
+
+    fields = {"auth_date": str(auth_date), "user": json.dumps(user), **extra}
+    check = "\n".join(f"{k}={fields[k]}" for k in sorted(fields))
+    secret = hmac.new(b"WebAppData", signing_key.encode(), hashlib.sha256).digest()
+    fields["hash"] = hmac.new(secret, check.encode(), hashlib.sha256).hexdigest()
+    return urlencode(fields)
+
+
+class TestWebApp(unittest.TestCase):
+    SIGNING_KEY = "123:" + "fake-signing-key"  # stands in for the bot token in these tests
+
+    def setUp(self):
+        from anibot import webapp
+
+        self.wa = webapp
+        self.wa._calls.clear()
+        self.wa._last_sweep = float("-inf")
+        self.now = 1_800_000_000
+        self.init = _signed_init_data(self.SIGNING_KEY, {"id": 42, "first_name": "A"}, self.now, query_id="q")
+
+    class FakePrefs:
+        def __init__(self, data=None):
+            self.data = dict(data or {})
+
+        async def get(self, user_id):
+            return dict(self.data.get(user_id, {}))
+
+        async def set(self, user_id, prefs):
+            self.data[user_id] = dict(prefs)
+
+    def call(self, op, body, query, linked=False, init=None, prefs=None):
+        async def is_linked(_uid):
+            return linked
+
+        with mock.patch.object(self.wa.time, "time", return_value=self.now + 5):
+            return _drive(self.wa.handle_api_call(op, init or self.init, body, self.SIGNING_KEY, query, is_linked, prefs))
+
+    def test_init_data_verification(self):
+        verify = self.wa.verify_init_data
+        self.assertEqual(verify(self.init, self.SIGNING_KEY, now=self.now + 60)["id"], 42)
+        self.assertIsNone(verify(self.init, "other:token", now=self.now))
+        self.assertIsNone(verify(self.init.replace("q", "x"), self.SIGNING_KEY, now=self.now))
+        self.assertIsNone(verify(self.init, self.SIGNING_KEY, now=self.now + 2 * 86400))
+        self.assertIsNone(verify("", self.SIGNING_KEY))
+        self.assertIsNone(verify("auth_date=1", self.SIGNING_KEY))
+        future = _signed_init_data(self.SIGNING_KEY, {"id": 42}, self.now + 3600)
+        self.assertIsNone(verify(future, self.SIGNING_KEY, now=self.now))
+        self.assertEqual(verify(future, self.SIGNING_KEY, now=self.now + 3500)["id"], 42)
+
+    def test_rejects_unsigned_unknown_and_malformed_calls(self):
+        query = mock.AsyncMock()
+        self.assertEqual(self.call("search", {}, query, init="hash=abc")[0], 401)
+        self.assertEqual(self.call("graphql", {}, query)[0], 404)
+        self.assertEqual(self.call("search", [], query)[0], 400)
+        self.assertEqual(self.call("search", {"type": "NOVEL"}, query), (400, {"error": "Invalid type"}))
+        self.assertEqual(self.call("search", {"genres": ["x"] * 26}, query)[0], 400)
+        query.assert_not_awaited()
+
+    def test_search_builds_multi_genre_tag_query(self):
+        page = {"data": {"Page": {"pageInfo": {"hasNextPage": True}, "media": [{"id": 1}]}}}
+        query = mock.AsyncMock(return_value=page)
+        status, body = self.call("search", {
+            "genres": ["Action", "Romance"], "excludeTags": ["Harem"], "format": "TV",
+            "yearFrom": 2015, "yearTo": 2020, "minScore": 75,
+        }, query)
+        self.assertEqual((status, body), (200, {"items": [{"id": 1}], "hasNextPage": True}))
+        variables = query.await_args.args[1]
+        self.assertEqual(variables["genres"], ["Action", "Romance"])
+        self.assertEqual(variables["excludeTags"], ["Harem"])
+        self.assertEqual(variables["yearFrom"], 20141231)
+        self.assertEqual(variables["yearTo"], 20210000)
+        self.assertEqual(variables["sort"], ["POPULARITY_DESC"])
+        self.assertNotIn("search", variables)
+        self.assertIs(variables["isAdult"], False)
+        self.assertEqual(variables["minScore"], 74)  # inclusive minimum over a strict filter
+
+        query.reset_mock()
+        self.call("search", {"minScore": 0}, query)
+        self.assertNotIn("minScore", query.await_args.args[1])
+
+        query.reset_mock()
+        self.call("search", {"search": "frieren"}, query)
+        self.assertEqual(query.await_args.args[1]["sort"], ["SEARCH_MATCH"])
+
+    def test_media_hides_adult_titles_and_recommendations(self):
+        media = {"id": 5, "isAdult": False, "recommendations": {"nodes": [
+            {"mediaRecommendation": {"id": 6, "isAdult": True}},
+            {"mediaRecommendation": {"id": 7, "isAdult": False}},
+            {"mediaRecommendation": None},
+        ]}}
+        query = mock.AsyncMock(return_value={"data": {"Media": media}})
+        status, body = self.call("media", {"id": 5}, query)
+        self.assertEqual(status, 200)
+        self.assertEqual([r["id"] for r in body["media"]["recommendations"]], [7])
+        self.assertEqual(query.await_args.kwargs, {"auth": True, "user": 42})
+
+        media = {"id": 5, "isAdult": False,
+                 "tags": [{"name": "Magic"}, {"name": "Nudity", "isAdult": True}],
+                 "relations": {"edges": [{"node": {"id": 1}}, {"node": {"id": 2, "isAdult": True}}]}}
+        status, body = self.call("media", {"id": 5}, mock.AsyncMock(return_value={"data": {"Media": dict(media)}}))
+        self.assertEqual(status, 200)
+        self.assertEqual([t["name"] for t in body["media"]["tags"]], ["Magic"])
+        self.assertEqual([e["node"]["id"] for e in body["media"]["relations"]["edges"]], [1])
+        query = mock.AsyncMock(return_value={"data": {"Media": dict(media)}})
+        status, body = self.call("media", {"id": 5}, query, prefs=self.FakePrefs({42: {"adult": True}}))
+        self.assertEqual((status, len(body["media"]["tags"]), len(body["media"]["relations"]["edges"])), (200, 2, 2))
+        query = mock.AsyncMock(return_value={"data": {"Media": media}})
+        self.call("media", {"id": 5}, query)
+        self.assertEqual(query.await_args.kwargs, {"auth": True, "user": 42})
+
+        adult = mock.AsyncMock(return_value={"data": {"Media": {"id": 9, "isAdult": True}}})
+        self.assertEqual(self.call("media", {"id": 9}, adult)[0], 403)
+        missing = mock.AsyncMock(return_value={"errors": [{"message": "Not Found."}], "data": None})
+        self.assertEqual(self.call("media", {"id": 9}, missing), (502, {"error": "AniList: Not Found."}))
+
+    def test_account_ops_need_a_linked_account(self):
+        query = mock.AsyncMock()
+        self.assertEqual(self.call("me", {}, query), (200, {"viewer": None}))
+        self.assertEqual(self.call("list", {}, query)[0], 401)
+        self.assertEqual(self.call("save", {"mediaId": 1, "progress": 2}, query)[0], 401)
+        query.assert_not_awaited()
+
+    def test_save_scales_score_and_validates(self):
+        query = mock.AsyncMock(return_value={"data": {"SaveMediaListEntry": {"id": 1, "progress": 3}}})
+        status, body = self.call("save", {"mediaId": 10, "status": "CURRENT", "progress": 3, "score": 8.5}, query, linked=True)
+        self.assertEqual((status, body), (200, {"entry": {"id": 1, "progress": 3}}))
+        self.assertEqual(query.await_args.args[1], {"mediaId": 10, "status": "CURRENT", "progress": 3, "scoreRaw": 85})
+        self.assertEqual(self.call("save", {"mediaId": 10}, query, linked=True)[0], 400)
+        self.assertEqual(self.call("save", {"mediaId": 10, "score": 11}, query, linked=True)[0], 400)
+        self.assertEqual(self.call("save", {"mediaId": 10, "status": "WATCHING"}, query, linked=True)[0], 400)
+
+        failed = mock.AsyncMock(return_value={
+            "data": {"SaveMediaListEntry": None}, "errors": [{"message": "Invalid token"}]})
+        self.assertEqual(self.call("save", {"mediaId": 10, "progress": 1}, failed, linked=True),
+                         (502, {"error": "AniList: Invalid token"}))
+
+    def test_list_uses_viewer_id(self):
+        responses = [
+            {"data": {"Viewer": {"id": 77, "name": "n"}}},
+            {"data": {"MediaListCollection": {"lists": [{"entries": [{"id": 1}]}, {"entries": [{"id": 2}]}]}}},
+        ]
+        query = mock.AsyncMock(side_effect=responses)
+        status, body = self.call("list", {"type": "MANGA"}, query, linked=True)
+        self.assertEqual((status, body), (200, {"entries": [{"id": 1}, {"id": 2}]}))
+        self.assertEqual(query.await_args.args[1], {"userId": 77, "type": "MANGA", "status": "CURRENT"})
+
+    def test_schedule_and_taxonomy_drop_adult_content(self):
+        sched = {"data": {"Page": {"pageInfo": {"hasNextPage": False}, "airingSchedules": [
+            {"media": {"id": 1}}, {"media": {"id": 2, "isAdult": True}}]}}}
+        query = mock.AsyncMock(return_value=sched)
+        status, body = self.call("schedule", {"start": 1_800_000_000}, query)
+        self.assertEqual(status, 200)
+        self.assertEqual([i["media"]["id"] for i in body["items"]], [1])
+        self.assertEqual(query.await_args.args[1]["end"], 1_800_086_400)
+        self.call("schedule", {"start": 1_800_000_000, "end": 1_800_082_800}, query)  # 23-hour DST day
+        self.assertEqual(query.await_args.args[1]["end"], 1_800_082_800)
+        self.call("schedule", {"start": 1_800_000_000, "end": None}, query)
+        self.assertEqual(query.await_args.args[1]["end"], 1_800_086_400)
+        self.assertEqual(self.call("schedule", {}, query), (400, {"error": "Invalid start"}))
+        self.assertEqual(self.call("schedule", {"start": 1_800_000_000, "end": 1_700_000_000}, query)[0], 400)
+        tax = {"data": {"GenreCollection": ["Action", "Hentai"], "MediaTagCollection": [
+            {"name": "Isekai", "category": "Setting"}, {"name": "Nudity", "isAdult": True}]}}
+        status, body = self.call("taxonomy", {}, mock.AsyncMock(return_value=tax))
+        self.assertEqual(status, 200)
+        self.assertEqual(body, {"genres": ["Action"], "tags": [{"name": "Isekai", "category": "Setting", "adult": False}]})
+
+    def test_settings_persist_and_unlock_adult_content(self):
+        prefs = self.FakePrefs()
+        query = mock.AsyncMock()
+        self.assertEqual(self.call("settings", {}, query, prefs=prefs), (200, {"settings": {"adult": False}}))
+        self.assertEqual(self.call("set_settings", {"adult": "yes"}, query, prefs=prefs)[0], 400)
+        self.assertEqual(self.call("set_settings", {}, query, prefs=prefs)[0], 400)
+        self.assertEqual(self.call("set_settings", {"adult": True}, query, prefs=prefs), (200, {"settings": {"adult": True}}))
+        self.assertEqual(prefs.data, {42: {"adult": True}})
+        self.assertEqual(self.call("set_settings", {"adult": True}, query, prefs=None)[0], 503)
+        query.assert_not_awaited()
+
+        page = {"data": {"Page": {"pageInfo": {"hasNextPage": False}, "media": []}}}
+        search = mock.AsyncMock(return_value=page)
+        self.call("search", {}, search, prefs=prefs)
+        self.assertNotIn("isAdult", search.await_args.args[1])
+
+        media = mock.AsyncMock(return_value={"data": {"Media": {"id": 9, "isAdult": True, "recommendations": {
+            "nodes": [{"mediaRecommendation": {"id": 6, "isAdult": True}}]}}}})
+        status, body = self.call("media", {"id": 9}, media, prefs=prefs)
+        self.assertEqual(status, 200)
+        self.assertEqual([r["id"] for r in body["media"]["recommendations"]], [6])
+
+        tax = {"data": {"GenreCollection": ["Action", "Hentai"], "MediaTagCollection": [
+            {"name": "Nudity", "category": "Sexual Content", "isAdult": True}]}}
+        _status, body = self.call("taxonomy", {}, mock.AsyncMock(return_value=tax), prefs=prefs)
+        self.assertEqual(body["genres"], ["Action", "Hentai"])
+        self.assertEqual(body["tags"], [{"name": "Nudity", "category": "Sexual Content", "adult": True}])
+
+        # Another user's opt-in doesn't leak.
+        other = self.FakePrefs({7: {"adult": True}})
+        self.assertEqual(self.call("media", {"id": 9}, media, prefs=other)[0], 403)
+
+    def test_rate_limit(self):
+        self.assertFalse(any(self.wa._rate_limited(1, now=100.0) for _ in range(20)))
+        self.assertTrue(self.wa._rate_limited(1, now=100.5))
+        self.assertFalse(self.wa._rate_limited(1, now=111.0))
+
+    def test_rate_limit_is_enforced_on_api_calls_and_forgets_idle_users(self):
+        query = mock.AsyncMock(return_value={"data": {"GenreCollection": [], "MediaTagCollection": []}})
+        statuses = [self.call("taxonomy", {}, query)[0] for _ in range(21)]
+        self.assertEqual(statuses[:20], [200] * 20)
+        self.assertEqual(statuses[20], 429)
+
+        self.wa._calls.clear()
+        for uid in range(self.wa._SWEEP_AT):
+            self.wa._rate_limited(uid, now=100.0)
+        self.wa._rate_limited(-1, now=200.0)
+        self.assertEqual(list(self.wa._calls), [-1])
+        for uid in range(self.wa._SWEEP_AT):
+            self.wa._rate_limited(uid, now=201.0)
+        self.wa._rate_limited(-2, now=205.0)  # within a window of the last sweep: no sweep
+        self.assertEqual(len(self.wa._calls), self.wa._SWEEP_AT + 2)
+
+    def test_index_page_never_injects_html_from_data(self):
+        page = Path("anibot/webapp/index.html").read_text(encoding="utf-8")
+        self.assertNotIn("innerHTML", page)
+        for sink in ("insertAdjacentHTML", "outerHTML", "document.write", "createContextualFragment", "DOMParser"):
+            self.assertNotIn(sink, page)
+        self.assertIn('fetch("/app/api/"', page)
 
 
 if __name__ == "__main__":

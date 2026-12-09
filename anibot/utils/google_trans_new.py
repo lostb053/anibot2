@@ -1,4 +1,3 @@
-# coding:utf-8
 # author LuShan (cleaned & hardened for Python 3.13+)
 # version : 1.1.9
 
@@ -6,6 +5,7 @@ import json
 import logging
 import random
 from urllib.parse import quote
+
 import requests
 
 LANGUAGES = {
@@ -237,17 +237,18 @@ class google_new_transError(Exception):
     """Exception that uses request/response context to present a meaningful error message."""
 
     def __init__(self, msg=None, **kwargs):
-        self.tts = kwargs.pop("tts", None)
+        self.translator = kwargs.pop("translator", kwargs.pop("tts", None))
         self.rsp = kwargs.pop("response", None)
         if msg:
             self.msg = msg
-        elif self.tts is not None:
-            self.msg = self.infer_msg(self.tts, self.rsp)
+        elif self.translator is not None:
+            self.msg = self.infer_msg(self.translator, self.rsp)
         else:
             self.msg = None
         super().__init__(self.msg)
 
-    def infer_msg(self, tts, rsp=None) -> str:
+    def infer_msg(self, translator, rsp=None) -> str:
+        """Build a diagnostic error string from translator state and HTTP response."""
         if rsp is None:
             return "Failed to connect. Probable cause: timeout"
 
@@ -260,8 +261,8 @@ class google_new_transError(Exception):
             cause = "Bad token or upstream API changes"
         elif status == 429:
             cause = "Rate limited by upstream API"
-        elif status == 200 and not getattr(tts, "lang_check", True):
-            lang = getattr(self.tts, "lang", "unknown")
+        elif status == 200 and not getattr(translator, "lang_check", True):
+            lang = getattr(self.translator, "lang", "unknown")
             cause = f"Unsupported language '{lang}'"
         elif status >= 500:
             cause = "Upstream API error. Try again later."
@@ -297,6 +298,7 @@ class google_translator:
         return f"f.req={quote(escaped_rpc)}&"
 
     def translate(self, text, lang_tgt="auto", lang_src="auto", pronounce=False):
+        """Translate text via Google Translate RPC; returns str or list when pronounce=True or multi-chunk."""
         if text is None:
             return ""
         lang_src = _normalize_lang(lang_src)
@@ -307,11 +309,11 @@ class google_translator:
         if len(text) == 0:
             return ""
 
-        freq = self._package_rpc(text, lang_src, lang_tgt)
+        form_payload = self._package_rpc(text, lang_src, lang_tgt)
         req = requests.Request(
             method="POST",
             url=self.url,
-            data=freq,
+            data=form_payload,
             headers=self._headers(),
         )
         proxies = self.proxies if isinstance(self.proxies, dict) else {}
@@ -323,6 +325,7 @@ class google_translator:
                     request=req.prepare(),
                     timeout=self.timeout,
                 ) as resp:
+                    resp.raise_for_status()
                     for raw_line in resp.iter_lines(chunk_size=1024):
                         decoded_line = raw_line.decode("utf-8", errors="replace")
                         if "MkEWBc" not in decoded_line:
@@ -354,20 +357,20 @@ class google_translator:
                                 return sentences
                             p_src, p_tgt = _extract_pronunciation(parsed_root)
                             return [sentences, p_src, p_tgt]
-                    resp.raise_for_status()
         except requests.exceptions.ConnectTimeout:
             raise
         except requests.exceptions.HTTPError as exc:
             log.debug("%s", exc)
-            raise google_new_transError(tts=self, response=resp) from exc
+            raise google_new_transError(translator=self, response=resp) from exc
         except requests.exceptions.RequestException as exc:
             log.debug("%s", exc)
-            raise google_new_transError(tts=self) from exc
+            raise google_new_transError(translator=self) from exc
         except (KeyError, IndexError, TypeError, ValueError) as exc:
             raise google_new_transError("Failed to parse translation response") from exc
         return ""
 
     def detect(self, text):
+        """Detect language code and name as [code, language_name], or '' / None."""
         if text is None:
             return ""
         text = str(text)
@@ -377,11 +380,11 @@ class google_translator:
         if len(text) == 0:
             return ""
 
-        freq = self._package_rpc(text)
+        form_payload = self._package_rpc(text)
         req = requests.Request(
             method="POST",
             url=self.url,
-            data=freq,
+            data=form_payload,
             headers=self._headers(),
         )
         proxies = self.proxies if isinstance(self.proxies, dict) else {}
@@ -393,6 +396,7 @@ class google_translator:
                     request=req.prepare(),
                     timeout=self.timeout,
                 ) as resp:
+                    resp.raise_for_status()
                     for raw_line in resp.iter_lines(chunk_size=1024):
                         decoded_line = raw_line.decode("utf-8", errors="replace")
                         if "MkEWBc" not in decoded_line:
@@ -407,11 +411,10 @@ class google_translator:
                             ) from exc
                         lang_key = str(detect_lang).lower()
                         return [detect_lang, LANGUAGES.get(lang_key, detect_lang)]
-                    resp.raise_for_status()
         except requests.exceptions.HTTPError as exc:
             log.debug("%s", exc)
-            raise google_new_transError(tts=self, response=resp) from exc
+            raise google_new_transError(translator=self, response=resp) from exc
         except requests.exceptions.RequestException as exc:
             log.debug("%s", exc)
-            raise google_new_transError(tts=self) from exc
+            raise google_new_transError(translator=self) from exc
         return None

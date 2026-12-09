@@ -8,11 +8,12 @@ from pyrogram.enums import ParseMode
 from pyrogram.errors import MessageNotModified
 from pyrogram.types import Message
 
-from .. import BOT_NAME, OWNER, TRIGGERS as trg, anibot
+from .. import BOT_NAME, OWNER, TRIGGERS, anibot
 from ..client import HanabiClient
 
 
 def _html_mono(value: str) -> str:
+    """Wrap command output in an escaped HTML <code> block."""
     escaped = html.escape(str(value).strip() or "No output")
     return f"<code>{escaped}</code>"
 
@@ -21,14 +22,16 @@ def _html_mono(value: str) -> str:
     filters.user(OWNER)
     & filters.command(
         ["gitpull", f"gitpull{BOT_NAME}", "restart", f"restart{BOT_NAME}"],
-        prefixes=trg,
+        prefixes=TRIGGERS,
     )
 )
 async def gitpull_or_restart(client: HanabiClient, message: Message):
     """Pull latest git changes asynchronously and restart the bot process if needed."""
     status_msg = await message.reply_text("Trying to pull changes...")
     raw_text = (message.text or "").lower()
-    is_forced = any(token in raw_text for token in ("restart", "force"))
+    tokens = raw_text.split()
+    is_explicit_restart = bool(tokens and "restart" in tokens[0])
+    is_forced = "force" in tokens[1:] or is_explicit_restart
 
     output = ""
     return_code = 0
@@ -56,7 +59,9 @@ async def gitpull_or_restart(client: HanabiClient, message: Message):
     except MessageNotModified:
         pass
 
-    if not is_forced and ("Already up to date" in output or return_code != 0):
+    if return_code != 0 and not is_explicit_restart:
+        return
+    if not is_forced and "Already up to date" in output:
         return
 
     restart_msg = await message.reply_text("Restarting...")

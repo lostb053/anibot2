@@ -1,11 +1,13 @@
 """MongoDB connection and collection helpers."""
 
-__all__ = ["get_collection", "init_db", "_close_db"]
+__all__ = ["_close_db", "get_collection", "init_db"]
 
 import logging
+
+from motor.core import AgnosticClient, AgnosticCollection, AgnosticDatabase
 from motor.motor_asyncio import AsyncIOMotorClient
-from motor.core import AgnosticClient, AgnosticDatabase, AgnosticCollection
 from pymongo.errors import OperationFailure, PyMongoError
+
 from .. import DB_URL
 
 logger = logging.getLogger(__name__)
@@ -31,7 +33,23 @@ async def init_db() -> None:
         "created_at", expireAfterSeconds=86400
     )
     try:
+        await _DATABASE["OAUTH_STATES"].create_index(
+            "created_at", expireAfterSeconds=600
+        )
+        await _DATABASE["OAUTH_PENDING_LINKS"].create_index(
+            "created_at", expireAfterSeconds=600
+        )
+    except PyMongoError as exc:
+        logger.warning("Could not ensure TTL indexes for OAuth login: %s", exc)
+    try:
         await _DATABASE["AUTH_USERS"].create_index("id")
+        await _DATABASE["AUTH_USERS"].create_index("link_token", sparse=True)
+        # Only pending login records carry created_at; linked accounts never expire.
+        await _DATABASE["AUTH_USERS"].create_index(
+            "created_at",
+            expireAfterSeconds=600,
+            partialFilterExpression={"id": "pending"},
+        )
     except PyMongoError as exc:
         logger.warning("Could not ensure index on AUTH_USERS.id: %s", exc)
 

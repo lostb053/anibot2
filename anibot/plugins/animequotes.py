@@ -1,6 +1,5 @@
 """Random anime quote plugin powered by Animechan API."""
 
-import asyncio
 from contextlib import suppress
 
 import aiohttp
@@ -13,14 +12,18 @@ from pyrogram.types import (
     Message,
 )
 
-from .. import BOT_NAME, TRIGGERS as trg, anibot, get_session
-from ..utils.db import get_collection
-from ..utils.helper import check_user, control_user, extract_user_id
+from .. import BOT_NAME, TRIGGERS, anibot, get_session
+from ..utils.helper import (
+    check_user,
+    control_user,
+    extract_user_id,
+    is_cmd_disabled,
+    truncate_text,
+)
 
-DISABLED_CMDS = get_collection("DISABLED_CMDS")
 ANIMECHAN_URL = "https://api.animechan.io/v1/quotes/random"
 
-_QUOTE_FILTER = filters.command(["quote", f"quote{BOT_NAME}"], prefixes=trg)
+_QUOTE_FILTER = filters.command(["quote", f"quote{BOT_NAME}"], prefixes=TRIGGERS)
 
 
 async def _fetch_quote() -> dict | None:
@@ -31,7 +34,7 @@ async def _fetch_quote() -> dict | None:
             if resp.status != 200:
                 return None
             payload = await resp.json(content_type=None)
-    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
+    except (TimeoutError, aiohttp.ClientError, ValueError):
         return None
 
     if not isinstance(payload, dict):
@@ -60,11 +63,12 @@ async def _fetch_quote() -> dict | None:
 
 
 def _format_quote(quote_data: dict) -> str:
+    """Format an Animechan quote payload within Telegram's 4096-character limit."""
     text = (
         f"`{quote_data['quote']}`\n\n"
         f"—  **{quote_data['character']}** (From __{quote_data['anime']}__)"
     )
-    return text[:4093] + "..." if len(text) > 4096 else text
+    return truncate_text(text)
 
 
 @anibot.on_message(_QUOTE_FILTER)
@@ -72,9 +76,7 @@ def _format_quote(quote_data: dict) -> str:
 @control_user
 async def quote(client: Client, message: Message):
     """Send a random anime quote with a Refresh button."""
-    chat_id = message.chat.id
-    disabled_doc = await DISABLED_CMDS.find_one({"_id": chat_id})
-    if disabled_doc is not None and "quote" in disabled_doc.get("cmd_list", "").split():
+    if await is_cmd_disabled(message.chat.id, "quote"):
         return
 
     quote_data = await _fetch_quote()
@@ -90,7 +92,7 @@ async def quote(client: Client, message: Message):
     await message.reply_text(_format_quote(quote_data), reply_markup=markup)
 
 
-@anibot.on_callback_query(filters.regex(pattern=r"quoteref_(.*)"))
+@anibot.on_callback_query(filters.regex(pattern=r"^quoteref_(.*)"))
 @check_user
 async def quote_btn(client: Client, cq: CallbackQuery):
     """Refresh the displayed anime quote in place."""

@@ -1,0 +1,272 @@
+"""Airing schedule, Chiaki watch order and AnimeFillerList parsing."""
+
+from __future__ import annotations
+
+import html
+import time
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+from bs4 import BeautifulSoup
+
+from ..helper import truncate_text
+from ._core import (
+    _FILLER_CACHE_TTL_SECONDS,
+    _FILLER_SHOWS_CACHE,
+    _LOG,
+    _SCHEDULE_CACHE,
+    _SCHEDULE_CACHE_TTL_SECONDS,
+    _bot_username,
+    _extract_error_message,
+    _fetch_json,
+    _fetch_text,
+    _pick_title,
+    _query_anilist,
+    _safe_int,
+)
+from .queries import AIRING_SCHEDULE_QUERY
+
+_SCHEDULE_MAX_PAGES = 4  # a busy day is ~30 entries, so 200 is plenty
+
+
+async def _fetch_day_schedules(day_start: int) -> tuple[list[Any], str | None, bool]:
+    """Page through one UTC day's airing schedule. Returns (entries, error, more_pages)."""
+    schedules: list[Any] = []
+    error: str | None = None
+    more_pages = False
+    for page in range(1, _SCHEDULE_MAX_PAGES + 1):
+        response = await _query_anilist(
+            AIRING_SCHEDULE_QUERY,
+            {"start": day_start - 1, "end": day_start + 86400, "page": page},
+        )
+        error = _extract_error_message(response)
+        if error:
+            _LOG.warning("AniList schedule fetch failed on page %d: %s", page, error)
+            break  # keep what earlier pages returned, but don't cache a partial day
+        page_data = (response.get("data") or {}).get("Page") or {}
+        schedules.extend(page_data.get("airingSchedules") or [])
+        more_pages = bool((page_data.get("pageInfo") or {}).get("hasNextPage"))
+        if not more_pages:
+            break
+    return schedules, error, more_pages
+
+
+def _schedule_line(entry: Any, bot_username: str | None) -> str | None:
+    """One "<time> <linked title> · Ep N" line, or None for adult or malformed entries."""
+    media = entry.get("media") if isinstance(entry, dict) else None
+    if not isinstance(media, dict) or media.get("isAdult") or not media.get("id"):
+        return None
+    title = _pick_title(media.get("title"), prefer_english=True)
+    url = (
+        f"https://t.me/{bot_username}?start=anime_{media['id']}"
+        if bot_username
+        else f"https://anilist.co/anime/{media['id']}"
+    )
+    aired = datetime.fromtimestamp(int(entry.get("airingAt") or 0), UTC)
+    episode = f" · Ep {entry['episode']}" if entry.get("episode") else ""
+    return (
+        f'<code>{aired:%H:%M}</code> <a href="{html.escape(url, quote=True)}">'
+        f"{html.escape(title)}</a>{episode}"
+    )
+
+
+def _fit_schedule_lines(lines: list[str], budget: int) -> list[str]:
+    """Cut whole lines (never mid-tag) so the HTML stays valid under Telegram's 4096 limit."""
+    kept: list[str] = []
+    for line in lines:
+        if budget - len(line) - 1 < 0:
+            break
+        kept.append(line)
+        budget -= len(line) + 1
+    if len(kept) < len(lines):
+        kept.append(f"…and {len(lines) - len(kept)} more")
+    return kept
+
+
+async def get_scheduled(day_index: int = 9) -> tuple[str, int]:
+    """List episodes airing on a weekday (0=Monday .. 6=Sunday, 9=today) from AniList, as HTML.
+
+    The day is the next UTC calendar day with that weekday (today included), and times are UTC.
+    Jikan's public API, which this used to call, shut down on 2026-10-01.
+    """
+    today = datetime.now(UTC).date()
+    weekday_idx = today.weekday() if day_index == 9 else int(day_index) % 7
+    day = today + timedelta(days=(weekday_idx - today.weekday()) % 7)
+    now = time.monotonic()
+    cached = _SCHEDULE_CACHE.get(day.toordinal())
+    if cached is not None and cached[1] > now and cached[2] is _query_anilist:
+        return cached[0], weekday_idx
+
+    day_start = int(datetime(day.year, day.month, day.day, tzinfo=UTC).timestamp())
+    schedules, error, more_pages = await _fetch_day_schedules(day_start)
+
+    heading = f"<b>Airing on {day:%A, %d %b}</b> (UTC)\n\n"
+    bot_username = _bot_username()
+    lines = [
+        line for line in (_schedule_line(entry, bot_username) for entry in schedules) if line
+    ]
+
+    if not lines:
+        if error:
+            return f"{heading}Couldn't load the schedule: {html.escape(error[:200])}\n", weekday_idx
+        return f"{heading}No episodes scheduled.\n", weekday_idx
+
+    kept = _fit_schedule_lines(lines, 3900 - len(heading))
+    if error:
+        kept.append("<i>AniList stopped responding, so this list may be incomplete.</i>")
+    elif more_pages:
+        kept.append("<i>Showing the first entries only; more are listed on AniList.</i>")
+    result_text = heading + "\n".join(kept) + "\n"
+    if not error:
+        _SCHEDULE_CACHE[day.toordinal()] = (
+            result_text,
+            now + _SCHEDULE_CACHE_TTL_SECONDS,
+            _query_anilist,
+        )
+    return result_text, weekday_idx
+
+
+async def search_watch_order(query: str) -> list[list[Any]]:
+    """Search Chiaki watch-order groups matching query string."""
+    data = await _fetch_json("https://chiaki.vercel.app/search2", params={"query": query})
+    if not isinstance(data, dict):
+        return []
+    return [[group_id, title] for title, group_id in data.items()]
+
+
+async def get_watch_order(group_id: int | str, page: int | str) -> tuple[str, int]:
+    """Fetch paginated watch order entries for a Chiaki group_id."""
+    page_idx = max(0, _safe_int(page, 0) or 0)
+    data = await _fetch_json("https://chiaki.vercel.app/get2", params={"group_id": group_id})
+    if not isinstance(data, list):
+        return "Failed to fetch watch order from Chiaki.", 0
+
+    lines = [
+        f"{item.get('index', idx)}. `{item.get('name', 'Unknown')}`\n"
+        for idx, item in enumerate(data, start=1)
+        if isinstance(item, dict)
+    ]
+    total = len(lines)
+    page_slice = lines[50 * page_idx : 50 * (page_idx + 1)]
+    if not page_slice:
+        return "No watch order entries on this page.", total
+    body = "".join(page_slice)
+    return truncate_text("Watch order for the given query is:\n\n" + body), total
+
+
+async def _get_filler_directory() -> dict[str, str]:
+    """Fetch and cache the animefillerlist.com/shows title->slug index for 6 hours."""
+    now = time.monotonic()
+    if (
+        _FILLER_SHOWS_CACHE["index"]
+        and _FILLER_SHOWS_CACHE["expires_at"] > now
+        and _FILLER_SHOWS_CACHE["fetcher"] is _fetch_text
+    ):
+        return _FILLER_SHOWS_CACHE["index"]
+
+    html = await _fetch_text("https://www.animefillerlist.com/shows")
+    if not html:
+        return {}
+
+    soup = BeautifulSoup(html, "html.parser")
+    directory: dict[str, str] = {}
+    for group_div in soup.find_all("div", attrs={"class": "Group"}):
+        for list_item in group_div.find_all("li"):
+            anchor = list_item.find("a", href=True)
+            if not anchor:
+                continue
+            show_title = list_item.get_text(strip=True)
+            slug = str(anchor["href"]).rstrip("/").split("/")[-1]
+            if show_title and slug:
+                directory[show_title] = slug
+
+    if directory:
+        _FILLER_SHOWS_CACHE["index"] = directory
+        _FILLER_SHOWS_CACHE["expires_at"] = now + _FILLER_CACHE_TTL_SECONDS
+        _FILLER_SHOWS_CACHE["fetcher"] = _fetch_text
+    return directory
+
+
+async def search_filler(query: str) -> dict[str, str]:
+    """Search animefillerlist.com show directory for titles matching query."""
+    needle = (query or "").strip().lower()
+    if not needle:
+        return {}
+    directory = await _get_filler_directory()
+    return {
+        show_title: slug
+        for show_title, slug in directory.items()
+        if needle in show_title.lower()
+    }
+
+
+async def parse_filler(filler_id: str) -> dict[str, str | None]:
+    """Parse manga canon, mixed, filler, and anime canon episode ranges for a show slug."""
+    empty_result: dict[str, str | None] = {
+        "filler_id": filler_id,
+        "total_ep": None,
+        "mixed_ep": None,
+        "filler_ep": None,
+        "ac_ep": None,
+    }
+    if not filler_id:
+        return empty_result
+
+    html = await _fetch_text(f"https://www.animefillerlist.com/shows/{filler_id}")
+    if not html:
+        return empty_result
+
+    soup = BeautifulSoup(html, "html.parser")
+    condensed_div = soup.find("div", attrs={"id": "Condensed"})
+    if not condensed_div:
+        return empty_result
+
+    episode_spans = condensed_div.find_all("span", attrs={"class": "Episodes"})
+    if not episode_spans:
+        return empty_result
+
+    labeled_buckets: dict[str, str] = {}
+    positional_ranges: list[str] = []
+
+    for span in episode_spans:
+        ep_range = ", ".join(anchor.get_text(strip=True) for anchor in span.find_all("a"))
+        positional_ranges.append(ep_range)
+
+        parent = span.parent
+        parent_classes = " ".join(parent.get("class") or []).lower() if parent else ""
+        label_span = parent.find("span", attrs={"class": "Label"}) if parent else None
+        label_text = (label_span.get_text(strip=True).lower() if label_span else "") + " " + parent_classes
+
+        if "mixed" in label_text:
+            labeled_buckets["mixed_ep"] = ep_range
+        elif "anime" in label_text:
+            labeled_buckets["ac_ep"] = ep_range
+        elif "manga" in label_text:
+            labeled_buckets["total_ep"] = ep_range
+        elif "filler" in label_text:
+            labeled_buckets["filler_ep"] = ep_range
+
+    if labeled_buckets:
+        return {
+            "filler_id": filler_id,
+            "total_ep": labeled_buckets.get("total_ep"),
+            "mixed_ep": labeled_buckets.get("mixed_ep"),
+            "filler_ep": labeled_buckets.get("filler_ep"),
+            "ac_ep": labeled_buckets.get("ac_ep"),
+        }
+
+    total_ep = positional_ranges[0] if len(positional_ranges) >= 1 else None
+    if len(positional_ranges) == 2:
+        mixed_ep, filler_ep, ac_ep = None, positional_ranges[1], None
+    else:
+        mixed_ep = positional_ranges[1] if len(positional_ranges) >= 3 else None
+        filler_ep = positional_ranges[2] if len(positional_ranges) >= 3 else None
+        ac_ep = positional_ranges[3] if len(positional_ranges) >= 4 else None
+
+    return {
+        "filler_id": filler_id,
+        "total_ep": total_ep,
+        "mixed_ep": mixed_ep,
+        "filler_ep": filler_ep,
+        "ac_ep": ac_ep,
+    }

@@ -1,16 +1,16 @@
 """Bot administration, group command toggles, deep-link routing, stats, and owner tools."""
 
 import asyncio
-from contextlib import suppress
 import html
 import io
+import re
 import sys
 import time
 import traceback
+from contextlib import suppress
+from datetime import UTC, datetime
 
 import aiohttp
-from bson.errors import InvalidId
-from bson.objectid import ObjectId
 from natsort import natsorted
 from pyrogram import Client, filters
 from pyrogram.enums import ChatMemberStatus, ChatType, ParseMode
@@ -32,13 +32,15 @@ from pyrogram.types import (
     InlineKeyboardMarkup,
     LinkPreviewOptions,
     Message,
+    WebAppInfo,
 )
 
 from .. import (
     BOT_NAME,
     HELP_DICT,
     OWNER,
-    TRIGGERS as trg,
+    TRIGGERS,
+    WEBAPP_URL,
     anibot,
     get_session,
 )
@@ -46,12 +48,13 @@ from ..utils.data_parser import (
     get_additional_info,
     get_anime,
     get_recommendations,
+    get_watch_links,
 )
 from ..utils.db import get_collection
 from ..utils.helper import (
     AUTH_USERS,
     IGNORE,
-    USER_JSON,
+    USER_RATE_LIMITS,
     check_user,
     clog,
     control_user,
@@ -65,20 +68,37 @@ from .anilist import auth_link_cmd, code_cmd, failed_pic, logout_cmd
 USERS = get_collection("USERS")
 GROUPS = get_collection("GROUPS")
 SFW_GROUPS = get_collection("SFW_GROUPS")
-GUI = get_collection("GROUP_UI")
-DC = get_collection("DISABLED_CMDS")
-AG = get_collection("AIRING_GROUPS")
-CR_GRPS = get_collection("CRUNCHY_GROUPS")
-HD_GRPS = get_collection("HEADLINES_GROUPS")
-TOPIC_GRPS = get_collection("TOPIC_GROUPS")
-MAL_HD_GRPS = get_collection("MAL_HEADLINES_GROUPS")
-SP_GRPS = get_collection("SUBSPLEASE_GROUPS")
-CC = get_collection("CONNECTED_CHANNELS")
+GROUP_UI_COLL = get_collection("GROUP_UI")
+DISABLED_CMDS = get_collection("DISABLED_CMDS")
+AIRING_GROUPS = get_collection("AIRING_GROUPS")
+CRUNCHY_GROUPS = get_collection("CRUNCHY_GROUPS")
+HEADLINES_GROUPS = get_collection("HEADLINES_GROUPS")
+TOPIC_GROUPS = get_collection("TOPIC_GROUPS")
+MAL_HEADLINES_GROUPS = get_collection("MAL_HEADLINES_GROUPS")
+CONNECTED_CHANNELS = get_collection("CONNECTED_CHANNELS")
+
+# Random, URL-safe token issued by the OAuth callback server (secrets.token_urlsafe).
+_LOGIN_LINK_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{20,64}$")
+
+_LOGIN_LINK_TTL_SECONDS = 600
+
+
+def _is_stale_login(auth_doc: dict) -> bool:
+    """Return True if a pending login record is older than the link lifetime."""
+    created_at = auth_doc.get("created_at")
+    if not isinstance(created_at, datetime):
+        return True
+    if created_at.tzinfo is None:  # PyMongo returns naive UTC datetimes by default
+        created_at = created_at.replace(tzinfo=UTC)
+    age_seconds = (datetime.now(UTC) - created_at).total_seconds()
+    return age_seconds > _LOGIN_LINK_TTL_SECONDS
+
 
 CHAT_OWNER = ChatMemberStatus.OWNER
 MEMBER = ChatMemberStatus.MEMBER
 ADMINISTRATOR = ChatMemberStatus.ADMINISTRATOR
 
+# Canonical allowlist for `/disable` and `/enable` — keep in sync with plugin commands.
 CMD = [
     "anime",
     "anilist",
@@ -108,6 +128,9 @@ CMD = [
     "archive",
     "staff",
     "progress",
+    "score",
+    "birthdays",
+    "app",
 ]
 
 _HELP_INTRO_TEXT = (
@@ -142,11 +165,10 @@ async def _reply_temp(message: Message, text: str, delay: float = 5.0) -> None:
         await sent.delete()
 
 
-async def _is_chat_admin(client: Client, chat_id: int) -> bool:
+async def _is_chat_admin(client: Client, chat_id: int, message: Message) -> bool:
     """Check whether the message sender is a bot owner, group admin/owner, or anonymous chat admin."""
-    user_info = {"id": message.from_user.id} if message.from_user else None
-    if user_info and "id" in user_info:
-        user_id = user_info["id"]
+    if message.from_user:
+        user_id = message.from_user.id
         if user_id in OWNER:
             return True
         try:
@@ -155,33 +177,30 @@ async def _is_chat_admin(client: Client, chat_id: int) -> bool:
             return False
         return member.status in (ADMINISTRATOR, CHAT_OWNER)
 
-    sender_chat = {"id": message.sender_chat.id} if message.sender_chat else None
-    if sender_chat and sender_chat.get("id") == chat_id:
-        return True
-    return False
+    return bool(message.sender_chat and message.sender_chat.id == chat_id)
 
 
 async def _is_chat_owner(client: Client, chat_id: int, user_id: int) -> bool:
-    """Return True if user_id is the chat creator/owner (or a bot owner)."""
-    if user_id in OWNER:
-        return True
+    """Verify that Telegram identifies this user as the owner of this chat."""
     try:
         member = await client.get_chat_member(chat_id, user_id)
-    except (UserNotParticipant, PeerIdInvalid, RPCError):
+    except FloodWait:
+        raise
+    except (RPCError, ValueError):
         return False
     return member.status == CHAT_OWNER
 
 
 _DISABLE_FILTER = ~filters.private & filters.command(
     ["disable", f"disable{BOT_NAME}", "enable", f"enable{BOT_NAME}"],
-    prefixes=trg,
+    prefixes=TRIGGERS,
 )
 
 
 @anibot.on_message(_DISABLE_FILTER)
 @anibot.on_edited_message(_DISABLE_FILTER)
 @control_user
-async def en_dis__able_cmd(client: Client, message: Message):
+async def toggle_command_cmd(client: Client, message: Message):
     """Enable or disable specific bot commands in a group chat."""
     chat_id = message.chat.id
     if not await _is_chat_admin(client, chat_id, message):
@@ -199,12 +218,12 @@ async def en_dis__able_cmd(client: Client, message: Message):
         await message.reply_text("Hee, is that a command?!")
         return
 
-    disabled_doc = await DC.find_one({"_id": chat_id})
+    disabled_doc = await DISABLED_CMDS.find_one({"_id": chat_id})
     if disabled_doc is None:
         if is_enable:
             await _reply_temp(message, "Command already enabled!!!")
             return
-        await DC.insert_one({"_id": chat_id, "cmd_list": " ".join(requested_cmds)})
+        await DISABLED_CMDS.insert_one({"_id": chat_id, "cmd_list": " ".join(requested_cmds)})
         _invalidate_disabled_cache(chat_id)
         await _reply_temp(message, "Command disabled!!!")
         return
@@ -216,9 +235,9 @@ async def en_dis__able_cmd(client: Client, message: Message):
             return
         updated_cmds = [cmd for cmd in current_disabled if cmd not in requested_cmds]
         if not updated_cmds:
-            await DC.delete_one({"_id": chat_id})
+            await DISABLED_CMDS.delete_one({"_id": chat_id})
         else:
-            await DC.update_one(
+            await DISABLED_CMDS.update_one(
                 {"_id": chat_id},
                 {"$set": {"cmd_list": " ".join(updated_cmds)}},
             )
@@ -229,7 +248,7 @@ async def en_dis__able_cmd(client: Client, message: Message):
             await _reply_temp(message, "Command already disabled!!!")
             return
         updated_cmds = list(dict.fromkeys(current_disabled + requested_cmds))
-        await DC.update_one(
+        await DISABLED_CMDS.update_one(
             {"_id": chat_id},
             {"$set": {"cmd_list": " ".join(updated_cmds)}},
         )
@@ -239,7 +258,7 @@ async def en_dis__able_cmd(client: Client, message: Message):
 
 _DISABLED_FILTER = ~filters.private & filters.command(
     ["disabled", f"disabled{BOT_NAME}"],
-    prefixes=trg,
+    prefixes=TRIGGERS,
 )
 
 
@@ -248,7 +267,7 @@ _DISABLED_FILTER = ~filters.private & filters.command(
 @control_user
 async def list_disabled(client: Client, message: Message):
     """List all disabled commands in the current group."""
-    disabled_doc = await DC.find_one({"_id": message.chat.id})
+    disabled_doc = await DISABLED_CMDS.find_one({"_id": message.chat.id})
     raw_cmds = (disabled_doc or {}).get("cmd_list", "").strip()
     if not raw_cmds:
         await message.reply_text("No commands disabled in this group!!!")
@@ -265,7 +284,7 @@ async def list_disabled(client: Client, message: Message):
 
 
 _DBCLEANUP_FILTER = filters.user(OWNER) & filters.command(
-    ["dbcleanup", f"dbcleanup{BOT_NAME}"], prefixes=trg
+    ["dbcleanup", f"dbcleanup{BOT_NAME}"], prefixes=TRIGGERS
 )
 
 
@@ -275,7 +294,7 @@ _DBCLEANUP_FILTER = filters.user(OWNER) & filters.command(
 async def db_cleanup(client: Client, message: Message):
     """Prune unreachable groups and invalid/pending authorized users from MongoDB."""
     removed_count = 0
-    removed_entries: list[str] = []
+    removed_groups: list[str] = []
     start_ts = time.perf_counter()
     status_msg = await message.reply_text("Starting database cleanup in 5 seconds")
     ping_ms = (time.perf_counter() - start_ts) * 1000
@@ -299,18 +318,17 @@ async def db_cleanup(client: Client, message: Message):
                 ValueError,
             ):
                 removed_count += 1
-                removed_entries.append(str(group_doc))
+                removed_groups.append(str(group_doc))
                 await GROUPS.delete_one({"_id": group_id})
                 await SFW_GROUPS.delete_one({"_id": int(group_id)})
-                await GUI.delete_one({"_id": int(group_id)})
-                await DC.delete_one({"_id": group_id})
+                await GROUP_UI_COLL.delete_one({"_id": int(group_id)})
+                await DISABLED_CMDS.delete_one({"_id": group_id})
                 _invalidate_disabled_cache(group_id)
-                await AG.delete_one({"_id": group_id})
-                await HD_GRPS.delete_one({"_id": group_id})
-                await MAL_HD_GRPS.delete_one({"_id": group_id})
-                await SP_GRPS.delete_one({"_id": group_id})
-                await CR_GRPS.delete_one({"_id": group_id})
-                await TOPIC_GRPS.delete_one({"_id": group_id})
+                await AIRING_GROUPS.delete_one({"_id": group_id})
+                await HEADLINES_GROUPS.delete_one({"_id": group_id})
+                await MAL_HEADLINES_GROUPS.delete_one({"_id": group_id})
+                await CRUNCHY_GROUPS.delete_one({"_id": group_id})
+                await TOPIC_GROUPS.delete_one({"_id": group_id})
                 break
             except FloodWait as flood_err:
                 wait_seconds = getattr(flood_err, "value", 5) + 5
@@ -320,12 +338,12 @@ async def db_cleanup(client: Client, message: Message):
 
     await asyncio.sleep(5)
     await status_msg.edit_text("Checking 2nd collection!!!")
+    # Authorization records contain credentials; report only their removal count.
     auth_docs = [doc async for doc in AUTH_USERS.find()]
     for auth_doc in auth_docs:
         user_id = auth_doc.get("id")
         if user_id == "pending":
             removed_count += 1
-            removed_entries.append(str(auth_doc))
             await AUTH_USERS.delete_one({"_id": auth_doc["_id"]})
             continue
         if user_id is None:
@@ -337,7 +355,6 @@ async def db_cleanup(client: Client, message: Message):
                 break
             except (PeerIdInvalid, KeyError, ValueError):
                 removed_count += 1
-                removed_entries.append(str(auth_doc))
                 await AUTH_USERS.delete_one({"_id": auth_doc["_id"]})
                 break
             except FloodWait as flood_err:
@@ -368,7 +385,9 @@ async def db_cleanup(client: Client, message: Message):
             f"    __Authorised Users:__ `{total_auth_users}`\n\n"
             f"**Ping:** `{ping_ms:.2f} ms`"
         )
-        entries_text = "\n\n".join(removed_entries)
+
+    if removed_groups:
+        entries_text = "\n\n".join(removed_groups)
         if len(entries_text) > 4095:
             with io.BytesIO(entries_text.encode("utf-8")) as entries_buf:
                 entries_buf.name = "entries.txt"
@@ -380,7 +399,92 @@ async def db_cleanup(client: Client, message: Message):
         await status_msg.edit_text(summary)
 
 
-_START_FILTER = filters.command(["start", f"start{BOT_NAME}"], prefixes=trg)
+_START_FILTER = filters.command(["start", f"start{BOT_NAME}"], prefixes=TRIGGERS)
+
+
+async def _send_photo_or_fallback(client: Client, chat_id: int, pic, **kwargs) -> None:
+    """Send `pic`, or the fallback picture if Telegram cannot fetch it."""
+    try:
+        await client.send_photo(chat_id, pic, **kwargs)
+    except (WebpageMediaEmpty, WebpageCurlFailed):
+        await client.send_photo(chat_id, failed_pic, **kwargs)
+
+
+async def _send_info_result(client: Client, user_id: int, info_result, empty_text: str) -> None:
+    """Send an extra-info picture (if any) followed by its spoiler-free text."""
+    pic = info_result[0] if info_result else None
+    result_text = info_result[1] if info_result and len(info_result) > 1 else None
+    if pic and pic != "None":
+        await _send_photo_or_fallback(client, user_id, pic)
+    cleaned = (
+        result_text.replace("~!", "").replace("!~", "").strip()
+        if isinstance(result_text, str)
+        else ""
+    )
+    await client.send_message(user_id, cleaned[:4096] or empty_text)
+
+
+async def _start_code_link(message: Message, user_id: int, link_token: str) -> None:
+    """Finish an AniList login started with /auth from the callback page's deep link."""
+    if not _LOGIN_LINK_TOKEN_RE.fullmatch(link_token):
+        await message.reply_text("Invalid authorization link. Please retry /auth.")
+        return
+    auth_doc = await AUTH_USERS.find_one({"link_token": link_token, "id": "pending"})
+    if not auth_doc or not auth_doc.get("code") or _is_stale_login(auth_doc):
+        await message.reply_text(
+            "Authorization link expired or already used. Please retry /auth."
+        )
+        return
+    if auth_doc.get("owner") != user_id:
+        await message.reply_text(
+            "This login link was started from a different Telegram account.\n"
+            "Send /auth here to link your own AniList account."
+        )
+        return
+    await code_cmd(auth_doc["code"], message)
+
+
+async def _start_anime(client: Client, user_id: int, media_id: str) -> None:
+    is_auth = bool(await AUTH_USERS.find_one({"id": user_id}))
+    result = await get_anime({"id": int(media_id)}, user=user_id, auth=is_auth)
+    if len(result) == 1:
+        await client.send_message(user_id, result[0])
+        return
+    buttons = get_btns("ANIME", result=result, user=user_id, auth=is_auth)
+    await _send_photo_or_fallback(
+        client, user_id, result[0], caption=result[1], reply_markup=buttons
+    )
+
+
+async def _start_char(client: Client, user_id: int, char_id: str) -> None:
+    info_result = await get_additional_info(char_id, "CHAR")
+    await _send_info_result(client, user_id, info_result, "No character description found.")
+
+
+async def _start_watchlinks(client: Client, user_id: int, media_id: str) -> None:
+    await client.send_message(
+        user_id,
+        await get_watch_links(media_id),
+        link_preview_options=LinkPreviewOptions(is_disabled=True),
+    )
+
+
+async def _start_anirec(client: Client, user_id: int, media_id: str) -> None:
+    recommendations = await get_recommendations(media_id)
+    await client.send_message(
+        user_id,
+        recommendations[:4096],
+        link_preview_options=LinkPreviewOptions(is_disabled=True),
+    )
+
+
+# Deep links of the form "<prefix>_<numeric id>".
+_START_ID_HANDLERS = {
+    "anime": _start_anime,
+    "char": _start_char,
+    "watchlinks": _start_watchlinks,
+    "anirec": _start_anirec,
+}
 
 
 async def _handle_start_deeplink(
@@ -388,84 +492,30 @@ async def _handle_start_deeplink(
 ) -> bool:
     """Process `/start <payload>` deep links in private chats. Returns True if handled."""
     if payload == "help":
-        await _send_help(client, message, message)
+        await _send_help(client, message)
         return True
-    if payload == "auth":
-        USER_JSON.pop(user_id, None)
-        await auth_link_cmd(client, message)
+    if payload == "app":
+        await _send_webapp_button(message)
         return True
-    if payload == "logout":
-        USER_JSON.pop(user_id, None)
-        await logout_cmd(client, message)
+    if payload in ("auth", "logout"):
+        USER_RATE_LIMITS.pop(user_id, None)
+        await (auth_link_cmd if payload == "auth" else logout_cmd)(client, message)
         return True
-
     if payload.startswith("code_"):
-        token_id = payload.split("_", 1)[1]
-        try:
-            obj_id = ObjectId(token_id)
-        except InvalidId:
-            await message.reply_text("Invalid authorization link. Please retry /auth.")
-            return True
-        auth_doc = await AUTH_USERS.find_one({"_id": obj_id})
-        if not auth_doc or not auth_doc.get("code"):
-            await message.reply_text(
-                "Authorization link expired or already used. Please retry /auth."
-            )
-            return True
-        await code_cmd(auth_doc["code"], message)
+        await _start_code_link(message, user_id, payload.split("_", 1)[1])
         return True
 
     parts = payload.split("_")
-    prefix = parts[0]
-
-    if prefix == "des" and len(parts) >= 3:
+    if parts[0] == "des" and len(parts) >= 3:
         req_mode = parts[3] if len(parts) > 3 else "desc"
         info_result = await get_additional_info(parts[2], parts[1], req_mode)
-        pic = info_result[0] if info_result else None
-        result_text = info_result[1] if info_result and len(info_result) > 1 else None
-        if pic and pic != "None":
-            try:
-                await client.send_photo(user_id, pic)
-            except (WebpageMediaEmpty, WebpageCurlFailed):
-                await client.send_photo(user_id, failed_pic)
-        cleaned = (
-            result_text.replace("~!", "").replace("!~", "").strip()
-            if isinstance(result_text, str)
-            else ""
-        )
-        if cleaned:
-            await client.send_message(user_id, cleaned[:4096])
-        else:
-            await client.send_message(user_id, "No description available!!!")
+        await _send_info_result(client, user_id, info_result, "No description available!!!")
         return True
 
-    if prefix == "anime" and len(parts) >= 2 and parts[1].isdigit():
-        is_auth = bool(await AUTH_USERS.find_one({"id": user_id}))
-        result = await get_anime({"id": int(parts[1])}, user=user_id, auth=is_auth)
-        if len(result) == 1:
-            await client.send_message(user_id, result[0])
-            return True
-        pic, caption = result[0], result[1]
-        buttons = get_btns("ANIME", result=result, user=user_id, auth=is_auth)
-        try:
-            await client.send_photo(
-                user_id, pic, caption=caption, reply_markup=buttons
-            )
-        except (WebpageMediaEmpty, WebpageCurlFailed):
-            await client.send_photo(
-                user_id, failed_pic, caption=caption, reply_markup=buttons
-            )
+    handler = _START_ID_HANDLERS.get(parts[0])
+    if handler and len(parts) >= 2 and parts[1].isdigit():
+        await handler(client, user_id, parts[1])
         return True
-
-    if prefix == "anirec" and len(parts) >= 2 and parts[1].isdigit():
-        recommendations = await get_recommendations(parts[1])
-        await client.send_message(
-            user_id,
-            recommendations[:4096],
-            link_preview_options=LinkPreviewOptions(is_disabled=True),
-        )
-        return True
-
     return False
 
 
@@ -505,7 +555,7 @@ async def start_(client: Client, message: Message):
         tokens = (message.text or message.caption or "").split(None, 1)
         if len(tokens) > 1:
             payload = tokens[1].split()[0]
-            if await _handle_start_deeplink(client, message, message, user_id, payload):
+            if await _handle_start_deeplink(client, message, user_id, payload):
                 return
 
         await message.reply_text(
@@ -533,7 +583,7 @@ async def start_(client: Client, message: Message):
         await message.reply_text("Bot seems online!!!")
 
 
-_HELP_FILTER = filters.command(["help", f"help{BOT_NAME}"], prefixes=trg)
+_HELP_FILTER = filters.command(["help", f"help{BOT_NAME}"], prefixes=TRIGGERS)
 
 
 async def _send_help(client: Client, message: Message) -> None:
@@ -574,12 +624,40 @@ async def _send_help(client: Client, message: Message) -> None:
 @control_user
 async def help_(client: Client, message: Message):
     """Display interactive help menu."""
-    await _send_help(client, message, message)
+    await _send_help(client, message)
+
+
+async def _send_webapp_button(message: Message) -> None:
+    """Mini App buttons only work in private chats, so groups get a link to the bot's PM."""
+    if not WEBAPP_URL:
+        await message.reply_text("The web app isn't set up on this bot yet.")
+        return
+    if message.chat.type == ChatType.PRIVATE:
+        button = InlineKeyboardButton("Open AniList app", web_app=WebAppInfo(url=WEBAPP_URL))
+        text = "Search, filter by genres and tags, check the schedule and manage your list:"
+    else:
+        bot_username = BOT_NAME.lstrip("@")
+        button = InlineKeyboardButton("Open in PM", url=f"https://t.me/{bot_username}?start=app")
+        text = "The AniList app opens in a private chat with me."
+    await message.reply_text(text, reply_markup=InlineKeyboardMarkup([[button]]))
+
+
+_APP_FILTER = filters.command(["app", f"app{BOT_NAME}"], prefixes=TRIGGERS)
+
+
+@anibot.on_message(_APP_FILTER)
+@anibot.on_edited_message(_APP_FILTER)
+@control_user
+async def app_cmd(client: Client, message: Message):
+    """Open the Telegram Mini App."""
+    if await is_cmd_disabled(message.chat.id, "app"):
+        return
+    await _send_webapp_button(message)
 
 
 _CONNECT_FILTER = filters.command(
     ["connect", f"connect{BOT_NAME}", "disconnect", f"disconnect{BOT_NAME}"],
-    prefixes=trg,
+    prefixes=TRIGGERS,
 )
 
 
@@ -618,39 +696,47 @@ async def connect_(client: Client, message: Message):
             )
             return
         channel_id = tokens[1].strip()
-        if not (channel_id.startswith("-100") and channel_id[1:].isdigit()):
+        if not re.fullmatch(r"-100[0-9]{1,13}", channel_id):
             await message.reply_text("Please enter the full channel ID!!!")
             return
 
-        existing_doc = await CC.find_one({"_id": channel_id})
         if not is_disconnect:
-            if existing_doc:
+            if not await _is_chat_owner(client, int(channel_id), user_id):
                 await message.reply_text(
-                    "Channel already connected\n"
-                    "If someone else has access to it who doesn't own "
-                    "the channel, contact @hanabi_support"
+                    "Only the Telegram chat owner can connect it. "
+                    "Make sure the bot is an admin there and try again."
                 )
                 return
-            await CC.insert_one({"_id": channel_id, "usr": user_id})
+            # Telegram confirmed the requester owns the chat now, so their link
+            # replaces any earlier one (including a former owner's).
+            await CONNECTED_CHANNELS.update_one(
+                {"_id": channel_id},
+                {"$set": {"usr": user_id, "ownership_verified": True}},
+                upsert=True,
+            )
             await message.reply_text("Successfully connected the channel")
         else:
-            if existing_doc and existing_doc.get("usr") == user_id:
-                await CC.delete_one({"_id": channel_id})
+            deleted = await CONNECTED_CHANNELS.delete_one(
+                {"_id": channel_id, "usr": user_id}
+            )
+            if deleted.deleted_count:
                 await message.reply_text("Successfully disconnected the channel")
             else:
                 await message.reply_text("Channel not connected")
     else:
-        if await _is_chat_owner(client, chat_id, user_id):
+        if (is_disconnect and user_id in OWNER) or await _is_chat_owner(
+            client, chat_id, user_id
+        ):
             chat_id_str = str(chat_id)
             if not is_disconnect:
-                await CC.update_one(
+                await CONNECTED_CHANNELS.update_one(
                     {"_id": chat_id_str},
-                    {"$set": {"usr": user_id}},
+                    {"$set": {"usr": user_id, "ownership_verified": True}},
                     upsert=True,
                 )
                 await message.reply_text("Successfully connected the channel")
             else:
-                deleted = await CC.delete_one({"_id": chat_id_str})
+                deleted = await CONNECTED_CHANNELS.delete_one({"_id": chat_id_str})
                 if deleted.deleted_count:
                     await message.reply_text("Successfully disconnected the channel")
                 else:
@@ -712,7 +798,7 @@ def help_btns(user_id: int | str) -> InlineKeyboardMarkup:
 
 
 _STATS_FILTER = filters.user(OWNER) & filters.command(
-    ["stats", f"stats{BOT_NAME}"], prefixes=trg
+    ["stats", f"stats{BOT_NAME}"], prefixes=TRIGGERS
 )
 
 
@@ -732,7 +818,6 @@ async def stats_(client: Client, message: Message):
         sfw_groups_count,
         lc_headlines_count,
         mal_headlines_count,
-        subsplease_count,
         airing_count,
         crunchyroll_count,
     ) = await asyncio.gather(
@@ -740,11 +825,10 @@ async def stats_(client: Client, message: Message):
         AUTH_USERS.estimated_document_count(),
         GROUPS.estimated_document_count(),
         SFW_GROUPS.estimated_document_count(),
-        HD_GRPS.estimated_document_count(),
-        MAL_HD_GRPS.estimated_document_count(),
-        SP_GRPS.estimated_document_count(),
-        AG.estimated_document_count(),
-        CR_GRPS.estimated_document_count(),
+        HEADLINES_GROUPS.estimated_document_count(),
+        MAL_HEADLINES_GROUPS.estimated_document_count(),
+        AIRING_GROUPS.estimated_document_count(),
+        CRUNCHY_GROUPS.estimated_document_count(),
     )
 
     repo_data: dict = {}
@@ -757,7 +841,7 @@ async def stats_(client: Client, message: Message):
                 payload = await resp.json()
                 if isinstance(payload, dict):
                     repo_data = payload
-    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
+    except (TimeoutError, aiohttp.ClientError, ValueError):
         repo_data = {}
 
     stars = repo_data.get("stargazers_count", "N/A")
@@ -771,7 +855,6 @@ async def stats_(client: Client, message: Message):
             f"**Groups:** {groups_count}\n"
             f"**Airing Groups:** {airing_count}\n"
             f"**Crunchyroll Groups:** {crunchyroll_count}\n"
-            f"**Subsplease Groups:** {subsplease_count}\n"
             f"**LC Headline Groups:** {lc_headlines_count}\n"
             f"**MAL Headline Groups:** {mal_headlines_count}\n"
             f"**SFW Groups:** {sfw_groups_count}\n"
@@ -782,7 +865,7 @@ async def stats_(client: Client, message: Message):
 
 
 _SETTOPIC_FILTER = ~filters.private & filters.command(
-    ["settopic", f"settopic{BOT_NAME}"], prefixes=trg
+    ["settopic", f"settopic{BOT_NAME}"], prefixes=TRIGGERS
 )
 
 
@@ -797,7 +880,7 @@ async def set_topic_cmd(client: Client, message: Message):
 
     args = (message.text or message.caption or "").split(None, 1)
     if len(args) > 1 and args[1].strip().lower() == "clear":
-        await TOPIC_GRPS.delete_one({"_id": chat_id})
+        await TOPIC_GROUPS.delete_one({"_id": chat_id})
         return await message.reply_text(
             "Cleared feed topic binding; notifications will go to General."
         )
@@ -813,7 +896,7 @@ async def set_topic_cmd(client: Client, message: Message):
             "or `/settopic clear` to reset."
         )
 
-    await TOPIC_GRPS.update_one(
+    await TOPIC_GROUPS.update_one(
         {"_id": chat_id},
         {"$set": {"thread_id": thread_id}},
         upsert=True,
@@ -823,7 +906,7 @@ async def set_topic_cmd(client: Client, message: Message):
     )
 
 
-_PING_FILTER = filters.command(["ping", f"ping{BOT_NAME}"], prefixes=trg)
+_PING_FILTER = filters.command(["ping", f"ping{BOT_NAME}"], prefixes=TRIGGERS)
 
 
 @anibot.on_message(_PING_FILTER)
@@ -840,7 +923,7 @@ async def pong_(client: Client, message: Message):
 
 
 _FEED_FILTER = filters.private & filters.command(
-    ["feedback", f"feedback{BOT_NAME}"], prefixes=trg
+    ["feedback", f"feedback{BOT_NAME}"], prefixes=TRIGGERS
 )
 
 
@@ -870,7 +953,7 @@ async def feed_(client: Client, message: Message):
 
 ###### credits to @NotThatMF on tg since he gave me the code for it ######
 
-_EVAL_FILTER = filters.command(["eval", f"eval{BOT_NAME}"], prefixes=trg) & filters.user(
+_EVAL_FILTER = filters.command(["eval", f"eval{BOT_NAME}"], prefixes=TRIGGERS) & filters.user(
     OWNER
 )
 
@@ -952,7 +1035,7 @@ async def aexec(code: str, client: Client, message: Message):
 _TERM_TIMEOUT_SECONDS = 60
 
 _TERM_FILTER = filters.user(OWNER) & filters.command(
-    ["term", f"term{BOT_NAME}", "termwait", f"termwait{BOT_NAME}"], prefixes=trg
+    ["term", f"term{BOT_NAME}", "termwait", f"termwait{BOT_NAME}"], prefixes=TRIGGERS
 )
 
 
@@ -985,7 +1068,7 @@ async def terminal(client: Client, message: Message):
                 stdout_bytes, stderr_bytes = await asyncio.wait_for(
                     process.communicate(), timeout=_TERM_TIMEOUT_SECONDS
                 )
-        except asyncio.TimeoutError:
+        except TimeoutError:
             with suppress(ProcessLookupError, OSError):
                 process.kill()
             with suppress(Exception):
@@ -1026,8 +1109,8 @@ async def terminal(client: Client, message: Message):
     await message.reply_text(formatted_html, parse_mode=ParseMode.HTML)
 
 
-_BAN_FLT = filters.command(["ban", f"ban{BOT_NAME}"], prefixes=trg) & filters.user(OWNER)
-_UNBAN_FLT = filters.command(["unban", f"unban{BOT_NAME}"], prefixes=trg) & filters.user(OWNER)
+_BAN_FLT = filters.command(["ban", f"ban{BOT_NAME}"], prefixes=TRIGGERS) & filters.user(OWNER)
+_UNBAN_FLT = filters.command(["unban", f"unban{BOT_NAME}"], prefixes=TRIGGERS) & filters.user(OWNER)
 
 
 def _resolve_target_user_id(message: Message) -> int | None:

@@ -1,45 +1,41 @@
-"""Weekday airing schedule plugin powered by Jikan v4."""
+"""Weekday airing schedule plugin (AniList airing schedules; the module name predates the switch)."""
 
-import asyncio
 from contextlib import suppress
 
 import aiohttp
 from pyrogram import Client, filters
+from pyrogram.enums import ParseMode
 from pyrogram.errors import MessageNotModified
-from pyrogram.types import CallbackQuery, Message
+from pyrogram.types import CallbackQuery, LinkPreviewOptions, Message
 
-from .. import BOT_NAME, TRIGGERS as trg, anibot
+from .. import BOT_NAME, TRIGGERS, anibot
 from ..utils.data_parser import get_scheduled
-from ..utils.db import get_collection
-from ..utils.helper import check_user, control_user, extract_user_id, get_btns
+from ..utils.helper import (
+    check_user,
+    control_user,
+    extract_user_id,
+    get_btns,
+    is_cmd_disabled,
+    truncate_text,
+)
 
-DISABLED_CMDS = get_collection("DISABLED_CMDS")
-
-_SCHED_FILTER = filters.command(["schedule", f"schedule{BOT_NAME}"], prefixes=trg)
-
-
-def _truncate_schedule(text: str) -> str:
-    return text[:4093] + "..." if len(text) > 4096 else text
+_SCHED_FILTER = filters.command(["schedule", f"schedule{BOT_NAME}"], prefixes=TRIGGERS)
 
 
 @anibot.on_message(_SCHED_FILTER)
 @anibot.on_edited_message(_SCHED_FILTER)
 @control_user
-async def get_schuled(client: Client, message: Message):
+async def get_scheduled_cmd(client: Client, message: Message):
     """Fetch scheduled anime for today with weekday navigation buttons."""
     chat_id = message.chat.id
-    disabled_doc = await DISABLED_CMDS.find_one({"_id": chat_id})
-    if (
-        disabled_doc is not None
-        and "schedule" in disabled_doc.get("cmd_list", "").split()
-    ):
+    if await is_cmd_disabled(chat_id, "schedule"):
         return
 
     status_msg = await message.reply_text("<code>Fetching Scheduled Animes</code>")
     user_id = extract_user_id(message)
     try:
         schedule_text, weekday_idx = await get_scheduled()
-    except (aiohttp.ClientError, asyncio.TimeoutError):
+    except (TimeoutError, aiohttp.ClientError):
         with suppress(MessageNotModified):
             await status_msg.edit_text(
                 "Could not fetch airing schedule right now. Try again later."
@@ -49,13 +45,16 @@ async def get_schuled(client: Client, message: Message):
     buttons = get_btns("SCHEDULED", result=[weekday_idx], user=user_id)
     with suppress(MessageNotModified):
         await status_msg.edit_text(
-            _truncate_schedule(schedule_text), reply_markup=buttons
+            truncate_text(schedule_text),
+            reply_markup=buttons,
+            parse_mode=ParseMode.HTML,
+            link_preview_options=LinkPreviewOptions(is_disabled=True),
         )
 
 
-@anibot.on_callback_query(filters.regex(pattern=r"sched_(.*)"))
+@anibot.on_callback_query(filters.regex(pattern=r"^sched_(.*)"))
 @check_user
-async def ns_(client: Client, cq: CallbackQuery):
+async def schedule_cb(client: Client, cq: CallbackQuery):
     """Switch the displayed airing schedule to another weekday."""
     parts = (cq.data or "").split("_")
     if len(parts) < 3:
@@ -72,7 +71,7 @@ async def ns_(client: Client, cq: CallbackQuery):
 
     try:
         schedule_text, _ = await get_scheduled(day_idx)
-    except (aiohttp.ClientError, asyncio.TimeoutError):
+    except (TimeoutError, aiohttp.ClientError):
         return await cq.answer(
             "Could not fetch airing schedule right now.", show_alert=True
         )
@@ -80,6 +79,9 @@ async def ns_(client: Client, cq: CallbackQuery):
     buttons = get_btns("SCHEDULED", result=[day_idx], user=user_id)
     with suppress(MessageNotModified):
         await cq.edit_message_text(
-            _truncate_schedule(schedule_text), reply_markup=buttons
+            truncate_text(schedule_text),
+            reply_markup=buttons,
+            parse_mode=ParseMode.HTML,
+            link_preview_options=LinkPreviewOptions(is_disabled=True),
         )
     await cq.answer()

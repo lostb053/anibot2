@@ -1,0 +1,15 @@
+# Lint settings used by the "Lint" GitHub Action (.github/workflows/lint.yml).
+target-version = "py313"
+line-length = 120
+extend-exclude = ["anibot/webapp/*.html"]
+
+[lint]
+# Ruff's default rule set, minus choices this codebase makes on purpose.
+ignore = [
+    "BLE001",  # broad excepts guard Telegram/network calls and report through clog
+    "E501",    # long lines are handled case by case, not by the linter
+]
+
+[lint.per-file-ignores]
+"anibot/client/hanabiClient.py" = ["N999"]  # module name predates this config
+"anibot/plugins/bot.py" = ["S102"]          # owner-only /eval runs exec by design

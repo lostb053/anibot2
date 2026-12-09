@@ -1,6 +1,5 @@
 """Anime filler list lookup plugin."""
 
-import asyncio
 from contextlib import suppress
 
 import aiohttp
@@ -13,9 +12,8 @@ from pyrogram.types import (
     Message,
 )
 
-from .. import BOT_NAME, TRIGGERS as trg, anibot
+from .. import BOT_NAME, TRIGGERS, anibot
 from ..utils.data_parser import parse_filler, search_filler
-from ..utils.db import get_collection
 from ..utils.helper import (
     BoundedDict,
     cache_get,
@@ -23,14 +21,15 @@ from ..utils.helper import (
     check_user,
     control_user,
     extract_user_id,
+    is_cmd_disabled,
     rand_key,
+    truncate_text,
 )
 
 FILLERS: BoundedDict = BoundedDict(maxsize=300)
-DISABLED_CMDS = get_collection("DISABLED_CMDS")
 _MAX_FILLER_BUTTONS = 45
 
-_FILLERS_FILTER = filters.command(["fillers", f"fillers{BOT_NAME}"], prefixes=trg)
+_FILLERS_FILTER = filters.command(["fillers", f"fillers{BOT_NAME}"], prefixes=TRIGGERS)
 
 
 def _format_filler_text(title: str, result: dict | None) -> str:
@@ -49,8 +48,7 @@ def _format_filler_text(title: str, result: dict | None) -> str:
     if data.get("ac_ep") is not None:
         lines.append(f"\n**Anime Canon episodes:**\n{data.get('ac_ep') or 'None'}")
 
-    text = "\n".join(lines)
-    return text[:4093] + "..." if len(text) > 4096 else text
+    return truncate_text("\n".join(lines))
 
 
 @anibot.on_message(_FILLERS_FILTER)
@@ -58,8 +56,7 @@ def _format_filler_text(title: str, result: dict | None) -> str:
 @control_user
 async def fillers_cmd(client: Client, message: Message):
     """Search anime filler episodes from animefillerlist.com."""
-    disabled_doc = await DISABLED_CMDS.find_one({"_id": message.chat.id})
-    if disabled_doc is not None and "fillers" in disabled_doc.get("cmd_list", "").split():
+    if await is_cmd_disabled(message.chat.id, "fillers"):
         return
 
     user_id = extract_user_id(message)
@@ -73,7 +70,7 @@ async def fillers_cmd(client: Client, message: Message):
     query = args[1].strip()
     try:
         matches = await search_filler(query)
-    except (aiohttp.ClientError, asyncio.TimeoutError):
+    except (TimeoutError, aiohttp.ClientError):
         return await message.reply_text(
             "Could not reach filler list service right now. Try again later."
         )
@@ -86,7 +83,7 @@ async def fillers_cmd(client: Client, message: Message):
         slug, title = entries[0]
         try:
             result = await parse_filler(slug)
-        except (aiohttp.ClientError, asyncio.TimeoutError):
+        except (TimeoutError, aiohttp.ClientError):
             return await message.reply_text(
                 "Could not fetch filler details right now. Try again later."
             )
@@ -111,7 +108,7 @@ async def fillers_cmd(client: Client, message: Message):
     )
 
 
-@anibot.on_callback_query(filters.regex(pattern=r"fill_(.*)"))
+@anibot.on_callback_query(filters.regex(pattern=r"^fill_(.*)"))
 @check_user
 async def filler_btn(client: Client, cq: CallbackQuery):
     """Display filler breakdown for a selected anime from the search list."""
@@ -142,7 +139,7 @@ async def filler_btn(client: Client, cq: CallbackQuery):
 
     try:
         result = await parse_filler(slug)
-    except (aiohttp.ClientError, asyncio.TimeoutError):
+    except (TimeoutError, aiohttp.ClientError):
         return await cq.answer(
             "Could not fetch filler details right now.", show_alert=True
         )

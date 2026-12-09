@@ -2516,7 +2516,7 @@ class TestBotPlugin(unittest.TestCase):
             await inspect.unwrap(self.bot.connect_)(self.client, msg)
         # Whoever made the link may remove it without a Telegram ownership check.
         self.client.get_chat_member.assert_not_awaited()
-        collection.delete_one.assert_awaited_once_with({"_id": str(CHANNEL_ID)})
+        collection.delete_one.assert_awaited_once_with({"_id": str(CHANNEL_ID), "usr": 4242})
 
     @async_test
     async def test_disconnect_by_id_refuses_someone_elses_link(self):
@@ -2535,6 +2535,40 @@ class TestBotPlugin(unittest.TestCase):
             await inspect.unwrap(self.bot.connect_)(self.client, msg)
         collection.delete_one.assert_not_awaited()
         self.assertIn("someone else", msg.reply_text.await_args.args[0])
+
+    @async_test
+    async def test_disconnect_allows_chat_owner_and_bot_owner(self):
+        from pyrogram.enums import ChatMemberStatus, ChatType
+
+        for owners, status in (({4242}, ChatMemberStatus.MEMBER), (set(), ChatMemberStatus.OWNER)):
+            with self.subTest(bot_owner=bool(owners)):
+                msg = self._connect_msg(f"/disconnect {CHANNEL_ID}", 4242, ChatType.PRIVATE)
+                collection = mock.AsyncMock()
+                collection.find_one.return_value = {"_id": str(CHANNEL_ID), "usr": 999}
+                self.client.get_chat_member = mock.AsyncMock(
+                    return_value=SimpleNamespace(status=status)
+                )
+                with (
+                    mock.patch.object(self.bot, "OWNER", owners),
+                    mock.patch.object(self.bot, "CONNECTED_CHANNELS", collection),
+                ):
+                    await inspect.unwrap(self.bot.connect_)(self.client, msg)
+                collection.delete_one.assert_awaited_once_with({"_id": str(CHANNEL_ID), "usr": 999})
+
+    @async_test
+    async def test_connect_handles_at_most_ten_ids(self):
+        from pyrogram.enums import ChatMemberStatus, ChatType
+
+        ids = " ".join(f"-100{n:010d}" for n in range(12))
+        msg = self._connect_msg(f"/connect {ids}", 4242, ChatType.PRIVATE)
+        self.client.get_chat_member = mock.AsyncMock(
+            return_value=SimpleNamespace(status=ChatMemberStatus.OWNER)
+        )
+        collection = mock.AsyncMock()
+        with mock.patch.object(self.bot, "CONNECTED_CHANNELS", collection):
+            await inspect.unwrap(self.bot.connect_)(self.client, msg)
+        self.assertEqual(collection.update_one.await_count, 10)
+        self.assertIn("first 10 IDs", msg.reply_text.await_args.args[0])
 
     @async_test
     async def test_connected_lists_only_the_senders_links(self):

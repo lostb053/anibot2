@@ -667,7 +667,10 @@ async def _disconnect_one(client: Client, chat_id: str, user_id: int) -> str:
     )
     if not allowed:
         return f"`{chat_id}`: connected by someone else. Only they or the chat owner can remove it."
-    await CONNECTED_CHANNELS.delete_one({"_id": chat_id})
+    # Delete only the link that was checked, so a reconnect in between survives.
+    deleted = await CONNECTED_CHANNELS.delete_one({"_id": chat_id, "usr": doc.get("usr")})
+    if not deleted.deleted_count:
+        return f"`{chat_id}`: the link changed meanwhile. Check /connected and try again."
     return f"`{chat_id}`: disconnected."
 
 

@@ -35,6 +35,8 @@ MongoDB for 24 hours) and put only its short key in the callback. That is why ma
 handlers start with `_ensure_cached_query` and answer "Query Expired" once it is gone.
 """
 
+import asyncio
+import contextlib
 import html
 import inspect
 import re
@@ -48,6 +50,7 @@ import aiohttp
 from pyrogram import Client, filters
 from pyrogram.enums import ChatMemberStatus, ChatType, ParseMode
 from pyrogram.errors import (
+    FloodWait,
     MessageNotModified,
     QueryIdInvalid,
     RPCError,
@@ -1612,16 +1615,28 @@ async def toggle_favourites_btn(
 
     query_key = parts[3] if len(parts) >= 5 else None
     page_num = int(parts[4]) if len(parts) >= 5 else None
-    if media_type == "STAFF":
-        if query_key is not None and page_num is not None:
-            await _show_staff_view(cq, query_key, "info", page_num, display_user_id)
-        return
-    result = await _fetch_media_result(
-        media_type, media_id, query_key, page_num, auth_user_id, display_user_id, chat_id
-    )
-    await _refresh_media_message(
-        cq, media_type, result, query_key, page_num, display_user_id
-    )
+
+    async def redraw() -> None:
+        if media_type == "STAFF":
+            if query_key is not None and page_num is not None:
+                await _show_staff_view(cq, query_key, "info", page_num, display_user_id)
+            return
+        result = await _fetch_media_result(
+            media_type, media_id, query_key, page_num, auth_user_id, display_user_id, chat_id
+        )
+        await _refresh_media_message(
+            cq, media_type, result, query_key, page_num, display_user_id
+        )
+
+    # The toggle is already saved. A FloodWait escaping here would make the handler
+    # wrapper rerun the whole callback and toggle the favourite back, so retry
+    # only the redraw.
+    try:
+        await redraw()
+    except FloodWait as exc:
+        await asyncio.sleep(int(getattr(exc, "value", 5)) + 1)
+        with contextlib.suppress(FloodWait):
+            await redraw()
 
 
 @on_button(r"^(lsadd|lsupdt)_(.*)")

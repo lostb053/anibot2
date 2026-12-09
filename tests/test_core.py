@@ -2364,6 +2364,28 @@ class TestFavouritesCoverage(unittest.TestCase):
             self.assertEqual(await self.dp.toggle_favourites(5, "STUDIO", 42), "ok")
         self.assertIn("studioId", query.await_args.args[0])
 
+    @async_test
+    async def test_favourite_toggle_is_not_replayed_when_redraw_hits_floodwait(self):
+        from pyrogram.errors import FloodWait
+
+        from anibot.plugins import anilist
+
+        cq = SimpleNamespace(
+            data=f"fav_STAFF_5_abcdef_1_{CHANNEL_ID}", answer=mock.AsyncMock(),
+            message=SimpleNamespace(chat=SimpleNamespace(id=1)), from_user=SimpleNamespace(id=4242),
+        )
+        view = mock.AsyncMock(side_effect=[FloodWait(value=0), True])
+        with (
+            mock.patch.object(anilist, "_ensure_cached_query", mock.AsyncMock(return_value="q")),
+            mock.patch.object(anilist, "_resolve_auth_user", mock.AsyncMock(return_value=4242)),
+            mock.patch.object(anilist, "toggle_favourites", mock.AsyncMock(return_value="ok")) as toggle,
+            mock.patch.object(anilist, "_show_staff_view", view),
+            mock.patch.object(anilist.asyncio, "sleep", mock.AsyncMock()),
+        ):
+            await inspect.unwrap(anilist.toggle_favourites_btn)(None, cq)
+        toggle.assert_awaited_once()
+        self.assertEqual(view.await_count, 2)
+
     def test_staff_and_favourites_buttons_fit_callback_limit(self):
         from anibot.plugins import anilist
 

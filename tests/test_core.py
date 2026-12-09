@@ -1429,8 +1429,27 @@ class TestResourceUse(unittest.TestCase):
 
         topics = self._cursor([{"_id": -1001, "thread_id": 7}, {"_id": -1002}])
         with mock.patch.object(livechartme, "TOPIC_GROUPS", topics):
-            self.assertEqual(await livechartme._load_topic_ids(), {-1001: 7})
+            topic_ids = await livechartme._load_topic_ids()
+        self.assertEqual(topic_ids, {-1001: 7})
+        livechartme._release_topic_ids(topic_ids)
         topics.find.assert_called_once()
+
+    @async_test
+    async def test_settopic_updates_running_broadcasts(self):
+        from anibot.plugins import livechartme
+
+        topics = self._cursor([{"_id": -1001, "thread_id": 7}])
+        with mock.patch.object(livechartme, "TOPIC_GROUPS", topics):
+            topic_ids = await livechartme._load_topic_ids()
+        livechartme.note_topic_change(-1001, 9)
+        livechartme.note_topic_change(-1002, 3)
+        self.assertEqual(topic_ids, {-1001: 9, -1002: 3})
+        livechartme.note_topic_change(-1001, None)
+        self.assertEqual(topic_ids, {-1002: 3})
+        livechartme._release_topic_ids(topic_ids)
+        livechartme.note_topic_change(-1002, None)
+        self.assertEqual(topic_ids, {-1002: 3})
+        self.assertNotIn(topic_ids, livechartme._ACTIVE_TOPIC_MAPS)
 
     @async_test
     async def test_stale_topic_retries_without_thread_and_keeps_newer_binding(self):

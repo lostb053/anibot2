@@ -895,7 +895,8 @@ async def top_tags_cmd(client: Client, message: Message):
         return
 
     (reply_text, is_nsfw), buttons = result
-    if sfw_group and str(is_nsfw) == "True":
+    # Re-read (a cache hit) in case an admin turned the filter on during the query.
+    if str(is_nsfw) == "True" and await _is_sfw_group(chat_id):
         await message.reply_text("No nsfw stuff allowed in this group!!!")
         return
 
@@ -1673,7 +1674,8 @@ async def top_tags_btn(client: Client, cq: CallbackQuery):
         await cq.answer(result[0], show_alert=True)
         return
     (reply_text, is_nsfw), buttons = result
-    if sfw_group and str(is_nsfw) == "True":
+    # Re-read (a cache hit) in case an admin turned the filter on during the query.
+    if str(is_nsfw) == "True" and await _is_sfw_group(chat_id):
         await cq.answer("No nsfw stuff allowed in this group!!!", show_alert=True)
         return
 

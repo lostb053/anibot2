@@ -68,6 +68,7 @@ from ..utils.helper import (
 )
 from ..webapp import clear_taxonomy_cache
 from .anilist import auth_link_cmd, code_cmd, failed_pic, logout_cmd
+from .livechartme import note_topic_change
 
 USERS = get_collection("USERS")
 GROUPS = get_collection("GROUPS")
@@ -891,6 +892,7 @@ async def set_topic_cmd(client: Client, message: Message):
     args = (message.text or message.caption or "").split(None, 1)
     if len(args) > 1 and args[1].strip().lower() == "clear":
         await TOPIC_GROUPS.delete_one({"_id": chat_id})
+        note_topic_change(chat_id, None)
         return await message.reply_text(
             "Cleared feed topic binding; notifications will go to General."
         )
@@ -911,6 +913,7 @@ async def set_topic_cmd(client: Client, message: Message):
         {"$set": {"thread_id": thread_id}},
         upsert=True,
     )
+    note_topic_change(chat_id, thread_id)
     await message.reply_text(
         f"Bound scheduled feed notifications to this topic (`{thread_id}`)."
     )

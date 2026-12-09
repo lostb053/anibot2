@@ -1343,9 +1343,10 @@ async def update_pics_cache() -> None:
         await PIC_DB.drop()
         await PIC_DB.insert_one({"_id": "month", "m": cur_month})
 
-    already_refreshed = await _links_in_pic_db(PIC_LS)
-    # Snapshot first: remove_useless_elements() may rewrite PIC_LS while we await.
-    pending = [link for link in PIC_LS if link not in already_refreshed]
+    # Snapshot before awaiting: URLs queued meanwhile wait for the next run.
+    queued = list(PIC_LS)
+    already_refreshed = await _links_in_pic_db(queued)
+    pending = [link for link in queued if link not in already_refreshed]
     for link in pending:
         await _refresh_pic_link(link, cur_ts)
 

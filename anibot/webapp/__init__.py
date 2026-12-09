@@ -553,12 +553,15 @@ def register_routes(
     prefs: PrefsStore | None = None,
 ) -> None:
     """Serve the Mini App page at /app and its API at /app/api/<op>."""
-    # The page is static, so read it once instead of from disk on every visit.
-    index_html = _INDEX_HTML.read_text(encoding="utf-8")
+    # The page is static, so read it on the first visit and reuse it after that.
+    # Reading lazily keeps a missing page an /app error rather than a startup failure.
+    page_cache: list[str] = []
 
     async def index(_request: web.Request) -> web.Response:
+        if not page_cache:
+            page_cache.append(_INDEX_HTML.read_text(encoding="utf-8"))
         return web.Response(
-            text=index_html,
+            text=page_cache[0],
             content_type="text/html",
             headers={"Cache-Control": "no-cache"},
         )

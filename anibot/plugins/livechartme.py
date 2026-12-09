@@ -100,16 +100,40 @@ async def _fetch_feed(url: str) -> BeautifulSoup | None:
         return None
 
 
+# Topic maps of broadcasts still running, so /settopic can update them mid-broadcast.
+_ACTIVE_TOPIC_MAPS: list[dict[int, int]] = []
+
+
 async def _load_topic_ids() -> dict[int, int]:
     """Map chat_id -> bound forum topic thread_id for every chat that set one.
 
     Loaded once per broadcast so sending to N groups costs one query, not N.
+    The caller must pass the map to `_release_topic_ids` when the broadcast ends.
     """
-    return {
+    topic_ids = {
         doc["_id"]: doc["thread_id"]
         async for doc in TOPIC_GROUPS.find({}, {"thread_id": 1})
         if doc.get("thread_id") is not None
     }
+    _ACTIVE_TOPIC_MAPS.append(topic_ids)
+    return topic_ids
+
+
+def _release_topic_ids(topic_ids: dict[int, int]) -> None:
+    """Stop tracking a finished broadcast's topic map."""
+    for index, active in enumerate(_ACTIVE_TOPIC_MAPS):
+        if active is topic_ids:
+            del _ACTIVE_TOPIC_MAPS[index]
+            return
+
+
+def note_topic_change(chat_id: int, thread_id: int | None) -> None:
+    """Apply a /settopic change to broadcasts already running (None means cleared)."""
+    for topic_ids in _ACTIVE_TOPIC_MAPS:
+        if thread_id is None:
+            topic_ids.pop(chat_id, None)
+        else:
+            topic_ids[chat_id] = thread_id
 
 
 async def _ensure_seed(coll, feed: BeautifulSoup | None, with_guid: bool = True) -> bool:
@@ -237,13 +261,16 @@ async def _broadcast_text_feed(
         return
     group_ids = [doc["_id"] async for doc in grps_coll.find({}, {"_id": 1})]
     topic_ids = await _load_topic_ids()
-    for chat_id in group_ids:
-        for text, link_url in messages:
-            markup = InlineKeyboardMarkup(
-                [[InlineKeyboardButton(btn_label, url=link_url)]]
-            )
-            if await _send_text_to_group(grps_coll, chat_id, text, markup, log_tag, topic_ids):
-                break
+    try:
+        for chat_id in group_ids:
+            for text, link_url in messages:
+                markup = InlineKeyboardMarkup(
+                    [[InlineKeyboardButton(btn_label, url=link_url)]]
+                )
+                if await _send_text_to_group(grps_coll, chat_id, text, markup, log_tag, topic_ids):
+                    break
+    finally:
+        _release_topic_ids(topic_ids)
 
 
 async def _send_photo_with_fallback(
@@ -292,73 +319,76 @@ async def _broadcast_photo_headlines(
     topic_ids = await _load_topic_ids()
     dead_chats: set[int] = set()
 
-    for item in headlines:
-        image_url: str = item["image_url"]
-        caption = f"{item['caption']}\n\n{hashtag}"
-        button_row = [InlineKeyboardButton("More Info", url=item["info_url"])]
-        if item.get("source_url"):
-            button_row.append(InlineKeyboardButton("Source", url=item["source_url"]))
-        markup = InlineKeyboardMarkup([button_row])
+    try:
+        for item in headlines:
+            image_url: str = item["image_url"]
+            caption = f"{item['caption']}\n\n{hashtag}"
+            button_row = [InlineKeyboardButton("More Info", url=item["info_url"])]
+            if item.get("source_url"):
+                button_row.append(InlineKeyboardButton("Source", url=item["source_url"]))
+            markup = InlineKeyboardMarkup([button_row])
 
-        photo_stream: BytesIO | None = None
-        if preload_bytes:
-            photo_stream = await pic_dl(image_url)
-            await asyncio.sleep(1)
+            photo_stream: BytesIO | None = None
+            if preload_bytes:
+                photo_stream = await pic_dl(image_url)
+                await asyncio.sleep(1)
 
-        photo_source: BytesIO | str = (
-            photo_stream if photo_stream is not None else (image_url or failed_pic)
-        )
-        try:
-            for chat_id in group_ids:
-                if chat_id in dead_chats:
-                    continue
-                thread_id = topic_ids.get(chat_id)
-                for attempt in range(2):
-                    try:
-                        await _send_photo_with_fallback(
-                            chat_id=chat_id,
-                            photo_source=photo_source,
-                            image_url=image_url,
-                            caption=caption,
-                            markup=markup,
-                            thread_id=thread_id,
-                            link_log_tag=link_log_tag,
-                        )
-                        await asyncio.sleep(1.5)
-                        break
-                    except FloodWait as flood_err:
-                        wait_secs = getattr(flood_err, "value", 5) + 1
-                        await asyncio.sleep(wait_secs)
-                        if attempt == 1:
-                            await clog(
-                                "ANIBOT",
-                                f"Group: {chat_id} FloodWait exceeded\n\n```{format_exc()}```",
-                                log_tag,
+            photo_source: BytesIO | str = (
+                photo_stream if photo_stream is not None else (image_url or failed_pic)
+            )
+            try:
+                for chat_id in group_ids:
+                    if chat_id in dead_chats:
+                        continue
+                    thread_id = topic_ids.get(chat_id)
+                    for attempt in range(2):
+                        try:
+                            await _send_photo_with_fallback(
+                                chat_id=chat_id,
+                                photo_source=photo_source,
+                                image_url=image_url,
+                                caption=caption,
+                                markup=markup,
+                                thread_id=thread_id,
+                                link_log_tag=link_log_tag,
                             )
-                    except Exception as exc:
-                        if (
-                            thread_id is not None
-                            and _is_stale_topic_error(exc)
-                            and attempt == 0
-                        ):
-                            await TOPIC_GROUPS.delete_one({"_id": chat_id, "thread_id": thread_id})
-                            topic_ids.pop(chat_id, None)
-                            thread_id = None
-                            continue
-                        if _is_dead_chat_error(exc):
-                            await _prune_dead_group(grps_coll, chat_id)
-                            dead_chats.add(chat_id)
-                        else:
-                            await clog(
-                                "ANIBOT",
-                                f"Group: {chat_id}\n\n```{format_exc()}```",
-                                log_tag,
-                            )
-                        break
-        finally:
-            if photo_stream is not None:
-                photo_stream.close()
+                            await asyncio.sleep(1.5)
+                            break
+                        except FloodWait as flood_err:
+                            wait_secs = getattr(flood_err, "value", 5) + 1
+                            await asyncio.sleep(wait_secs)
+                            if attempt == 1:
+                                await clog(
+                                    "ANIBOT",
+                                    f"Group: {chat_id} FloodWait exceeded\n\n```{format_exc()}```",
+                                    log_tag,
+                                )
+                        except Exception as exc:
+                            if (
+                                thread_id is not None
+                                and _is_stale_topic_error(exc)
+                                and attempt == 0
+                            ):
+                                await TOPIC_GROUPS.delete_one({"_id": chat_id, "thread_id": thread_id})
+                                topic_ids.pop(chat_id, None)
+                                thread_id = None
+                                continue
+                            if _is_dead_chat_error(exc):
+                                await _prune_dead_group(grps_coll, chat_id)
+                                dead_chats.add(chat_id)
+                            else:
+                                await clog(
+                                    "ANIBOT",
+                                    f"Group: {chat_id}\n\n```{format_exc()}```",
+                                    log_tag,
+                                )
+                            break
+            finally:
+                if photo_stream is not None:
+                    photo_stream.close()
 
+    finally:
+        _release_topic_ids(topic_ids)
 
 def _new_episode_entries(episodes_feed: BeautifulSoup, last_seen: dict) -> list[tuple[list[str], str]]:
     """(title split on " #", guid URL) for feed items newer than the last seen one."""

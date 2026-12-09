@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime
 
+from ..helper import SFW_GROUPS
 from ._core import (
     _BR_TAG_RE,
     _CLOSE_LI_RE,
@@ -35,7 +36,6 @@ from ._core import (
     CHAR_DB,
     GROUP_UI_COLL,
     MANGA_DB,
-    SFW_GROUPS,
     STAFF_DB,
     STUDIO_DB,
     _balance_markdown_markers,
@@ -58,6 +58,7 @@ from ._core import (
     _safe_int,
     _translate_if_configured,
     _truncate_formatted_text,
+    clear_reference_caches,
     get_group_ui_settings,
     get_ui_text,
     translator,
@@ -273,6 +274,7 @@ __all__ = [
     "_voiced_character_lines",
     "asyncio",
     "check_if_adult",
+    "clear_reference_caches",
     "datetime",
     "get_additional_info",
     "get_airing",

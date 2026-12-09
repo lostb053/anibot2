@@ -45,6 +45,7 @@ from .. import (
     get_session,
 )
 from ..utils.data_parser import (
+    clear_reference_caches,
     get_additional_info,
     get_anime,
     get_recommendations,
@@ -54,8 +55,10 @@ from ..utils.db import get_collection
 from ..utils.helper import (
     AUTH_USERS,
     IGNORE,
+    SFW_GROUPS,
     USER_RATE_LIMITS,
     check_user,
+    clear_guard_caches,
     clog,
     control_user,
     get_btns,
@@ -63,11 +66,11 @@ from ..utils.helper import (
     invalidate_ignored_user_cache,
     is_cmd_disabled,
 )
+from ..webapp import clear_taxonomy_cache
 from .anilist import auth_link_cmd, code_cmd, failed_pic, logout_cmd
 
 USERS = get_collection("USERS")
 GROUPS = get_collection("GROUPS")
-SFW_GROUPS = get_collection("SFW_GROUPS")
 GROUP_UI_COLL = get_collection("GROUP_UI")
 DISABLED_CMDS = get_collection("DISABLED_CMDS")
 AIRING_GROUPS = get_collection("AIRING_GROUPS")
@@ -147,7 +150,8 @@ _OWNER_HELP_TEXT = (
     "- __/term__ `to run a cmd in terminal (60s timeout; /termwait for no timeout)`\n"
     "- __/eval__ `to run a python code like `__/eval print('UwU')__` `\n"
     "- __/stats__ `to get stats on bot like no. of users, grps and authorised users`\n"
-    "- __/dbcleanup__ `to remove obsolete/useless entries in database`\n\n"
+    "- __/dbcleanup__ `to remove obsolete/useless entries in database`\n"
+    "- __/resetcache__ `to clear in-memory caches so they are rebuilt from fresh data`\n\n"
     "Apart from above shown cmds"
 )
 
@@ -909,6 +913,31 @@ async def set_topic_cmd(client: Client, message: Message):
     )
     await message.reply_text(
         f"Bound scheduled feed notifications to this topic (`{thread_id}`)."
+    )
+
+
+_RESETCACHE_FILTER = filters.user(OWNER) & filters.command(
+    ["resetcache", f"resetcache{BOT_NAME}"], prefixes=TRIGGERS
+)
+
+
+@anibot.on_message(_RESETCACHE_FILTER)
+@anibot.on_edited_message(_RESETCACHE_FILTER)
+@control_user
+async def reset_cache_cmd(client: Client, message: Message):
+    """Owner-only: clear in-memory reference and guard caches; each refills on next use.
+
+    Caches that hold the state behind buttons already sent (search pages, trace.moe
+    and SauceNAO results) are kept, so those buttons keep working.
+    """
+    clear_reference_caches()
+    clear_taxonomy_cache()
+    clear_guard_caches()
+    await message.reply_text(
+        "Caches cleared. These are rebuilt from fresh data on next use:\n"
+        "- AniList tag list and Mini App genre/tag lists\n"
+        "- Filler show index and airing schedules\n"
+        "- Ban, disabled-command, 18+ filter and group checks"
     )
 
 

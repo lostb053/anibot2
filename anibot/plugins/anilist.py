@@ -120,6 +120,7 @@ from ..utils.db import get_collection
 from ..utils.helper import (
     AUTH_USERS,
     PIC_LS,
+    SFW_GROUPS,
     cache_get,
     cache_set,
     check_user,
@@ -135,15 +136,16 @@ from ..utils.helper import (
     get_user_from_channel,
     is_cmd_disabled,
     is_inline_throttled,
+    is_sfw_chat,
     is_user_ignored,
     ordinal_suffix,
     query_anilist_graphql,
     rand_key,
+    remember_sfw_state,
     resolve_users,
 )
 
 GROUPS = get_collection("GROUPS")
-SFW_GROUPS = get_collection("SFW_GROUPS")
 DISABLED_CMDS = get_collection("DISABLED_CMDS")
 AIRING_GROUPS = get_collection("AIRING_GROUPS")
 CRUNCHY_GROUPS = get_collection("CRUNCHY_GROUPS")
@@ -467,7 +469,7 @@ def _is_result_adult(result: tuple | list) -> bool:
 
 async def _is_sfw_group(chat_id: int) -> bool:
     """Return True if 18+ content filtering is enabled for `chat_id`."""
-    return bool(await SFW_GROUPS.find_one({"_id": int(chat_id)}))
+    return await is_sfw_chat(chat_id)
 
 
 async def _require_callback_admin(
@@ -498,7 +500,7 @@ async def _build_settings_keyboard(chat_id: int) -> InlineKeyboardMarkup:
     """Build the 5-row group `/settings` inline keyboard reflecting live DB state."""
     sfw_label = (
         "NSFW: Not Allowed"
-        if await SFW_GROUPS.find_one({"_id": int(chat_id)})
+        if await is_sfw_chat(chat_id)
         else "NSFW: Allowed"
     )
     notif_label = (
@@ -1692,10 +1694,13 @@ async def nsfw_toggle_btn(client: Client, cq: CallbackQuery):
     if toggle_target is not None:
         collection, key_field = toggle_target
         filter_doc = {key_field: chat_id}
-        if await collection.find_one(filter_doc):
-            await collection.find_one_and_delete(filter_doc)
-        else:
+        now_enabled = not await collection.find_one(filter_doc)
+        if now_enabled:
             await collection.insert_one(filter_doc)
+        else:
+            await collection.find_one_and_delete(filter_doc)
+        if action == "sfw":
+            remember_sfw_state(chat_id, now_enabled)
 
     keyboard = await _build_settings_keyboard(chat_id)
     await cq.answer()

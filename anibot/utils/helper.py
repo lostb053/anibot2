@@ -52,6 +52,7 @@ GROUPS = get_collection("GROUPS")
 CONNECTED_CHANNELS = get_collection("CONNECTED_CHANNELS")
 QUERY_CACHE = get_collection("QUERY_CACHE")
 OAUTH_STATES = get_collection("OAUTH_STATES")
+SFW_GROUPS = get_collection("SFW_GROUPS")
 
 OAUTH_STATE_TTL_SECONDS = 600
 
@@ -192,6 +193,60 @@ def invalidate_disabled_cmds_cache(chat_id: int | None = None) -> None:
         _DISABLED_CMDS_TTL_CACHE.clear()
     else:
         _DISABLED_CMDS_TTL_CACHE.pop(chat_id, None)
+
+
+_SFW_TTL_CACHE: BoundedDict = BoundedDict(maxsize=2000)
+
+
+def _chat_id_or_none(chat_id: Any) -> int | None:
+    try:
+        return int(chat_id) if chat_id is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+async def is_sfw_chat(chat_id: Any) -> bool:
+    """True if this group turned on the 18+ filter in /settings (an SFW_GROUPS entry).
+
+    The one place every plugin asks this. Answers are cached for 60s like the other
+    guard checks. The /settings toggle writes its new state straight into the cache
+    (`remember_sfw_state`) and /dbcleanup clears it, so a change made through the
+    bot applies on the very next message.
+    """
+    group_id = _chat_id_or_none(chat_id)
+    if group_id is None:
+        return False
+    now = monotonic()
+    cached = _SFW_TTL_CACHE.get(group_id)
+    if cached is not None and now < cached[1]:
+        return cached[0]
+    filtered = (await SFW_GROUPS.find_one({"_id": group_id})) is not None
+    _SFW_TTL_CACHE[group_id] = (filtered, now + _GUARD_CACHE_TTL)
+    return filtered
+
+
+def remember_sfw_state(chat_id: Any, filtered: bool) -> None:
+    """Store a group's new 18+ filter state right after /settings changes it."""
+    group_id = _chat_id_or_none(chat_id)
+    if group_id is not None:
+        _SFW_TTL_CACHE[group_id] = (filtered, monotonic() + _GUARD_CACHE_TTL)
+
+
+def invalidate_sfw_cache(chat_id: Any = None) -> None:
+    """Forget the cached 18+ filter state for one chat (or all chats if None)."""
+    group_id = _chat_id_or_none(chat_id)
+    if group_id is None:
+        _SFW_TTL_CACHE.clear()
+    else:
+        _SFW_TTL_CACHE.pop(group_id, None)
+
+
+def clear_guard_caches() -> None:
+    """Forget every cached ban, disabled-command, 18+ filter and known-group answer."""
+    invalidate_ignored_user_cache(None)
+    invalidate_disabled_cmds_cache(None)
+    invalidate_sfw_cache(None)
+    _KNOWN_GROUPS.clear()
 
 
 def _extract_raw_cmd(text: str) -> str:
@@ -424,6 +479,7 @@ def control_user(func):
             invalidate_disabled_cmds_cache(chat_id)
         elif raw_cmd == "dbcleanup":
             invalidate_disabled_cmds_cache(None)
+            invalidate_sfw_cache(None)
             _KNOWN_GROUPS.clear()
         elif raw_cmd in ("mute", "unmute"):
             invalidate_ignored_user_cache(None)

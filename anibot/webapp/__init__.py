@@ -378,9 +378,32 @@ async def op_schedule(body: dict, user_id: int, query: QueryFn, adult: bool = Fa
     }
 
 
-async def op_taxonomy(body: dict, user_id: int, query: QueryFn, adult: bool = False) -> dict:
-    """Genre and tag names for the filter pickers."""
+# AniList's genre and tag lists change rarely, so the filter pickers share one copy
+# that is refetched every 8 hours (or sooner after the owner's /resetcache).
+TAXONOMY_TTL_SECONDS = 8 * 3600
+_taxonomy_cache: dict[str, Any] = {"data": None, "expires_at": 0.0}
+
+
+def clear_taxonomy_cache() -> None:
+    """Drop the cached genre/tag lists so the next request fetches fresh ones."""
+    _taxonomy_cache["data"] = None
+    _taxonomy_cache["expires_at"] = 0.0
+
+
+async def _taxonomy_data(query: QueryFn) -> dict:
+    """AniList's GenreCollection and MediaTagCollection, cached for TAXONOMY_TTL_SECONDS."""
+    now = time.monotonic()
+    if _taxonomy_cache["data"] is not None and now < _taxonomy_cache["expires_at"]:
+        return _taxonomy_cache["data"]
     data = _data_or_raise(await query(TAXONOMY_QUERY, {}))
+    _taxonomy_cache["data"] = data
+    _taxonomy_cache["expires_at"] = now + TAXONOMY_TTL_SECONDS
+    return data
+
+
+async def op_taxonomy(body: dict, user_id: int, query: QueryFn, adult: bool = False) -> dict:
+    """Genre and tag names for the filter pickers (18+ ones only for users who opted in)."""
+    data = await _taxonomy_data(query)
     tags = [
         {"name": tag["name"], "category": tag.get("category") or "Other", "adult": bool(tag.get("isAdult"))}
         for tag in data.get("MediaTagCollection") or []

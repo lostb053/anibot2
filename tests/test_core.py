@@ -313,6 +313,13 @@ def _drive(coro):
     raise AssertionError("coroutine suspended on real I/O; mock the awaited call")
 
 
+def _reset_sfw_cache():
+    """The 18+ filter answer is cached per chat; clear it when a test swaps the policy."""
+    from anibot.utils.helper import invalidate_sfw_cache
+
+    invalidate_sfw_cache()
+
+
 def async_test(func):
     @functools.wraps(func)
     def wrapper(self, *args, **kwargs):
@@ -1069,6 +1076,7 @@ class TestNewAniListFeatures(unittest.TestCase):
                 lookup = mock.AsyncMock(
                     side_effect=lambda key: key if key["_id"] == filtered_chat else None
                 )
+                _reset_sfw_cache()
                 with mock.patch.object(self.anilist.SFW_GROUPS, "find_one", lookup):
                     await self.anilist._refresh_media_message(
                         cq, media_type, result, query, 1 if query else None, 7
@@ -1116,6 +1124,7 @@ class TestNewAniListFeatures(unittest.TestCase):
                         answer=mock.AsyncMock(),
                     )
                     policy = mock.AsyncMock(return_value={"_id": chat_id} if filtered else None)
+                    _reset_sfw_cache()
                     with self._query({"data": {"Media": media | rating}}) as query, \
                          mock.patch.object(self.anilist.SFW_GROUPS, "find_one", policy), \
                          mock.patch.object(self.anilist, "_edit_media_safe", mock.AsyncMock()) as edit:
@@ -1293,8 +1302,9 @@ class TestTraceMoeFrames(unittest.TestCase):
                     answer=mock.AsyncMock(),
                 )
                 group = {"_id": chat_id} if filtered else None
+                _reset_sfw_cache()
                 with mock.patch.object(tm, "TRACE_MOE", {"key": [[entry]]}), \
-                        mock.patch.object(tm.SFW_GROUPS, "find_one", mock.AsyncMock(return_value=group)):
+                        mock.patch.object(importlib.import_module("anibot.utils.helper").SFW_GROUPS, "find_one", mock.AsyncMock(return_value=group)):
                     _drive(handler(None, cq))
 
                 first, retry = cq.edit_message_media.await_args_list
@@ -1441,6 +1451,77 @@ class TestResourceUse(unittest.TestCase):
         topics.delete_one.assert_awaited_once_with({"_id": -1001, "thread_id": 7})
         self.assertEqual(topic_ids, {})
         self.assertIsNone(send.await_args_list[1].kwargs["message_thread_id"])
+
+    @async_test
+    async def test_sfw_check_is_cached_and_settings_toggle_applies_at_once(self):
+        from anibot.plugins import anilist
+        from anibot.utils import helper
+
+        chat_id = -100777
+        _reset_sfw_cache()
+        stored = {}
+
+        async def find_one(doc):
+            return stored.get(doc["_id"])
+
+        async def insert_one(doc):
+            stored[doc["_id"]] = doc
+
+        async def find_one_and_delete(doc):
+            return stored.pop(doc["_id"], None)
+
+        sfw = mock.MagicMock(find_one=mock.AsyncMock(side_effect=find_one),
+                             insert_one=mock.AsyncMock(side_effect=insert_one),
+                             find_one_and_delete=mock.AsyncMock(side_effect=find_one_and_delete))
+        cq = SimpleNamespace(data=f"settogl_sfw_{chat_id}", answer=mock.AsyncMock())
+        toggles = dict(anilist._SETTINGS_TOGGLE_COLLECTIONS, sfw=(sfw, "_id"))
+        with mock.patch.object(helper, "SFW_GROUPS", sfw), \
+                mock.patch.object(anilist, "_SETTINGS_TOGGLE_COLLECTIONS", toggles), \
+                mock.patch.object(anilist, "_require_callback_admin", mock.AsyncMock(return_value=True)), \
+                mock.patch.object(anilist, "_build_settings_keyboard", mock.AsyncMock()), \
+                mock.patch.object(anilist, "_edit_markup_safe", mock.AsyncMock()):
+            self.assertFalse(await helper.is_sfw_chat(chat_id))
+            self.assertFalse(await helper.is_sfw_chat(str(chat_id)))
+            self.assertEqual(sfw.find_one.await_count, 1)
+            await anilist.nsfw_toggle_btn(None, cq)
+            lookups = sfw.find_one.await_count
+            self.assertTrue(await helper.is_sfw_chat(chat_id))
+            await anilist.nsfw_toggle_btn(None, cq)
+            self.assertFalse(await helper.is_sfw_chat(chat_id))
+            self.assertEqual(sfw.find_one.await_count, lookups + 1)  # only the toggle's own read
+        _reset_sfw_cache()
+
+    def test_translator_reuses_one_session_per_thread(self):
+        from anibot.utils import google_trans_new as gt
+
+        session = _FakeSession(_FakeResponse([]))
+        translator = gt.google_translator(proxies={"https": "http://proxy"})
+        with mock.patch.object(gt.requests, "Session", return_value=session) as factory:
+            translator.translate("hello", lang_tgt="es")
+            translator.translate("world", lang_tgt="es")
+        factory.assert_called_once()
+        self.assertEqual(len(session.sent), 2)
+        self.assertEqual(session.proxies, {"https": "http://proxy"})
+
+    def test_resetcache_clears_reference_and_guard_caches(self):
+        from anibot import webapp
+        from anibot.plugins import bot
+        from anibot.utils import data_parser as dp
+        from anibot.utils import helper
+
+        dp._SCHEDULE_CACHE[1] = ("x", 0.0, None)
+        dp._TAG_CACHE["sfw"] = ["Action"]
+        webapp._taxonomy_cache.update(data={"GenreCollection": []}, expires_at=1e18)
+        helper._KNOWN_GROUPS[-1] = True
+        helper.remember_sfw_state(-1, True)
+        message = SimpleNamespace(reply_text=mock.AsyncMock())
+        _drive(bot.reset_cache_cmd.__wrapped__(None, message))
+        self.assertEqual(dp._SCHEDULE_CACHE, {})
+        self.assertEqual(dp._TAG_CACHE["sfw"], [])
+        self.assertIsNone(webapp._taxonomy_cache["data"])
+        self.assertNotIn(-1, helper._KNOWN_GROUPS)
+        self.assertNotIn(-1, helper._SFW_TTL_CACHE)
+        message.reply_text.assert_awaited_once()
 
     @async_test
     async def test_control_user_remembers_registered_groups(self):
@@ -2438,6 +2519,7 @@ class TestWebApp(unittest.TestCase):
         self.wa = webapp
         self.wa._calls.clear()
         self.wa._last_sweep = float("-inf")
+        self.wa.clear_taxonomy_cache()
         self.now = 1_800_000_000
         self.init = _signed_init_data(self.SIGNING_KEY, {"id": 42, "first_name": "A"}, self.now, query_id="q")
 
@@ -2566,6 +2648,21 @@ class TestWebApp(unittest.TestCase):
         status, body = self.call("list", {"type": "MANGA"}, query, linked=True)
         self.assertEqual((status, body), (200, {"entries": [{"id": 1}, {"id": 2}]}))
         self.assertEqual(query.await_args.args[1], {"userId": 77, "type": "MANGA", "status": "CURRENT"})
+
+    def test_taxonomy_cached_for_eight_hours(self):
+        tax = {"data": {"GenreCollection": ["Action"], "MediaTagCollection": []}}
+        query = mock.AsyncMock(return_value=tax)
+        with mock.patch.object(self.wa.time, "monotonic", return_value=1000.0):
+            self.assertEqual(self.call("taxonomy", {}, query)[0], 200)
+            self.assertEqual(self.call("taxonomy", {}, query)[0], 200)
+        self.assertEqual(query.await_count, 1)
+        with mock.patch.object(self.wa.time, "monotonic", return_value=1000.0 + 8 * 3600 + 1):
+            self.call("taxonomy", {}, query)
+        self.assertEqual(query.await_count, 2)
+        error = mock.AsyncMock(return_value={"errors": [{"message": "down"}], "data": {"GenreCollection": None}})
+        self.wa.clear_taxonomy_cache()
+        self.assertEqual(self.call("taxonomy", {}, error)[0], 502)
+        self.assertIsNone(self.wa._taxonomy_cache["data"])
 
     def test_schedule_and_taxonomy_drop_adult_content(self):
         sched = {"data": {"Page": {"pageInfo": {"hasNextPage": False}, "airingSchedules": [

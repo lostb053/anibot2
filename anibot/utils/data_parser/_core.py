@@ -16,7 +16,7 @@ from pyrogram.types import InlineKeyboardButton
 from ... import BOT_NAME, get_session
 from ..db import get_collection
 from ..google_trans_new import google_new_transError, google_translator
-from ..helper import BoundedDict, cache_get, query_anilist_graphql
+from ..helper import BoundedDict, cache_get, is_sfw_chat, query_anilist_graphql
 from .catalog_queries import GET_TAGS
 
 translator = google_translator()
@@ -28,7 +28,6 @@ AIRING_DB: BoundedDict = BoundedDict(maxsize=500)
 STAFF_DB: BoundedDict = BoundedDict(maxsize=500)
 ARCHIVE_DB: BoundedDict = BoundedDict(maxsize=500)
 GROUP_UI_COLL = get_collection("GROUP_UI")
-SFW_GROUPS = get_collection("SFW_GROUPS")
 _DEFAULT_BULLET = "➤ "
 _DEFAULT_CASE = "UPPER"
 _FALLBACK_IMAGE_URL = "https://telegra.ph/file/09733b49f3a9d5b147d21.png"
@@ -51,6 +50,16 @@ _FILLER_SHOWS_CACHE: dict[str, Any] = {
 }
 
 _SCHEDULE_CACHE: dict[int, tuple[str, float, Any]] = {}  # keyed by UTC date ordinal
+
+
+def clear_reference_caches() -> None:
+    """Drop the cached tag catalog, filler show index and airing schedules.
+
+    Each is rebuilt from its source on next use. Used by the owner's /resetcache.
+    """
+    _TAG_CACHE.update(sfw=[], nsfw=[], nsfw_lower=set(), expires_at=0.0)
+    _FILLER_SHOWS_CACHE.update(index={}, expires_at=0.0, fetcher=None)
+    _SCHEDULE_CACHE.clear()
 
 # Field labels used in media cards; groups can switch them to UPPER case via /settings.
 _UI_LABELS = {
@@ -91,11 +100,8 @@ def _safe_int(value: Any, default: int | None = None) -> int | None:
 
 
 async def _is_sfw_chat(chat_id: int | str | None) -> bool:
-    """Return True if chat_id is registered in SFW_GROUPS (keyed by integer _id)."""
-    group_id = _safe_int(chat_id)
-    if group_id is None:
-        return False
-    return (await SFW_GROUPS.find_one({"_id": group_id})) is not None
+    """Return True if chat_id has the 18+ filter on (see `helper.is_sfw_chat`)."""
+    return await is_sfw_chat(chat_id)
 
 
 async def get_group_ui_settings(chat_id: int | str | None) -> tuple[str, str]:

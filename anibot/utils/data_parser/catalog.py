@@ -7,6 +7,7 @@ from typing import Any
 
 from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
+from ..helper import is_sfw_chat
 from ._core import (
     _FALLBACK_IMAGE_URL,
     _NOT_FOUND,
@@ -19,7 +20,6 @@ from ._core import (
     _extract_error_message,
     _fetch_tag_catalog,
     _format_fuzzy_date,
-    _is_sfw_chat,
     _join_lines_within_limit,
     _pick_title,
     _query_anilist,
@@ -193,11 +193,13 @@ async def get_top_animes(
     """Fetch top-scored anime overall or filtered by genre/tag.
 
     Returns:
-        1-element `[error_msg]` on failure, or `([caption_text, has_next], image_url)` on success.
+        1-element `[error_msg]` on failure, or `([caption_text, is_nsfw], markup)` on
+        success, where `is_nsfw` marks an 18+ genre/tag and `markup` holds the page
+        buttons (None when there is only one page).
     """
     page_num = max(1, min(5, _safe_int(page, 1) or 1))
     genre_or_tag = (genre_or_tag_arg or "None").strip()
-    effective_sfw = bool(sfw) or await _is_sfw_chat(cid)
+    effective_sfw = bool(sfw) or await is_sfw_chat(cid)
     is_nsfw = False
 
     if genre_or_tag == "None":

@@ -94,6 +94,8 @@ async def get_scheduled(day_index: int = 9) -> tuple[str, int]:
     day = today + timedelta(days=(weekday_idx - today.weekday()) % 7)
     now = time.monotonic()
     cached = _SCHEDULE_CACHE.get(day.toordinal())
+    # Entries also record which fetch function built them, so a cache filled
+    # before `_query_anilist` was swapped (e.g. patched in tests) is not reused.
     if cached is not None and cached[1] > now and cached[2] is _query_anilist:
         return cached[0], weekday_idx
 
@@ -118,6 +120,10 @@ async def get_scheduled(day_index: int = 9) -> tuple[str, int]:
         kept.append("<i>Showing the first entries only; more are listed on AniList.</i>")
     result_text = heading + "\n".join(kept) + "\n"
     if not error:
+        # Past days are never asked for again; drop them so the cache can't grow
+        # by one entry per day for as long as the bot runs.
+        for stale_day in [key for key in _SCHEDULE_CACHE if key < today.toordinal()]:
+            del _SCHEDULE_CACHE[stale_day]
         _SCHEDULE_CACHE[day.toordinal()] = (
             result_text,
             now + _SCHEDULE_CACHE_TTL_SECONDS,

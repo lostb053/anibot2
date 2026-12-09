@@ -31,7 +31,6 @@ from tracemoepy.errors import ServerError
 
 from .. import BOT_NAME, DOWN_PATH, TRIGGERS, anibot, get_session
 from ..utils.data_parser import check_if_adult
-from ..utils.db import get_collection
 from ..utils.helper import (
     BoundedDict,
     cache_get,
@@ -41,6 +40,7 @@ from ..utils.helper import (
     control_user,
     extract_user_id,
     is_cmd_disabled,
+    is_sfw_chat,
     media_to_image,
     rand_key,
     take_screen_shot,
@@ -48,7 +48,6 @@ from ..utils.helper import (
 from .anilist import failed_pic, no_pic
 
 logger = logging.getLogger(__name__)
-SFW_GROUPS = get_collection("SFW_GROUPS")
 
 TRACE_MOE: BoundedDict = BoundedDict(maxsize=300)
 
@@ -116,7 +115,7 @@ async def _is_blocked_nsfw(
     chat_id: int, anilist_id: int | None, inline_adult: bool | None
 ) -> bool:
     """Return True if the chat enforces SFW mode and the matched anime is 18+."""
-    if not await SFW_GROUPS.find_one({"_id": int(chat_id)}):
+    if not await is_sfw_chat(chat_id):
         return False
     if inline_adult is not None:
         return inline_adult

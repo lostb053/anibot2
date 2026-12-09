@@ -52,6 +52,12 @@ async def init_db() -> None:
         )
     except PyMongoError as exc:
         logger.warning("Could not ensure index on AUTH_USERS.id: %s", exc)
+    try:
+        # /start in a private chat looks users up by Telegram ID; without this
+        # index every lookup scans the whole USERS collection.
+        await _DATABASE["USERS"].create_index("id")
+    except PyMongoError as exc:
+        logger.warning("Could not ensure index on USERS.id: %s", exc)
 
 
 def get_collection(name: str) -> AgnosticCollection:
@@ -60,4 +66,5 @@ def get_collection(name: str) -> AgnosticCollection:
 
 
 def _close_db() -> None:
+    """Close the shared MongoDB client on shutdown."""
     _MGCLIENT.close()

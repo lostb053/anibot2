@@ -1,9 +1,12 @@
+"""Shared bot plumbing: handler guards (spam, bans, disabled commands), AniList
+GraphQL client, inline keyboards, log-channel reporting, media conversion for
+reverse search, and the optional link-preview refresh job."""
+
 import asyncio
 import json
 import logging
 import os
 import secrets
-import shlex
 from collections import OrderedDict, deque
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -49,6 +52,7 @@ GROUPS = get_collection("GROUPS")
 CONNECTED_CHANNELS = get_collection("CONNECTED_CHANNELS")
 QUERY_CACHE = get_collection("QUERY_CACHE")
 OAUTH_STATES = get_collection("OAUTH_STATES")
+SFW_GROUPS = get_collection("SFW_GROUPS")
 
 OAUTH_STATE_TTL_SECONDS = 600
 
@@ -138,6 +142,10 @@ USER_RATE_LIMITS: BoundedDict = BoundedDict(maxsize=2000)
 INLINE_RATE_LIMITS: BoundedDict = BoundedDict(maxsize=2000)
 _IGNORED_TTL_CACHE: BoundedDict = BoundedDict(maxsize=2000)
 _DISABLED_CMDS_TTL_CACHE: BoundedDict = BoundedDict(maxsize=2000)
+# Group chats already confirmed to be in GROUPS. Registration never expires on its
+# own (only /dbcleanup removes groups, and it clears this), so no TTL is needed;
+# it saves one MongoDB lookup per command sent in a group.
+_KNOWN_GROUPS: BoundedDict = BoundedDict(maxsize=5000)
 
 
 async def is_user_ignored(user_id: int) -> bool:
@@ -185,6 +193,60 @@ def invalidate_disabled_cmds_cache(chat_id: int | None = None) -> None:
         _DISABLED_CMDS_TTL_CACHE.clear()
     else:
         _DISABLED_CMDS_TTL_CACHE.pop(chat_id, None)
+
+
+_SFW_TTL_CACHE: BoundedDict = BoundedDict(maxsize=2000)
+
+
+def _chat_id_or_none(chat_id: Any) -> int | None:
+    try:
+        return int(chat_id) if chat_id is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+async def is_sfw_chat(chat_id: Any) -> bool:
+    """True if this group turned on the 18+ filter in /settings (an SFW_GROUPS entry).
+
+    The one place every plugin asks this. Answers are cached for 60s like the other
+    guard checks. The /settings toggle writes its new state straight into the cache
+    (`remember_sfw_state`) and /dbcleanup clears it, so a change made through the
+    bot applies on the very next message.
+    """
+    group_id = _chat_id_or_none(chat_id)
+    if group_id is None:
+        return False
+    now = monotonic()
+    cached = _SFW_TTL_CACHE.get(group_id)
+    if cached is not None and now < cached[1]:
+        return cached[0]
+    filtered = (await SFW_GROUPS.find_one({"_id": group_id})) is not None
+    _SFW_TTL_CACHE[group_id] = (filtered, now + _GUARD_CACHE_TTL)
+    return filtered
+
+
+def remember_sfw_state(chat_id: Any, filtered: bool) -> None:
+    """Store a group's new 18+ filter state right after /settings changes it."""
+    group_id = _chat_id_or_none(chat_id)
+    if group_id is not None:
+        _SFW_TTL_CACHE[group_id] = (filtered, monotonic() + _GUARD_CACHE_TTL)
+
+
+def invalidate_sfw_cache(chat_id: Any = None) -> None:
+    """Forget the cached 18+ filter state for one chat (or all chats if None)."""
+    group_id = _chat_id_or_none(chat_id)
+    if group_id is None:
+        _SFW_TTL_CACHE.clear()
+    else:
+        _SFW_TTL_CACHE.pop(group_id, None)
+
+
+def clear_guard_caches() -> None:
+    """Forget every cached ban, disabled-command, 18+ filter and known-group answer."""
+    invalidate_ignored_user_cache(None)
+    invalidate_disabled_cmds_cache(None)
+    invalidate_sfw_cache(None)
+    _KNOWN_GROUPS.clear()
 
 
 def _extract_raw_cmd(text: str) -> str:
@@ -346,8 +408,10 @@ def control_user(func):
             return
         chat_id = message.chat.id
         chat_type = message.chat.type
-        if chat_type in (ChatType.SUPERGROUP, ChatType.GROUP) and not (
-            await GROUPS.find_one({"_id": chat_id})
+        if (
+            chat_type in (ChatType.SUPERGROUP, ChatType.GROUP)
+            and chat_id not in _KNOWN_GROUPS
+            and not await GROUPS.find_one({"_id": chat_id})
         ):
             chat_title = getattr(message.chat, "username", None) or getattr(
                 message.chat, "title", None
@@ -363,6 +427,8 @@ def control_user(func):
                     f"Bot added to a new group\n\n{chat_title}\nID: `{chat_id}`",
                     "NEW_GROUP",
                 )
+        if chat_type in (ChatType.SUPERGROUP, ChatType.GROUP):
+            _KNOWN_GROUPS[chat_id] = True
         user_id = extract_user_id(message)
         if await is_user_ignored(user_id):
             return
@@ -413,6 +479,8 @@ def control_user(func):
             invalidate_disabled_cmds_cache(chat_id)
         elif raw_cmd == "dbcleanup":
             invalidate_disabled_cmds_cache(None)
+            invalidate_sfw_cache(None)
+            _KNOWN_GROUPS.clear()
         elif raw_cmd in ("mute", "unmute"):
             invalidate_ignored_user_cache(None)
 
@@ -422,6 +490,11 @@ def control_user(func):
 async def _run_callback(
     func, cq: CallbackQuery, log_tag: str, client=None
 ) -> None:
+    """Run a callback handler with retry and error reporting.
+
+    Only the trace.moe button gets the replied-to media attached to error reports,
+    because that media is the input the handler failed on.
+    """
     active_client = client if client is not None else anibot
     reply_msg = (
         cq.message.reply_to_message
@@ -447,6 +520,8 @@ def check_user(func):
         if await is_user_ignored(user_id):
             return
         cb_data = cq.data or ""
+        # Every callback_data ends in `_<id of who asked>`. A user ID only lets that
+        # user press it; a channel ID (-100...) lets whoever /connect-ed that channel.
         owner_token = cb_data.rsplit("_", 1)[-1] if "_" in cb_data else ""
         is_channel_query = owner_token.startswith("-100")
         is_numeric_token = bool(owner_token) and owner_token.removeprefix("-").isdigit()
@@ -623,18 +698,6 @@ async def media_to_image(
     return downloaded
 
 
-async def runcmd(cmd: str) -> tuple[str, str, int, int]:
-    """Split and execute a command without invoking a shell."""
-    if os.name == "nt":
-        args = [
-            tok[1:-1] if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ('"', "'") else tok
-            for tok in shlex.split(cmd, posix=False)
-        ]
-    else:
-        args = shlex.split(cmd, posix=True)
-    return await _exec_args(*args)
-
-
 async def take_screen_shot(
     video_file: str, duration: int, path: str = ""
 ) -> str | None:
@@ -694,6 +757,7 @@ async def resolve_users(message: Message) -> tuple[int, int]:
 
 
 async def get_user_from_channel(cid) -> int | None:
+    """Return the Telegram user ID that /connect-ed channel `cid`, or None."""
     if cid is None:
         return None
     doc = await CONNECTED_CHANNELS.find_one({"_id": str(cid)})
@@ -890,6 +954,7 @@ async def clog(
 
 
 def _scheduled_buttons(day_idx: int, user: int) -> list:
+    """Previous/next weekday buttons for the airing schedule (Monday=0 .. Sunday=6)."""
     row = []
     if day_idx > 0:
         row.append(
@@ -909,6 +974,7 @@ def _scheduled_buttons(day_idx: int, user: int) -> list:
 
 
 def _relation_buttons(result: list, auth: bool, user: int) -> list:
+    """Prequel/Sequel buttons from `get_anime`'s result[3] and result[4] media IDs."""
     row = []
     if len(result) > 3 and result[3] not in (None, "None"):
         row.append(
@@ -930,6 +996,7 @@ def _relation_buttons(result: list, auth: bool, user: int) -> list:
 def _pagination_buttons(
     media: str, query_suffix: str, list_page: int, has_next: bool, auth: bool, user: int
 ) -> list:
+    """Prev/Next buttons for a paginated search result (`page_` callbacks)."""
     row = []
     if list_page > 1:
         row.append(
@@ -961,7 +1028,24 @@ def get_btns(
     auth: bool = False,
     sfw: str = "False",
 ) -> InlineKeyboardMarkup:
-    """Build inline action and pagination keyboard for AniList/schedule cards."""
+    """Build inline action and pagination keyboard for AniList/schedule cards.
+
+    `result` is the tuple returned by the matching `data_parser` getter, read by
+    position:
+
+    - ANIME: `get_anime` -> (banner, caption, meta, prequel_id, sequel_id), or
+      `get_anilist` -> (banner, [caption, has_next], meta)
+    - MANGA: (banner, [caption, has_next, site_url], meta)
+    - AIRING: ([cover, caption], [site_url, has_next], meta)
+    - CHARACTER: (image, [caption, has_next], [char_id, is_fav])
+    - SCHEDULED: (weekday_index, ...)
+
+    where meta is [media_id, in_list, list_entry_id, is_fav, "True"/"False" adult].
+    `list_query`/`list_page` are set for paginated searches and are threaded into
+    every callback so a button can rebuild the same page. `sfw` is the string
+    "True" when an 18+ card is being hidden in a filtered group; it then drops the
+    buttons that would reveal the content.
+    """
     buttons = []
     query_suffix = f"_{list_query}" if list_query is not None else ""
     page_suffix = f"_{list_page}" if list_page is not None else ""
@@ -1031,7 +1115,11 @@ def get_auth_btns(
     list_query: str | None = None,
     list_page: int | None = None,
 ) -> list:
-    """Build authenticated Favourite, List Status, and Progress buttons."""
+    """Build authenticated Favourite, List Status, and Progress buttons.
+
+    `data` is the meta list described in `get_btns`: [char_id, is_fav] for
+    characters, else [media_id, in_list, list_entry_id, is_fav, adult].
+    """
     buttons = []
     query_suffix = f"_{list_query}" if list_query is not None else ""
     page_suffix = f"_{list_page}" if list_page is not None else ""
@@ -1152,6 +1240,12 @@ def get_current_season(future: bool = False) -> tuple[str, int]:
 
 
 #### Update Pics cache using @webpagebot ####
+# Telegram caches link previews (and the poster images AniList cards send by URL),
+# so a changed poster can keep showing the old image. When USER_SESSION is set,
+# cover URLs used by the bot are queued here; once a month each one is sent to
+# Saved Messages twice (plain and with a cache-busting query) and, if the two
+# images differ, @webpagebot is asked to refresh Telegram's cached copy. PIC_DB
+# records which URLs were already handled this month.
 PIC_LS: list[str] = []
 
 
@@ -1249,22 +1343,27 @@ async def update_pics_cache() -> None:
         await PIC_DB.drop()
         await PIC_DB.insert_one({"_id": "month", "m": cur_month})
 
-    for link in PIC_LS:
-        if (await PIC_DB.find_one({"_id": link})) is None:
-            await _refresh_pic_link(link, cur_ts)
+    # Snapshot before awaiting: URLs queued meanwhile wait for the next run.
+    queued = list(PIC_LS)
+    already_refreshed = await _links_in_pic_db(queued)
+    pending = [link for link in queued if link not in already_refreshed]
+    for link in pending:
+        await _refresh_pic_link(link, cur_ts)
+
+
+async def _links_in_pic_db(links: list[str]) -> set[str]:
+    """Return which of `links` are already recorded in PIC_DB, using one query."""
+    if not links:
+        return set()
+    cursor = PIC_DB.find({"_id": {"$in": list(links)}}, {"_id": 1})
+    return {doc["_id"] async for doc in cursor}
 
 
 async def remove_useless_elements() -> None:
     """Prune URLs from `PIC_LS` that are already recorded in `PIC_DB`."""
-    to_remove = []
-    for link in PIC_LS:
-        if (await PIC_DB.find_one({"_id": link})) is not None:
-            to_remove.append(link)
-    for link in to_remove:
-        try:
-            PIC_LS.remove(link)
-        except ValueError:
-            continue
+    already_refreshed = await _links_in_pic_db(PIC_LS)
+    if already_refreshed:
+        PIC_LS[:] = [link for link in PIC_LS if link not in already_refreshed]
 
 
 helper_scheduler = AsyncIOScheduler()

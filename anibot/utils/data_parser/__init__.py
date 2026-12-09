@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime
 
+from ..helper import SFW_GROUPS
 from ._core import (
     _BR_TAG_RE,
     _CLOSE_LI_RE,
@@ -35,7 +36,6 @@ from ._core import (
     CHAR_DB,
     GROUP_UI_COLL,
     MANGA_DB,
-    SFW_GROUPS,
     STAFF_DB,
     STUDIO_DB,
     _balance_markdown_markers,
@@ -49,7 +49,6 @@ from ._core import (
     _fetch_text,
     _format_fuzzy_date,
     _format_media_heading,
-    _is_sfw_chat,
     _join_lines_within_limit,
     _pick_title,
     _preferred_language,
@@ -58,8 +57,11 @@ from ._core import (
     _safe_int,
     _translate_if_configured,
     _truncate_formatted_text,
+    clear_reference_caches,
     get_group_ui_settings,
+    get_taxonomy_response,
     get_ui_text,
+    invalidate_group_ui_cache,
     translator,
 )
 from .browse import (
@@ -258,7 +260,6 @@ __all__ = [
     "_format_media_heading",
     "_format_user_entry",
     "_get_filler_directory",
-    "_is_sfw_chat",
     "_join_lines_within_limit",
     "_pick_title",
     "_preferred_language",
@@ -273,6 +274,7 @@ __all__ = [
     "_voiced_character_lines",
     "asyncio",
     "check_if_adult",
+    "clear_reference_caches",
     "datetime",
     "get_additional_info",
     "get_airing",
@@ -293,6 +295,7 @@ __all__ = [
     "get_staff",
     "get_studio_animes",
     "get_studios",
+    "get_taxonomy_response",
     "get_top_animes",
     "get_ui_text",
     "get_user",
@@ -300,6 +303,7 @@ __all__ = [
     "get_user_favourites",
     "get_watch_links",
     "get_watch_order",
+    "invalidate_group_ui_cache",
     "parse_filler",
     "progress_limit",
     "search_filler",

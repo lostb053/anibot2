@@ -45,17 +45,25 @@ from .. import (
     get_session,
 )
 from ..utils.data_parser import (
+    GROUP_UI_COLL,
+    clear_reference_caches,
     get_additional_info,
     get_anime,
     get_recommendations,
     get_watch_links,
+    invalidate_group_ui_cache,
 )
 from ..utils.db import get_collection
 from ..utils.helper import (
     AUTH_USERS,
+    CONNECTED_CHANNELS,
+    DISABLED_CMDS,
+    GROUPS,
     IGNORE,
+    SFW_GROUPS,
     USER_RATE_LIMITS,
     check_user,
+    clear_guard_caches,
     clog,
     control_user,
     get_btns,
@@ -63,19 +71,18 @@ from ..utils.helper import (
     invalidate_ignored_user_cache,
     is_cmd_disabled,
 )
+from ..webapp import clear_taxonomy_cache
 from .anilist import auth_link_cmd, code_cmd, failed_pic, logout_cmd
+from .livechartme import (
+    AIRING_GROUPS,
+    CRUNCHY_GROUPS,
+    HEADLINES_GROUPS,
+    MAL_HEADLINES_GROUPS,
+    TOPIC_GROUPS,
+    note_topic_change,
+)
 
 USERS = get_collection("USERS")
-GROUPS = get_collection("GROUPS")
-SFW_GROUPS = get_collection("SFW_GROUPS")
-GROUP_UI_COLL = get_collection("GROUP_UI")
-DISABLED_CMDS = get_collection("DISABLED_CMDS")
-AIRING_GROUPS = get_collection("AIRING_GROUPS")
-CRUNCHY_GROUPS = get_collection("CRUNCHY_GROUPS")
-HEADLINES_GROUPS = get_collection("HEADLINES_GROUPS")
-TOPIC_GROUPS = get_collection("TOPIC_GROUPS")
-MAL_HEADLINES_GROUPS = get_collection("MAL_HEADLINES_GROUPS")
-CONNECTED_CHANNELS = get_collection("CONNECTED_CHANNELS")
 
 # Random, URL-safe token issued by the OAuth callback server (secrets.token_urlsafe).
 _LOGIN_LINK_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{20,64}$")
@@ -147,14 +154,10 @@ _OWNER_HELP_TEXT = (
     "- __/term__ `to run a cmd in terminal (60s timeout; /termwait for no timeout)`\n"
     "- __/eval__ `to run a python code like `__/eval print('UwU')__` `\n"
     "- __/stats__ `to get stats on bot like no. of users, grps and authorised users`\n"
-    "- __/dbcleanup__ `to remove obsolete/useless entries in database`\n\n"
+    "- __/dbcleanup__ `to remove obsolete/useless entries in database`\n"
+    "- __/resetcache__ `to clear in-memory caches so they are rebuilt from fresh data`\n\n"
     "Apart from above shown cmds"
 )
-
-
-def _invalidate_disabled_cache(chat_id: int) -> None:
-    """Invalidate helper.py's in-memory DISABLED_CMDS TTL cache for chat_id."""
-    invalidate_disabled_cmds_cache(chat_id)
 
 
 async def _reply_temp(message: Message, text: str, delay: float = 5.0) -> None:
@@ -224,7 +227,7 @@ async def toggle_command_cmd(client: Client, message: Message):
             await _reply_temp(message, "Command already enabled!!!")
             return
         await DISABLED_CMDS.insert_one({"_id": chat_id, "cmd_list": " ".join(requested_cmds)})
-        _invalidate_disabled_cache(chat_id)
+        invalidate_disabled_cmds_cache(chat_id)
         await _reply_temp(message, "Command disabled!!!")
         return
 
@@ -241,7 +244,7 @@ async def toggle_command_cmd(client: Client, message: Message):
                 {"_id": chat_id},
                 {"$set": {"cmd_list": " ".join(updated_cmds)}},
             )
-        _invalidate_disabled_cache(chat_id)
+        invalidate_disabled_cmds_cache(chat_id)
         await _reply_temp(message, "Command enabled!!!")
     else:
         if set(requested_cmds).issubset(current_disabled):
@@ -252,7 +255,7 @@ async def toggle_command_cmd(client: Client, message: Message):
             {"_id": chat_id},
             {"$set": {"cmd_list": " ".join(updated_cmds)}},
         )
-        _invalidate_disabled_cache(chat_id)
+        invalidate_disabled_cmds_cache(chat_id)
         await _reply_temp(message, "Command disabled!!!")
 
 
@@ -301,6 +304,9 @@ async def db_cleanup(client: Client, message: Message):
     await asyncio.sleep(5)
 
     await status_msg.edit_text("Checking 1st collection!!!")
+    # Read each collection fully before the slow loop below (2s+ per entry):
+    # a MongoDB cursor left idle that long times out, and deleting while a
+    # cursor is open can skip documents.
     group_docs = [doc async for doc in GROUPS.find()]
     for group_doc in group_docs:
         group_id = group_doc["_id"]
@@ -322,8 +328,9 @@ async def db_cleanup(client: Client, message: Message):
                 await GROUPS.delete_one({"_id": group_id})
                 await SFW_GROUPS.delete_one({"_id": int(group_id)})
                 await GROUP_UI_COLL.delete_one({"_id": int(group_id)})
+                invalidate_group_ui_cache(group_id)
                 await DISABLED_CMDS.delete_one({"_id": group_id})
-                _invalidate_disabled_cache(group_id)
+                invalidate_disabled_cmds_cache(group_id)
                 await AIRING_GROUPS.delete_one({"_id": group_id})
                 await HEADLINES_GROUPS.delete_one({"_id": group_id})
                 await MAL_HEADLINES_GROUPS.delete_one({"_id": group_id})
@@ -339,7 +346,8 @@ async def db_cleanup(client: Client, message: Message):
     await asyncio.sleep(5)
     await status_msg.edit_text("Checking 2nd collection!!!")
     # Authorization records contain credentials; report only their removal count.
-    auth_docs = [doc async for doc in AUTH_USERS.find()]
+    # Only `id` is needed here, so AniList tokens and login codes are never loaded.
+    auth_docs = [doc async for doc in AUTH_USERS.find({}, {"id": 1})]
     for auth_doc in auth_docs:
         user_id = auth_doc.get("id")
         if user_id == "pending":
@@ -528,7 +536,6 @@ async def start_(client: Client, message: Message):
     if await is_cmd_disabled(chat_id, "start"):
         return
 
-    bot_me = await client.get_me()
     is_private = message.chat.type == ChatType.PRIVATE
     user_id = (message.from_user.id if message.from_user else 0)
 
@@ -558,6 +565,9 @@ async def start_(client: Client, message: Message):
             if await _handle_start_deeplink(client, message, user_id, payload):
                 return
 
+        # Kurigram caches the bot's own account as `client.me` at startup, so the
+        # greeting needs no extra Telegram API call per /start.
+        bot_me = client.me or await client.get_me()
         await message.reply_text(
             f"Kon'nichiwa!!!\n"
             f"I'm {bot_me.first_name} bot and I can help you get info on "
@@ -881,6 +891,7 @@ async def set_topic_cmd(client: Client, message: Message):
     args = (message.text or message.caption or "").split(None, 1)
     if len(args) > 1 and args[1].strip().lower() == "clear":
         await TOPIC_GROUPS.delete_one({"_id": chat_id})
+        note_topic_change(chat_id, None)
         return await message.reply_text(
             "Cleared feed topic binding; notifications will go to General."
         )
@@ -901,8 +912,34 @@ async def set_topic_cmd(client: Client, message: Message):
         {"$set": {"thread_id": thread_id}},
         upsert=True,
     )
+    note_topic_change(chat_id, thread_id)
     await message.reply_text(
         f"Bound scheduled feed notifications to this topic (`{thread_id}`)."
+    )
+
+
+_RESETCACHE_FILTER = filters.user(OWNER) & filters.command(
+    ["resetcache", f"resetcache{BOT_NAME}"], prefixes=TRIGGERS
+)
+
+
+@anibot.on_message(_RESETCACHE_FILTER)
+@anibot.on_edited_message(_RESETCACHE_FILTER)
+@control_user
+async def reset_cache_cmd(client: Client, message: Message):
+    """Owner-only: clear in-memory reference and guard caches; each refills on next use.
+
+    Caches that hold the state behind buttons already sent (search pages, trace.moe
+    and SauceNAO results) are kept, so those buttons keep working.
+    """
+    clear_reference_caches()
+    clear_taxonomy_cache()  # the Mini App's fallback copy, used only without the shared cache
+    clear_guard_caches()
+    await message.reply_text(
+        "Caches cleared. These are rebuilt from fresh data on next use:\n"
+        "- AniList genre/tag lists (shared by /top and the Mini App)\n"
+        "- Filler show index, airing schedules and group card styles\n"
+        "- Ban, disabled-command, 18+ filter and group checks"
     )
 
 

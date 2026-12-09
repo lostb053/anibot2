@@ -2275,6 +2275,141 @@ def _rpc_line(parsed_root) -> bytes:
     return json.dumps(outer).encode("utf-8")
 
 
+class TestFavouritesCoverage(unittest.TestCase):
+    """Favourite state on character, studio and staff cards, and staff/studio lists."""
+
+    def setUp(self):
+        from anibot.utils import data_parser
+
+        self.dp = data_parser
+
+    @async_test
+    async def test_favourites_list_names_staff_and_studios(self):
+        for req, field, node, heading, name in (
+            ("STAFF", "staff", {"name": {"full": "Kana Hanazawa"}}, "Favourite Staff", "Kana Hanazawa"),
+            ("STUDIO", "studios", {"name": "ufotable"}, "Favourite Studios", "ufotable"),
+            ("CHAR", "characters", {"name": {"full": "Nezuko"}}, "Favourite Characters", "Nezuko"),
+            ("ANIME", "anime", {"title": {"romaji": "Mushishi"}}, "Favourite Anime", "Mushishi"),
+        ):
+            with self.subTest(req=req):
+                node = {**node, "siteUrl": "https://anilist.co/x/1"}
+                payload = {"data": {"User": {"favourites": {field: {
+                    "edges": [{"node": node}], "pageInfo": {"hasNextPage": False},
+                }}}}}
+                with _patch_dp("_query_anilist", mock.AsyncMock(return_value=payload)) as query:
+                    _, text, _ = await self.dp.get_user_favourites(7, 42, req, 1, "no")
+                self.assertTrue(text.startswith(heading))
+                self.assertIn(f"[{name}](https://anilist.co/x/1)", text)
+                self.assertIn(f"{field} (page", query.await_args.args[0])
+
+    @async_test
+    async def test_toggle_favourites_uses_the_staff_mutation(self):
+        ok = {"data": {"ToggleFavourite": {}}}
+        with _patch_dp("_query_anilist", mock.AsyncMock(return_value=ok)) as query:
+            self.assertEqual(await self.dp.toggle_favourites(5, "STAFF", 42), "ok")
+        self.assertIn("staffId", query.await_args.args[0])
+
+    @async_test
+    async def test_staff_card_runs_as_the_user_and_marks_favourites(self):
+        staff = {"id": 95, "name": {"full": "Kenjiro Tsuda"}, "isFavourite": True}
+        payload = {"data": {"Page": {"staff": [staff], "pageInfo": {}}}}
+        with _patch_dp("_query_anilist", mock.AsyncMock(return_value=payload)) as query:
+            data = await self.dp.get_staff("Kenjiro Tsuda", page=1, auth=True, user=42)
+        self.assertEqual(query.await_args.kwargs, {"auth": True, "user": 42})
+        self.assertTrue(data["is_fav"])
+        self.assertIn(self.dp.catalog.FAV_LINE, data["caption"])
+
+    @async_test
+    async def test_character_and_studio_cards_show_favourite_line(self):
+        fav_line = self.dp.catalog.FAV_LINE
+        for is_fav in (True, False):
+            char = {"id": 1, "name": {"full": "Nezuko"}, "isFavourite": is_fav}
+            studio = {"id": 2, "name": "ufotable", "isFavourite": is_fav}
+            with self.subTest(is_fav=is_fav), \
+                    _patch_dp("_resolve_cached_query", mock.AsyncMock(return_value="q")):
+                with _patch_dp("_query_anilist", mock.AsyncMock(
+                        return_value={"data": {"Page": {"characters": [char]}}})):
+                    _, (caption, _), _ = await self.dp.get_character("k", 1, auth=True, user=42)
+                with _patch_dp("_query_anilist", mock.AsyncMock(
+                        return_value={"data": {"Page": {"studios": [studio]}}})):
+                    text, _ = await self.dp.get_studios("k", 1, user=42, auth=True)
+                self.assertEqual(fav_line in caption, is_fav)
+                self.assertEqual(fav_line in text, is_fav)
+
+    @async_test
+    async def test_staff_lookup_falls_back_to_public_when_token_fails(self):
+        from anibot.plugins import anilist
+
+        public = {"id": 1, "is_fav": False}
+        with (
+            mock.patch.object(anilist, "_resolve_auth_user", mock.AsyncMock(return_value=42)),
+            mock.patch.object(anilist, "_is_user_authorized", mock.AsyncMock(return_value=True)),
+            mock.patch.object(anilist, "get_staff", mock.AsyncMock(side_effect=[None, public])) as get,
+        ):
+            data, authed = await anilist._staff_lookup("x", 1, 42)
+        self.assertEqual((data, authed), (public, False))
+        self.assertEqual(get.await_args.kwargs, {"page": 1})
+
+    @async_test
+    async def test_favourites_pages_past_five(self):
+        payload = {"data": {"User": {"favourites": {"staff": {"edges": [], "pageInfo": {}}}}}}
+        with _patch_dp("_query_anilist", mock.AsyncMock(return_value=payload)) as query:
+            await self.dp.get_user_favourites(7, 42, "STAFF", 7, "no")
+        self.assertEqual(query.await_args.args[1]["page"], 7)
+
+    @async_test
+    async def test_toggle_favourites_uses_the_studio_mutation(self):
+        ok = {"data": {"ToggleFavourite": {}}}
+        with _patch_dp("_query_anilist", mock.AsyncMock(return_value=ok)) as query:
+            self.assertEqual(await self.dp.toggle_favourites(5, "STUDIO", 42), "ok")
+        self.assertIn("studioId", query.await_args.args[0])
+
+    @async_test
+    async def test_favourite_toggle_is_not_replayed_when_redraw_hits_floodwait(self):
+        from pyrogram.errors import FloodWait
+
+        from anibot.plugins import anilist
+
+        cq = SimpleNamespace(
+            data=f"fav_STAFF_5_abcdef_1_{CHANNEL_ID}", answer=mock.AsyncMock(),
+            message=SimpleNamespace(chat=SimpleNamespace(id=1)), from_user=SimpleNamespace(id=4242),
+        )
+        cq.answer.side_effect = FloodWait(value=30)
+        view = mock.AsyncMock(side_effect=[FloodWait(value=0), True])
+        with (
+            mock.patch.object(anilist, "_ensure_cached_query", mock.AsyncMock(return_value="q")),
+            mock.patch.object(anilist, "_resolve_auth_user", mock.AsyncMock(return_value=4242)),
+            mock.patch.object(anilist, "toggle_favourites", mock.AsyncMock(return_value="ok")) as toggle,
+            mock.patch.object(anilist, "_show_staff_view", view),
+            mock.patch.object(anilist.asyncio, "sleep", mock.AsyncMock()),
+        ):
+            await inspect.unwrap(anilist.toggle_favourites_btn)(None, cq)
+        toggle.assert_awaited_once()
+        self.assertEqual(view.await_count, 2)
+
+    def test_staff_and_favourites_buttons_fit_callback_limit(self):
+        from anibot.plugins import anilist
+
+        markup = anilist._staff_buttons(
+            "abcdef", "info", 5, True, "https://anilist.co/staff/1", CHANNEL_ID, fav=(9999999, True)
+        )
+        fav_btn = markup.inline_keyboard[-1][0]
+        self.assertEqual(fav_btn.text, "Remove from Favs")
+        self.assertEqual(fav_btn.callback_data, f"fav_STAFF_9999999_abcdef_5_{CHANNEL_ID}")
+        no_fav = anilist._staff_buttons("abcdef", "info", 1, False, None, CHANNEL_ID)
+        self.assertFalse(any("fav_" in (b.callback_data or "") for r in no_fav.inline_keyboard for b in r))
+
+        rows = anilist._fav_category_rows(99999999, "yes", CHANNEL_ID)
+        keys = [b.callback_data.split("_")[1] for row in rows for b in row]
+        self.assertEqual(keys, ["ANIME", "MANGA", "CHAR", "STAFF", "STUDIO"])
+        for row in rows:
+            for button in row:
+                self.assertLessEqual(len(button.callback_data.encode()), MAX_CALLBACK_BYTES)
+        for button in markup.inline_keyboard[-1]:
+            if button.callback_data:
+                self.assertLessEqual(len(button.callback_data.encode()), MAX_CALLBACK_BYTES)
+
+
 class TestGoogleTransNew(unittest.TestCase):
     def setUp(self):
         from anibot.utils import google_trans_new

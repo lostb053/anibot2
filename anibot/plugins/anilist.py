@@ -35,6 +35,8 @@ MongoDB for 24 hours) and put only its short key in the callback. That is why ma
 handlers start with `_ensure_cached_query` and answer "Query Expired" once it is gone.
 """
 
+import asyncio
+import contextlib
 import html
 import inspect
 import re
@@ -48,6 +50,7 @@ import aiohttp
 from pyrogram import Client, filters
 from pyrogram.enums import ChatMemberStatus, ChatType, ParseMode
 from pyrogram.errors import (
+    FloodWait,
     MessageNotModified,
     QueryIdInvalid,
     RPCError,
@@ -1082,9 +1085,31 @@ async def activity_cmd(client: Client, message: Message):
     )
 
 
+_FAV_CATEGORY_ROWS = (
+    (("ANIME", "Anime"), ("MANGA", "Manga"), ("CHAR", "Characters")),
+    (("STAFF", "Staff"), ("STUDIO", "Studios")),
+)
+
+
+def _fav_category_rows(
+    anilist_uid: int | str, has_back: str, display_user: int | str
+) -> list[list[InlineKeyboardButton]]:
+    """Category buttons for /favourites: each opens page 1 of that favourites list."""
+    return [
+        [
+            InlineKeyboardButton(
+                label,
+                callback_data=f"myfavqry_{key}_{anilist_uid}_1_{has_back}_{display_user}",
+            )
+            for key, label in row
+        ]
+        for row in _FAV_CATEGORY_ROWS
+    ]
+
+
 @on_command("favourites")
 async def favourites_cmd(client: Client, message: Message):
-    """Browse linked user's favourite Anime, Characters, and Manga."""
+    """Browse the linked user's favourite anime, manga, characters, staff and studios."""
     display_user_id, auth_user_id = await resolve_users(message)
     if not await _is_user_authorized(auth_user_id):
         await _reply_auth_required(message)
@@ -1100,30 +1125,9 @@ async def favourites_cmd(client: Client, message: Message):
         await reply_temp(message, "Could not resolve AniList user profile.")
         return
 
-    buttons = InlineKeyboardMarkup(
-        [
-            [
-                InlineKeyboardButton(
-                    "ANIME",
-                    callback_data=f"myfavqry_ANIME_{anilist_uid}_1_no_{display_user_id}",
-                ),
-                InlineKeyboardButton(
-                    "CHARACTER",
-                    callback_data=f"myfavqry_CHAR_{anilist_uid}_1_no_{display_user_id}",
-                ),
-                InlineKeyboardButton(
-                    "MANGA",
-                    callback_data=f"myfavqry_MANGA_{anilist_uid}_1_no_{display_user_id}",
-                ),
-            ],
-            [
-                InlineKeyboardButton(
-                    "Profile",
-                    url=f"https://anilist.co/user/{anilist_uid}",
-                )
-            ],
-        ]
-    )
+    rows = _fav_category_rows(anilist_uid, "no", display_user_id)
+    rows.append([InlineKeyboardButton("Profile", url=f"https://anilist.co/user/{anilist_uid}")])
+    buttons = InlineKeyboardMarkup(rows)
     await _reply_photo_safe(
         message,
         user_result[0],
@@ -1523,25 +1527,10 @@ async def flex_btn(client: Client, cq: CallbackQuery):
 
 @on_button(r"^myfavs_(.*)")
 async def list_favourites_btn(client: Client, cq: CallbackQuery):
-    """Display Anime / Character / Manga favourites category menu."""
+    """Display the favourites category menu."""
     await cq.answer()
     _, anilist_uid, has_back, display_user_str = (cq.data or "").split("_")
-    rows = [
-        [
-            InlineKeyboardButton(
-                "ANIME",
-                callback_data=f"myfavqry_ANIME_{anilist_uid}_1_{has_back}_{display_user_str}",
-            ),
-            InlineKeyboardButton(
-                "CHARACTER",
-                callback_data=f"myfavqry_CHAR_{anilist_uid}_1_{has_back}_{display_user_str}",
-            ),
-            InlineKeyboardButton(
-                "MANGA",
-                callback_data=f"myfavqry_MANGA_{anilist_uid}_1_{has_back}_{display_user_str}",
-            ),
-        ]
-    ]
+    rows = _fav_category_rows(anilist_uid, has_back, display_user_str)
     if has_back == "yes":
         rows.append(
             [InlineKeyboardButton("Back", callback_data=f"getusrbc_{display_user_str}")]
@@ -1561,7 +1550,7 @@ async def list_favourites_btn(client: Client, cq: CallbackQuery):
 
 @on_button(r"^myfavqry_(.*)")
 async def favourites_btn(client: Client, cq: CallbackQuery):
-    """Paginate user favourites within a chosen category (ANIME / CHAR / MANGA)."""
+    """Paginate user favourites within a chosen category (ANIME / MANGA / CHAR / STAFF / STUDIO)."""
     await cq.answer()
     _, category, anilist_uid, page_str, has_back, display_user_str = (
         (cq.data or "").split("_")
@@ -1598,7 +1587,7 @@ async def get_user_back_btn(client: Client, cq: CallbackQuery):
 async def toggle_favourites_btn(
     client: Client, cq: CallbackQuery
 ):
-    """Toggle AniList favourite status for an Anime, Manga, Character, Airing, or Studio."""
+    """Toggle AniList favourite status for an Anime, Manga, Character, Airing, Staff, or Studio."""
     # fav_<TYPE>_<id>_<user> from a single card (e.g. /anime), or
     # fav_<TYPE>_<id>_<query key>_<page>_<user> from a paginated search, whose
     # cached query must still exist to redraw the card afterwards.
@@ -1622,16 +1611,34 @@ async def toggle_favourites_btn(
     if outcome != "ok":
         await cq.answer("Failed to update!!!", show_alert=True)
         return
-    await cq.answer("Updated", show_alert=True)
+    # Past this point the toggle is saved; a FloodWait must not rerun the handler.
+    with contextlib.suppress(FloodWait):
+        await cq.answer("Updated", show_alert=True)
 
     query_key = parts[3] if len(parts) >= 5 else None
     page_num = int(parts[4]) if len(parts) >= 5 else None
-    result = await _fetch_media_result(
-        media_type, media_id, query_key, page_num, auth_user_id, display_user_id, chat_id
-    )
-    await _refresh_media_message(
-        cq, media_type, result, query_key, page_num, display_user_id
-    )
+
+    async def redraw() -> None:
+        if media_type == "STAFF":
+            if query_key is not None and page_num is not None:
+                await _show_staff_view(cq, query_key, "info", page_num, display_user_id)
+            return
+        result = await _fetch_media_result(
+            media_type, media_id, query_key, page_num, auth_user_id, display_user_id, chat_id
+        )
+        await _refresh_media_message(
+            cq, media_type, result, query_key, page_num, display_user_id
+        )
+
+    # The toggle is already saved. A FloodWait escaping here would make the handler
+    # wrapper rerun the whole callback and toggle the favourite back, so retry
+    # only the redraw.
+    try:
+        await redraw()
+    except FloodWait as exc:
+        await asyncio.sleep(int(getattr(exc, "value", 5)) + 1)
+        with contextlib.suppress(FloodWait):
+            await redraw()
 
 
 @on_button(r"^(lsadd|lsupdt)_(.*)")
@@ -2234,7 +2241,9 @@ def _staff_buttons(
     has_next: bool,
     site_url: str | None,
     user_id: int,
+    fav: tuple[int, bool] | None = None,
 ) -> InlineKeyboardMarkup:
+    """Tabs, pages and links for a /staff card; `fav` is (staff id, is favourite) when linked."""
     tab_specs = (
         ("info", "Info"),
         ("media", "Media"),
@@ -2256,15 +2265,39 @@ def _staff_buttons(
     )
     if pages_row:
         rows.append(pages_row)
+    last_row: list[InlineKeyboardButton] = []
+    if fav is not None:
+        staff_id, is_fav = fav
+        last_row.append(
+            InlineKeyboardButton(
+                "Remove from Favs" if is_fav else "Add to Favs",
+                callback_data=f"fav_STAFF_{staff_id}_{query_key}_{page}_{user_id}",
+            )
+        )
     if site_url:
-        rows.append([InlineKeyboardButton("More Info", url=site_url)])
+        last_row.append(InlineKeyboardButton("More Info", url=site_url))
+    if last_row:
+        rows.append(last_row)
     return InlineKeyboardMarkup(rows)
+
+
+async def _staff_lookup(search_query: str, page: int, display_user_id: int):
+    """Fetch a /staff page as the requester (when linked) and build its buttons."""
+    auth_user_id = await _resolve_auth_user(display_user_id)
+    is_authorized = await _is_user_authorized(auth_user_id)
+    staff_data = await get_staff(
+        search_query, page=page, auth=is_authorized, user=auth_user_id
+    )
+    if staff_data is None and is_authorized:
+        # A revoked or expired token fails the whole request; staff info is public.
+        return await get_staff(search_query, page=page), False
+    return staff_data, is_authorized
 
 
 @on_command("staff")
 async def staff_cmd(client: Client, message: Message):
     """Lookup anime/manga staff and voice actors via AniList."""
-    user_id = extract_user_id(message)
+    user_id, _ = await resolve_users(message)
     parts = (message.text or message.caption or "").split(" ", 1)
     if len(parts) == 1 or not parts[1].strip():
         await message.reply_text(
@@ -2274,7 +2307,7 @@ async def staff_cmd(client: Client, message: Message):
         return
 
     search_query = parts[1].strip()
-    staff_data = await get_staff(search_query, page=1)
+    staff_data, is_authorized = await _staff_lookup(search_query, 1, user_id)
     if not staff_data:
         await message.reply_text("No staff member found for that query.")
         return
@@ -2287,6 +2320,7 @@ async def staff_cmd(client: Client, message: Message):
         bool((staff_data.get("page_info") or {}).get("hasNextPage")),
         staff_data.get("siteUrl"),
         user_id,
+        fav=(staff_data["id"], staff_data["is_fav"]) if is_authorized else None,
     )
     if staff_data.get("image"):
         await _reply_photo_safe(
@@ -2304,16 +2338,23 @@ async def staff_cmd(client: Client, message: Message):
 async def staff_cb(client: Client, cq: CallbackQuery):
     """Switch tabs (Info / Media / Characters) or paginate `/staff` results."""
     _, view_name, query_key, page_str, user_str = (cq.data or "").split("_")
+    if await _show_staff_view(cq, query_key, view_name, int(page_str), int(user_str)):
+        await cq.answer()
+
+
+async def _show_staff_view(
+    cq: CallbackQuery, query_key: str, view_name: str, page_val: int, user_id: int
+) -> bool:
+    """Redraw a /staff message on one tab and page; False after answering an error."""
     search_query = await _ensure_cached_query("STAFF", query_key)
     if not search_query:
         await cq.answer("Query expired, please search again.", show_alert=True)
-        return
+        return False
 
-    page_val = int(page_str)
-    staff_data = await get_staff(search_query, page=page_val)
+    staff_data, is_authorized = await _staff_lookup(search_query, page_val, user_id)
     if not staff_data:
         await cq.answer("No data found.", show_alert=True)
-        return
+        return False
 
     view_text = (
         staff_data["media_text"]
@@ -2328,7 +2369,8 @@ async def staff_cb(client: Client, cq: CallbackQuery):
         page_val,
         bool((staff_data.get("page_info") or {}).get("hasNextPage")),
         staff_data.get("siteUrl"),
-        int(user_str),
+        user_id,
+        fav=(staff_data["id"], staff_data["is_fav"]) if is_authorized else None,
     )
     view_parse_mode = ParseMode.HTML if view_name in ("media", "char") else None
     if cq.message and cq.message.photo:
@@ -2350,7 +2392,7 @@ async def staff_cb(client: Client, cq: CallbackQuery):
             disable_web_page_preview=True,
             parse_mode=view_parse_mode,
         )
-    await cq.answer()
+    return True
 
 
 # ---------------------------------------------------------------------------

@@ -71,6 +71,50 @@ query ($id: Int, $page: Int) {
 }
 """
 
+FAV_STAFF_QUERY = """
+query ($id: Int, $page: Int) {
+    User (id: $id) {
+        favourites {
+            staff (page: $page, perPage: 10) {
+                pageInfo {
+                    lastPage
+                    hasNextPage
+                }
+                edges {
+                    node {
+                        name {
+                            full
+                        }
+                        siteUrl
+                    }
+                }
+            }
+        }
+    }
+}
+"""
+
+FAV_STUDIO_QUERY = """
+query ($id: Int, $page: Int) {
+    User (id: $id) {
+        favourites {
+            studios (page: $page, perPage: 10) {
+                pageInfo {
+                    lastPage
+                    hasNextPage
+                }
+                edges {
+                    node {
+                        name
+                        siteUrl
+                    }
+                }
+            }
+        }
+    }
+}
+"""
+
 VIEWER_QUERY = """
 query {
     Viewer {
@@ -147,6 +191,18 @@ STUDIO_MUTATION = """
 mutation ($id: Int) {
     ToggleFavourite (studioId: $id) {
         studios {
+            pageInfo {
+                total
+            }
+        }
+    }
+}
+"""
+
+STAFF_MUTATION = """
+mutation ($id: Int) {
+    ToggleFavourite (staffId: $id) {
+        staff {
             pageInfo {
                 total
             }

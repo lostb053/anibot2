@@ -138,6 +138,7 @@ from ..utils.helper import (
     is_inline_throttled,
     is_sfw_chat,
     is_user_ignored,
+    matched_command,
     on_button,
     on_command,
     ordinal_suffix,
@@ -786,7 +787,10 @@ async def anilist_cmd(client: Client, message: Message):
 async def flex_cmd(client: Client, message: Message):
     """Display AniList user stats for a username (`/user`) or linked account (`/flex`)."""
     parts = (message.text or message.caption or "").split(" ", 1)
-    is_user_lookup = _extract_command_name(parts[0]) == "user"
+    # Pick the branch from the command the filter matched, the same name /disable
+    # was checked against (the raw text can differ, e.g. `/userHanabiBot`).
+    command_name = matched_command(message) or _extract_command_name(parts[0])
+    is_user_lookup = command_name == "user"
 
     if is_user_lookup:
         if len(parts) < 2 or not parts[1].strip():
@@ -1331,7 +1335,7 @@ async def list_tags_genres_cmd(client: Client, message: Message):
     """List all AniList tags (`/gettags`) or genres (`/getgenres`)."""
     chat_id = message.chat.id
     raw_text = (message.text or message.caption or "")
-    command_name = _extract_command_name(raw_text)
+    command_name = matched_command(message) or _extract_command_name(raw_text)
     if await is_sfw_chat(chat_id) and "nsfw" in raw_text.lower():
         await message.reply_text("No nsfw allowed here!!!")
         return

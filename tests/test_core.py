@@ -1774,8 +1774,22 @@ class TestHandlerShortcuts(unittest.TestCase):
         check.assert_awaited_once_with(-100779, "anime")
         handler.assert_not_awaited()
         self.assertEqual(
-            self.helper._matched_command(SimpleNamespace(command=["Flex@HanabiBot"])), "flex"
+            self.helper.matched_command(SimpleNamespace(command=["Flex@HanabiBot"])), "flex"
         )
+
+    def test_flex_and_user_branch_on_the_matched_command(self):
+        # `/userHanabiBot` passes the "user" disable check, so it must not run the /flex branch.
+        from anibot.plugins import anilist
+
+        message = SimpleNamespace(
+            text="/userHanabiBot", caption=None, command=["user"], reply_text=mock.AsyncMock()
+        )
+        with mock.patch.object(anilist, "_reply_ephemeral", mock.AsyncMock()) as usage, \
+                mock.patch.object(anilist, "resolve_users", mock.AsyncMock()) as resolve:
+            _drive(anilist.flex_cmd.__wrapped__(None, message))
+        usage.assert_awaited_once()
+        self.assertIn("/user", usage.await_args.args[1])
+        resolve.assert_not_awaited()
 
     def test_control_user_never_applies_disabled_commands_in_private(self):
         handler, check = self._guarded_call(self.helper.ChatType.PRIVATE, disabled=True)

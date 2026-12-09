@@ -16,7 +16,7 @@ from pyrogram.types import InlineKeyboardButton
 from ... import BOT_NAME, get_session
 from ..db import get_collection
 from ..google_trans_new import google_new_transError, google_translator
-from ..helper import BoundedDict, cache_get, is_sfw_chat, query_anilist_graphql
+from ..helper import BoundedDict, cache_get, query_anilist_graphql
 from .catalog_queries import GET_TAGS
 
 translator = google_translator()
@@ -32,11 +32,12 @@ _DEFAULT_BULLET = "➤ "
 _DEFAULT_CASE = "UPPER"
 _FALLBACK_IMAGE_URL = "https://telegra.ph/file/09733b49f3a9d5b147d21.png"
 _NOT_FOUND = ["No results Found"]
-_TAG_CACHE_TTL_SECONDS = 3600.0
+_TAG_CACHE_TTL_SECONDS = 8 * 3600.0
 _FILLER_CACHE_TTL_SECONDS = 6 * 3600.0
 _SCHEDULE_CACHE_TTL_SECONDS = 30 * 60.0
 
 _TAG_CACHE: dict[str, Any] = {
+    "raw": None,  # AniList's {"GenreCollection", "MediaTagCollection"} data
     "sfw": [],
     "nsfw": [],
     "nsfw_lower": set(),
@@ -53,13 +54,14 @@ _SCHEDULE_CACHE: dict[int, tuple[str, float, Any]] = {}  # keyed by UTC date ord
 
 
 def clear_reference_caches() -> None:
-    """Drop the cached tag catalog, filler show index and airing schedules.
+    """Drop the cached genre/tag lists, filler show index, schedules and group card styles.
 
     Each is rebuilt from its source on next use. Used by the owner's /resetcache.
     """
-    _TAG_CACHE.update(sfw=[], nsfw=[], nsfw_lower=set(), expires_at=0.0)
+    _TAG_CACHE.update(raw=None, sfw=[], nsfw=[], nsfw_lower=set(), expires_at=0.0)
     _FILLER_SHOWS_CACHE.update(index={}, expires_at=0.0, fetcher=None)
     _SCHEDULE_CACHE.clear()
+    invalidate_group_ui_cache(None)
 
 # Field labels used in media cards; groups can switch them to UPPER case via /settings.
 _UI_LABELS = {
@@ -99,9 +101,19 @@ def _safe_int(value: Any, default: int | None = None) -> int | None:
         return default
 
 
-async def _is_sfw_chat(chat_id: int | str | None) -> bool:
-    """Return True if chat_id has the 18+ filter on (see `helper.is_sfw_chat`)."""
-    return await is_sfw_chat(chat_id)
+# Card style per group, read on every anime/manga card. Cached for 60s like the guard
+# checks; the /settings style menu and /dbcleanup invalidate an entry when they write.
+_GROUP_UI_CACHE_TTL_SECONDS = 60.0
+_GROUP_UI_CACHE: BoundedDict = BoundedDict(maxsize=2000)
+
+
+def invalidate_group_ui_cache(chat_id: int | str | None = None) -> None:
+    """Forget one group's cached card style (or every group's when None)."""
+    group_id = _safe_int(chat_id)
+    if group_id is None:
+        _GROUP_UI_CACHE.clear()
+    else:
+        _GROUP_UI_CACHE.pop(group_id, None)
 
 
 async def get_group_ui_settings(chat_id: int | str | None) -> tuple[str, str]:
@@ -109,13 +121,19 @@ async def get_group_ui_settings(chat_id: int | str | None) -> tuple[str, str]:
     group_id = _safe_int(chat_id)
     if group_id is None:
         return _DEFAULT_BULLET, _DEFAULT_CASE
+    now = time.monotonic()
+    cached = _GROUP_UI_CACHE.get(group_id)
+    if cached is not None and now < cached[1]:
+        return cached[0]
     doc = await GROUP_UI_COLL.find_one({"_id": group_id})
+    settings = (_DEFAULT_BULLET, _DEFAULT_CASE)
     if doc is not None:
         raw_bullet = doc.get("bl", "➤")
         bullet = "" if raw_bullet in (None, "None", "") else f"{raw_bullet} "
         case_style = doc.get("cs") or _DEFAULT_CASE
-        return bullet, str(case_style)
-    return _DEFAULT_BULLET, _DEFAULT_CASE
+        settings = (bullet, str(case_style))
+    _GROUP_UI_CACHE[group_id] = (settings, now + _GROUP_UI_CACHE_TTL_SECONDS)
+    return settings
 
 
 async def get_ui_text(case: str) -> dict[str, str]:
@@ -341,35 +359,50 @@ def _build_page_nav_row(
     return nav_row
 
 
-async def _fetch_tag_catalog() -> tuple[list[str], list[str], set[str]]:
-    """Fetch and cache AniList SFW/NSFW tag lists for 1 hour to avoid repetitive full-catalog calls."""
-    now = time.monotonic()
-    if _TAG_CACHE["expires_at"] > now and (_TAG_CACHE["sfw"] or _TAG_CACHE["nsfw"]):
-        return _TAG_CACHE["sfw"], _TAG_CACHE["nsfw"], _TAG_CACHE["nsfw_lower"]
-
-    response = await _query_anilist(GET_TAGS, auth=False, user=None)
-    tag_entries = ((response.get("data") or {}).get("MediaTagCollection")) or []
-
+def _split_tags(tag_entries: Any) -> tuple[list[str], list[str], set[str]]:
+    """Split AniList tag entries into (sfw names, nsfw names, lowercased nsfw names)."""
     sfw_tags: list[str] = []
     nsfw_tags: list[str] = []
-    for entry in tag_entries:
-        if not isinstance(entry, dict):
+    for entry in tag_entries or []:
+        if not isinstance(entry, dict) or not entry.get("name"):
             continue
-        tag_name = entry.get("name")
-        if not tag_name:
-            continue
-        if bool(entry.get("isAdult")):
-            nsfw_tags.append(str(tag_name))
-        else:
-            sfw_tags.append(str(tag_name))
+        (nsfw_tags if entry.get("isAdult") else sfw_tags).append(str(entry["name"]))
+    return sfw_tags, nsfw_tags, {name.lower() for name in nsfw_tags}
 
-    nsfw_lower = {name.lower() for name in nsfw_tags}
-    if sfw_tags or nsfw_tags:
-        _TAG_CACHE["sfw"] = sfw_tags
-        _TAG_CACHE["nsfw"] = nsfw_tags
-        _TAG_CACHE["nsfw_lower"] = nsfw_lower
-        _TAG_CACHE["expires_at"] = now + _TAG_CACHE_TTL_SECONDS
-    return sfw_tags, nsfw_tags, nsfw_lower
+
+def _tag_cache_fresh(now: float) -> bool:
+    return _TAG_CACHE["raw"] is not None and _TAG_CACHE["expires_at"] > now
+
+
+async def get_taxonomy_response() -> dict[str, Any]:
+    """AniList's genre and tag lists as a GraphQL response, cached for 8 hours.
+
+    The one shared copy behind /top, /gettags and the Mini App filter pickers.
+    A failed or empty response is returned as-is and not cached, so the next
+    call retries. /resetcache empties it via `clear_reference_caches`.
+    """
+    now = time.monotonic()
+    if _tag_cache_fresh(now):
+        return {"data": _TAG_CACHE["raw"]}
+    response = await _query_anilist(GET_TAGS, auth=False, user=None)
+    data = response.get("data") or {}
+    tag_entries = data.get("MediaTagCollection") or []
+    if tag_entries and not response.get("errors"):
+        sfw_tags, nsfw_tags, nsfw_lower = _split_tags(tag_entries)
+        _TAG_CACHE.update(
+            raw=data, sfw=sfw_tags, nsfw=nsfw_tags, nsfw_lower=nsfw_lower,
+            expires_at=now + _TAG_CACHE_TTL_SECONDS,
+        )
+    return response
+
+
+async def _fetch_tag_catalog() -> tuple[list[str], list[str], set[str]]:
+    """(sfw tag names, nsfw tag names, lowercased nsfw names) from the shared taxonomy cache."""
+    response = await get_taxonomy_response()
+    if _tag_cache_fresh(time.monotonic()):
+        return _TAG_CACHE["sfw"], _TAG_CACHE["nsfw"], _TAG_CACHE["nsfw_lower"]
+    # Not cacheable (e.g. a partial error): still use whatever tags came back.
+    return _split_tags((response.get("data") or {}).get("MediaTagCollection"))
 
 
 async def _fetch_json(url: str, params: dict[str, Any] | None = None) -> Any:

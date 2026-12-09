@@ -1522,6 +1522,46 @@ class TestResourceUse(unittest.TestCase):
         self.assertEqual(len(session.sent), 2)
         self.assertEqual(session.proxies, {"https": "http://proxy"})
 
+    @async_test
+    async def test_bot_and_mini_app_share_one_taxonomy_fetch(self):
+        from anibot import webapp
+        from anibot.utils import data_parser as dp
+
+        dp.clear_reference_caches()
+        tax = {"data": {"GenreCollection": ["Action", "Hentai"], "MediaTagCollection": [
+            {"name": "Isekai", "category": "Setting", "isAdult": False},
+            {"name": "Nudity", "category": "Sexual", "isAdult": True},
+        ]}}
+        fetch = mock.AsyncMock(return_value=tax)
+        previous = webapp._taxonomy_source
+        webapp._taxonomy_source = dp.get_taxonomy_response
+        try:
+            with mock.patch.object(dp._core, "query_anilist_graphql", fetch):
+                self.assertEqual(await dp._fetch_tag_catalog(), (["Isekai"], ["Nudity"], {"nudity"}))
+                body = await webapp.op_taxonomy({}, 42, mock.AsyncMock(side_effect=AssertionError))
+        finally:
+            webapp._taxonomy_source = previous
+            dp.clear_reference_caches()
+        fetch.assert_awaited_once()
+        self.assertEqual(body["genres"], ["Action"])
+        self.assertEqual([tag["name"] for tag in body["tags"]], ["Isekai"])
+
+    @async_test
+    async def test_group_card_style_cached_until_changed(self):
+        from anibot.utils import data_parser as dp
+
+        chat_id = -100888
+        dp.invalidate_group_ui_cache(chat_id)
+        styles = mock.MagicMock(find_one=mock.AsyncMock(return_value={"_id": chat_id, "bl": "•", "cs": "UPPER"}))
+        with mock.patch.object(dp._core, "GROUP_UI_COLL", styles):
+            self.assertEqual(await dp.get_group_ui_settings(chat_id), ("• ", "UPPER"))
+            self.assertEqual(await dp.get_group_ui_settings(str(chat_id)), ("• ", "UPPER"))
+            styles.find_one.assert_awaited_once()
+            styles.find_one.return_value = {"_id": chat_id, "bl": None, "cs": "Caps"}
+            dp.invalidate_group_ui_cache(chat_id)
+            self.assertEqual(await dp.get_group_ui_settings(chat_id), ("", "Caps"))
+        dp.invalidate_group_ui_cache(chat_id)
+
     def test_resetcache_clears_reference_and_guard_caches(self):
         from anibot import webapp
         from anibot.plugins import bot

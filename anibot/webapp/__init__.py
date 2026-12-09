@@ -378,20 +378,25 @@ async def op_schedule(body: dict, user_id: int, query: QueryFn, adult: bool = Fa
     }
 
 
-# AniList's genre and tag lists change rarely, so the filter pickers share one copy
-# that is refetched every 8 hours (or sooner after the owner's /resetcache).
+# AniList's genre and tag lists change rarely. In the running bot, `register_routes`
+# is given the bot's own 8-hour cache (`data_parser.get_taxonomy_response`), so the
+# Mini App and /top share one copy. Without one (e.g. in tests) this module keeps
+# its own copy for the same 8 hours.
 TAXONOMY_TTL_SECONDS = 8 * 3600
 _taxonomy_cache: dict[str, Any] = {"data": None, "expires_at": 0.0}
+_taxonomy_source: Callable[[], Awaitable[dict]] | None = None
 
 
 def clear_taxonomy_cache() -> None:
-    """Drop the cached genre/tag lists so the next request fetches fresh ones."""
+    """Drop this module's own genre/tag copy (unused when a shared source is set)."""
     _taxonomy_cache["data"] = None
     _taxonomy_cache["expires_at"] = 0.0
 
 
 async def _taxonomy_data(query: QueryFn) -> dict:
     """AniList's GenreCollection and MediaTagCollection, cached for TAXONOMY_TTL_SECONDS."""
+    if _taxonomy_source is not None:
+        return _data_or_raise(await _taxonomy_source())
     now = time.monotonic()
     if _taxonomy_cache["data"] is not None and now < _taxonomy_cache["expires_at"]:
         return _taxonomy_cache["data"]
@@ -551,8 +556,15 @@ def register_routes(
     query: QueryFn,
     is_linked: Callable[[int], Awaitable[bool]],
     prefs: PrefsStore | None = None,
+    taxonomy_source: Callable[[], Awaitable[dict]] | None = None,
 ) -> None:
-    """Serve the Mini App page at /app and its API at /app/api/<op>."""
+    """Serve the Mini App page at /app and its API at /app/api/<op>.
+
+    `taxonomy_source`, when given, supplies the cached genre/tag response so the
+    Mini App shares the bot's cache instead of keeping its own.
+    """
+    global _taxonomy_source
+    _taxonomy_source = taxonomy_source
     # The page is static, so read it on the first visit and reuse it after that.
     # Reading lazily keeps a missing page an /app error rather than a startup failure.
     page_cache: list[str] = []

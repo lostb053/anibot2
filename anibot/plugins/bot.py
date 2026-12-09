@@ -45,15 +45,20 @@ from .. import (
     get_session,
 )
 from ..utils.data_parser import (
+    GROUP_UI_COLL,
     clear_reference_caches,
     get_additional_info,
     get_anime,
     get_recommendations,
     get_watch_links,
+    invalidate_group_ui_cache,
 )
 from ..utils.db import get_collection
 from ..utils.helper import (
     AUTH_USERS,
+    CONNECTED_CHANNELS,
+    DISABLED_CMDS,
+    GROUPS,
     IGNORE,
     SFW_GROUPS,
     USER_RATE_LIMITS,
@@ -68,18 +73,16 @@ from ..utils.helper import (
 )
 from ..webapp import clear_taxonomy_cache
 from .anilist import auth_link_cmd, code_cmd, failed_pic, logout_cmd
-from .livechartme import note_topic_change
+from .livechartme import (
+    AIRING_GROUPS,
+    CRUNCHY_GROUPS,
+    HEADLINES_GROUPS,
+    MAL_HEADLINES_GROUPS,
+    TOPIC_GROUPS,
+    note_topic_change,
+)
 
 USERS = get_collection("USERS")
-GROUPS = get_collection("GROUPS")
-GROUP_UI_COLL = get_collection("GROUP_UI")
-DISABLED_CMDS = get_collection("DISABLED_CMDS")
-AIRING_GROUPS = get_collection("AIRING_GROUPS")
-CRUNCHY_GROUPS = get_collection("CRUNCHY_GROUPS")
-HEADLINES_GROUPS = get_collection("HEADLINES_GROUPS")
-TOPIC_GROUPS = get_collection("TOPIC_GROUPS")
-MAL_HEADLINES_GROUPS = get_collection("MAL_HEADLINES_GROUPS")
-CONNECTED_CHANNELS = get_collection("CONNECTED_CHANNELS")
 
 # Random, URL-safe token issued by the OAuth callback server (secrets.token_urlsafe).
 _LOGIN_LINK_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{20,64}$")
@@ -157,11 +160,6 @@ _OWNER_HELP_TEXT = (
 )
 
 
-def _invalidate_disabled_cache(chat_id: int) -> None:
-    """Invalidate helper.py's in-memory DISABLED_CMDS TTL cache for chat_id."""
-    invalidate_disabled_cmds_cache(chat_id)
-
-
 async def _reply_temp(message: Message, text: str, delay: float = 5.0) -> None:
     """Reply with a temporary message and delete it after delay seconds."""
     sent = await message.reply_text(text)
@@ -229,7 +227,7 @@ async def toggle_command_cmd(client: Client, message: Message):
             await _reply_temp(message, "Command already enabled!!!")
             return
         await DISABLED_CMDS.insert_one({"_id": chat_id, "cmd_list": " ".join(requested_cmds)})
-        _invalidate_disabled_cache(chat_id)
+        invalidate_disabled_cmds_cache(chat_id)
         await _reply_temp(message, "Command disabled!!!")
         return
 
@@ -246,7 +244,7 @@ async def toggle_command_cmd(client: Client, message: Message):
                 {"_id": chat_id},
                 {"$set": {"cmd_list": " ".join(updated_cmds)}},
             )
-        _invalidate_disabled_cache(chat_id)
+        invalidate_disabled_cmds_cache(chat_id)
         await _reply_temp(message, "Command enabled!!!")
     else:
         if set(requested_cmds).issubset(current_disabled):
@@ -257,7 +255,7 @@ async def toggle_command_cmd(client: Client, message: Message):
             {"_id": chat_id},
             {"$set": {"cmd_list": " ".join(updated_cmds)}},
         )
-        _invalidate_disabled_cache(chat_id)
+        invalidate_disabled_cmds_cache(chat_id)
         await _reply_temp(message, "Command disabled!!!")
 
 
@@ -330,8 +328,9 @@ async def db_cleanup(client: Client, message: Message):
                 await GROUPS.delete_one({"_id": group_id})
                 await SFW_GROUPS.delete_one({"_id": int(group_id)})
                 await GROUP_UI_COLL.delete_one({"_id": int(group_id)})
+                invalidate_group_ui_cache(group_id)
                 await DISABLED_CMDS.delete_one({"_id": group_id})
-                _invalidate_disabled_cache(group_id)
+                invalidate_disabled_cmds_cache(group_id)
                 await AIRING_GROUPS.delete_one({"_id": group_id})
                 await HEADLINES_GROUPS.delete_one({"_id": group_id})
                 await MAL_HEADLINES_GROUPS.delete_one({"_id": group_id})
@@ -934,12 +933,12 @@ async def reset_cache_cmd(client: Client, message: Message):
     and SauceNAO results) are kept, so those buttons keep working.
     """
     clear_reference_caches()
-    clear_taxonomy_cache()
+    clear_taxonomy_cache()  # the Mini App's fallback copy, used only without the shared cache
     clear_guard_caches()
     await message.reply_text(
         "Caches cleared. These are rebuilt from fresh data on next use:\n"
-        "- AniList tag list and Mini App genre/tag lists\n"
-        "- Filler show index and airing schedules\n"
+        "- AniList genre/tag lists (shared by /top and the Mini App)\n"
+        "- Filler show index, airing schedules and group card styles\n"
         "- Ban, disabled-command, 18+ filter and group checks"
     )
 

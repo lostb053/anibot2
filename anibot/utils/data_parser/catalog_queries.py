@@ -98,10 +98,14 @@ query {
 }
 """
 
+# Genres and tags in one request: the bot's /top and /gettags and the Mini App's
+# filter pickers all read the same cached copy (see `_core.get_taxonomy_response`).
 GET_TAGS = """
 query {
+    GenreCollection
     MediaTagCollection {
         name
+        category
         isAdult
     }
 }

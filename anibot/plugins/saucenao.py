@@ -1,8 +1,8 @@
 """Reverse image search plugin powered by SauceNAO JSON API v2."""
 
 import asyncio
-from contextlib import suppress
 import os
+from contextlib import suppress
 
 import aiohttp
 from aiohttp import FormData
@@ -136,7 +136,7 @@ async def _query_saucenao(file_path: str) -> dict | None:
                 return None
             data = await resp.json(content_type=None)
             return data if isinstance(data, dict) else None
-    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, OSError):
+    except (TimeoutError, aiohttp.ClientError, ValueError, OSError):
         return None
 
 

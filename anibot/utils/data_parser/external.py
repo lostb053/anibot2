@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import html
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from bs4 import BeautifulSoup
@@ -35,7 +35,7 @@ async def get_scheduled(day_index: int = 9) -> tuple[str, int]:
     The day is the next UTC calendar day with that weekday (today included), and times are UTC.
     Jikan's public API, which this used to call, shut down on 2026-10-01.
     """
-    today = datetime.now(timezone.utc).date()
+    today = datetime.now(UTC).date()
     weekday_idx = today.weekday() if day_index == 9 else int(day_index) % 7
     day = today + timedelta(days=(weekday_idx - today.weekday()) % 7)
     now = time.monotonic()
@@ -43,7 +43,7 @@ async def get_scheduled(day_index: int = 9) -> tuple[str, int]:
     if cached is not None and cached[1] > now and cached[2] is _query_anilist:
         return cached[0], weekday_idx
 
-    day_start = int(datetime(day.year, day.month, day.day, tzinfo=timezone.utc).timestamp())
+    day_start = int(datetime(day.year, day.month, day.day, tzinfo=UTC).timestamp())
     schedules: list[Any] = []
     error: str | None = None
     more_pages = False
@@ -75,7 +75,7 @@ async def get_scheduled(day_index: int = 9) -> tuple[str, int]:
             if bot_username
             else f"https://anilist.co/anime/{media['id']}"
         )
-        aired = datetime.fromtimestamp(int(entry.get("airingAt") or 0), timezone.utc)
+        aired = datetime.fromtimestamp(int(entry.get("airingAt") or 0), UTC)
         episode = f" · Ep {entry['episode']}" if entry.get("episode") else ""
         lines.append(
             f'<code>{aired:%H:%M}</code> <a href="{html.escape(url, quote=True)}">'

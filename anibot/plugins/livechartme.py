@@ -1,10 +1,10 @@
 """Scheduled RSS feed poller and broadcaster for LiveChart, Crunchyroll, and MAL."""
 
 import asyncio
-from collections import defaultdict
-from io import BytesIO
 import logging
 import os
+from collections import defaultdict
+from io import BytesIO
 from traceback import format_exc
 from urllib.parse import urlparse
 
@@ -81,7 +81,7 @@ async def pic_dl(url: str) -> BytesIO | None:
         stream = BytesIO(bytes_data)
         stream.name = get_filename(url)
         return stream
-    except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
+    except (TimeoutError, aiohttp.ClientError, OSError):
         return None
 
 
@@ -95,7 +95,7 @@ async def _fetch_feed(url: str) -> BeautifulSoup | None:
             xml_text = await resp.text()
         parsed = BeautifulSoup(xml_text, features="xml")
         return parsed if parsed.find("item") else None
-    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as exc:
+    except (TimeoutError, aiohttp.ClientError, ValueError) as exc:
         logger.debug("Feed fetch failed for %s: %s", url, exc)
         return None
 

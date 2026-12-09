@@ -1,11 +1,13 @@
 """MongoDB connection and collection helpers."""
 
-__all__ = ["get_collection", "init_db", "_close_db"]
+__all__ = ["_close_db", "get_collection", "init_db"]
 
 import logging
+
+from motor.core import AgnosticClient, AgnosticCollection, AgnosticDatabase
 from motor.motor_asyncio import AsyncIOMotorClient
-from motor.core import AgnosticClient, AgnosticDatabase, AgnosticCollection
 from pymongo.errors import OperationFailure, PyMongoError
+
 from .. import DB_URL
 
 logger = logging.getLogger(__name__)

@@ -1,6 +1,5 @@
 """Weekday airing schedule plugin (AniList airing schedules; the module name predates the switch)."""
 
-import asyncio
 from contextlib import suppress
 
 import aiohttp
@@ -36,7 +35,7 @@ async def get_scheduled_cmd(client: Client, message: Message):
     user_id = extract_user_id(message)
     try:
         schedule_text, weekday_idx = await get_scheduled()
-    except (aiohttp.ClientError, asyncio.TimeoutError):
+    except (TimeoutError, aiohttp.ClientError):
         with suppress(MessageNotModified):
             await status_msg.edit_text(
                 "Could not fetch airing schedule right now. Try again later."
@@ -72,7 +71,7 @@ async def schedule_cb(client: Client, cq: CallbackQuery):
 
     try:
         schedule_text, _ = await get_scheduled(day_idx)
-    except (aiohttp.ClientError, asyncio.TimeoutError):
+    except (TimeoutError, aiohttp.ClientError):
         return await cq.answer(
             "Could not fetch airing schedule right now.", show_alert=True
         )

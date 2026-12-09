@@ -1,14 +1,14 @@
 """Bot administration, group command toggles, deep-link routing, stats, and owner tools."""
 
 import asyncio
-from contextlib import suppress
 import html
 import io
 import re
 import sys
 import time
 import traceback
-from datetime import datetime, timezone
+from contextlib import suppress
+from datetime import UTC, datetime
 
 import aiohttp
 from natsort import natsorted
@@ -89,8 +89,8 @@ def _is_stale_login(auth_doc: dict) -> bool:
     if not isinstance(created_at, datetime):
         return True
     if created_at.tzinfo is None:  # PyMongo returns naive UTC datetimes by default
-        created_at = created_at.replace(tzinfo=timezone.utc)
-    age_seconds = (datetime.now(timezone.utc) - created_at).total_seconds()
+        created_at = created_at.replace(tzinfo=UTC)
+    age_seconds = (datetime.now(UTC) - created_at).total_seconds()
     return age_seconds > _LOGIN_LINK_TTL_SECONDS
 
 
@@ -842,7 +842,7 @@ async def stats_(client: Client, message: Message):
                 payload = await resp.json()
                 if isinstance(payload, dict):
                     repo_data = payload
-    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
+    except (TimeoutError, aiohttp.ClientError, ValueError):
         repo_data = {}
 
     stars = repo_data.get("stargazers_count", "N/A")
@@ -1069,7 +1069,7 @@ async def terminal(client: Client, message: Message):
                 stdout_bytes, stderr_bytes = await asyncio.wait_for(
                     process.communicate(), timeout=_TERM_TIMEOUT_SECONDS
                 )
-        except asyncio.TimeoutError:
+        except TimeoutError:
             with suppress(ProcessLookupError, OSError):
                 process.kill()
             with suppress(Exception):

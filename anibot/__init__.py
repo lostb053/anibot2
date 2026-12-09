@@ -1,10 +1,11 @@
 import asyncio
 import os
 import re
-from typing import Optional
-from dotenv import load_dotenv
+
 from aiohttp import ClientSession, ClientTimeout
+from dotenv import load_dotenv
 from pyrogram import Client
+
 from .client import HanabiClient
 
 load_dotenv()
@@ -99,7 +100,7 @@ OWNER = _parse_owner_ids(_require_env("OWNER_ID"))
 DOWN_PATH = "anibot/downloads/"
 HELP_DICT: dict[str, str] = {}
 
-_session: Optional[ClientSession] = None
+_session: ClientSession | None = None
 
 
 async def get_session() -> ClientSession:
@@ -138,7 +139,7 @@ anibot = HanabiClient(
 )
 
 has_user: bool = False
-user: Optional[Client] = None
+user: Client | None = None
 _user_session = os.environ.get("USER_SESSION", "").strip()
 if _user_session:
     has_user = True

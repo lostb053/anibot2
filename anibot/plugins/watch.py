@@ -1,6 +1,5 @@
 """Anime watch-order lookup plugin powered by Chiaki API."""
 
-import asyncio
 from contextlib import suppress
 
 import aiohttp
@@ -63,7 +62,7 @@ async def watch_cmd(client: Client, message: Message):
     user_id = extract_user_id(message)
     try:
         entries = await search_watch_order(query)
-    except (aiohttp.ClientError, asyncio.TimeoutError):
+    except (TimeoutError, aiohttp.ClientError):
         return await message.reply_text(
             "Could not reach watch-order service right now. Try again later."
         )
@@ -98,7 +97,7 @@ async def watch_order_cb(client: Client, cq: CallbackQuery):
 
     try:
         watch_text, total = await get_watch_order(group_id, page)
-    except (aiohttp.ClientError, asyncio.TimeoutError):
+    except (TimeoutError, aiohttp.ClientError):
         return await cq.answer(
             "Could not reach watch-order service right now.", show_alert=True
         )
@@ -151,7 +150,7 @@ async def watch_search_cb(client: Client, cq: CallbackQuery):
 
     try:
         entries = await search_watch_order(query)
-    except (aiohttp.ClientError, asyncio.TimeoutError):
+    except (TimeoutError, aiohttp.ClientError):
         return await cq.answer(
             "Could not reach watch-order service right now.", show_alert=True
         )

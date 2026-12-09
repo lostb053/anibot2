@@ -9,7 +9,7 @@ import inspect
 import re
 import secrets
 import time
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from itertools import islice
 from typing import Any
 
@@ -1085,7 +1085,7 @@ async def _exchange_oauth_code(clean_code: str, user_id: int, message: Message) 
             json=payload,
         ) as resp:
             response_data = await resp.json(content_type=None)
-    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, TypeError):
+    except (TimeoutError, aiohttp.ClientError, ValueError, TypeError):
         response_data = {}
 
     access_token = response_data.get("access_token") if isinstance(response_data, dict) else None
@@ -1105,7 +1105,7 @@ async def _exchange_oauth_code(clean_code: str, user_id: int, message: Message) 
             "user": user_id,
             "token": access_token,
             "name": profile["name"],
-            "created_at": datetime.now(timezone.utc),
+            "created_at": datetime.now(UTC),
         }
     )
     await message.reply_text(
@@ -1139,7 +1139,7 @@ async def _fetch_viewer_profile(access_token: str) -> dict | None:
             },
         ) as resp:
             data = await resp.json(content_type=None)
-    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, TypeError):
+    except (TimeoutError, aiohttp.ClientError, ValueError, TypeError):
         return None
     viewer = ((data or {}).get("data") or {}).get("Viewer") if isinstance(data, dict) else None
     if isinstance(viewer, dict) and viewer.get("name"):
@@ -1183,8 +1183,8 @@ def _is_pending_link_stale(pending: dict) -> bool:
     if not isinstance(created_at, datetime):
         return True
     if created_at.tzinfo is None:  # PyMongo returns naive UTC datetimes by default
-        created_at = created_at.replace(tzinfo=timezone.utc)
-    return (datetime.now(timezone.utc) - created_at).total_seconds() > _PENDING_LINK_TTL_SECONDS
+        created_at = created_at.replace(tzinfo=UTC)
+    return (datetime.now(UTC) - created_at).total_seconds() > _PENDING_LINK_TTL_SECONDS
 
 
 _ACTIVITY_FLT = _command_filter("me", "activity")
@@ -2903,9 +2903,7 @@ def _make_inline_article(
     if thumb_url:
         if "thumbnail_url" in _ARTICLE_INIT_PARAMS:
             kwargs["thumbnail_url"] = thumb_url
-        elif "thumb_url" in _ARTICLE_INIT_PARAMS:
-            kwargs["thumb_url"] = thumb_url
-        elif InlineQueryResultArticle.__init__ is object.__init__:
+        elif "thumb_url" in _ARTICLE_INIT_PARAMS or InlineQueryResultArticle.__init__ is object.__init__:
             kwargs["thumb_url"] = thumb_url
 
     if InlineQueryResultArticle.__init__ is object.__init__:
@@ -3370,7 +3368,7 @@ async def inline_cmd(client: Client, inline_query: InlineQuery):
             articles = await _inline_search_staff(search_arg)
         else:
             articles = await _inline_user_card(mode, search_arg, caller_id)
-    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, KeyError, TypeError):
+    except (TimeoutError, aiohttp.ClientError, ValueError, KeyError, TypeError):
         articles = _inline_notice_article(
             "inline_error",
             "AniList temporarily unavailable",

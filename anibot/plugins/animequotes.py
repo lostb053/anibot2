@@ -1,6 +1,5 @@
 """Random anime quote plugin powered by Animechan API."""
 
-import asyncio
 from contextlib import suppress
 
 import aiohttp
@@ -35,7 +34,7 @@ async def _fetch_quote() -> dict | None:
             if resp.status != 200:
                 return None
             payload = await resp.json(content_type=None)
-    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
+    except (TimeoutError, aiohttp.ClientError, ValueError):
         return None
 
     if not isinstance(payload, dict):

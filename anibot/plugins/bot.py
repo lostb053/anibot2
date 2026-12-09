@@ -37,6 +37,7 @@ from .. import (
     BOT_NAME,
     HELP_DICT,
     OWNER,
+    TRIGGERS,
     WEBAPP_URL,
     get_session,
 )
@@ -140,12 +141,12 @@ CMD = [
 ]
 
 _HELP_INTRO_TEXT = (
-    "This is a small guide on how to use me\n\n"
-    "**Basic Commands:**\n"
-    "Use /ping or !ping cmd to check if bot is online\n"
-    "Use /start or !start cmd to start bot in group or pm\n"
-    "Use /help or !help cmd to get interactive help on available bot cmds\n"
-    "Use /feedback cmd to contact bot owner"
+    "I look up anime, manga, characters, staff, and studios on AniList, "
+    "and can update your own AniList list.\n\n"
+    f"Commands start with {' or '.join(TRIGGERS)} and work in groups too.\n"
+    "/ping - Check that I'm online.\n"
+    "/feedback - Message the bot owner (in my PM).\n\n"
+    "Pick a topic below for its commands."
 )
 
 _OWNER_HELP_TEXT = (
@@ -558,7 +559,7 @@ async def _send_help(client: Client, message: Message) -> None:
     user_info = {"id": message.from_user.id} if message.from_user else None
     if not user_info or "id" not in user_info:
         await message.reply_text(
-            text="Click below button for bot help",
+            text="Help opens in my PM. Tap below.",
             reply_markup=help_pm_markup,
         )
         return
@@ -572,7 +573,7 @@ async def _send_help(client: Client, message: Message) -> None:
         await message.reply_text(_HELP_INTRO_TEXT, reply_markup=buttons)
     else:
         await message.reply_text(
-            "Click below button for bot help",
+            "Help opens in my PM. Tap below.",
             reply_markup=help_pm_markup,
         )
 

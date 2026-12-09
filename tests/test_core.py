@@ -2589,7 +2589,7 @@ class TestBotPlugin(unittest.TestCase):
         from pyrogram.enums import ChatType
 
         msg = self._connect_msg("/connected", 4242, ChatType.PRIVATE)
-        docs = [{"_id": f"-100{n:010d}", "usr": 4242, "title": "&" * 64} for n in range(50)]
+        docs = [{"_id": f"-100{n:010d}", "usr": 4242, "title": "&" * 64} for n in range(80)]
 
         class _Cursor:
             def limit(self, _n):
@@ -2605,9 +2605,11 @@ class TestBotPlugin(unittest.TestCase):
         collection.find.return_value = _Cursor()
         with mock.patch.object(self.bot, "CONNECTED_CHANNELS", collection):
             await inspect.unwrap(self.bot.connected_cmd)(self.client, msg)
-        text = msg.reply_text.await_args.args[0]
-        self.assertLess(len(text), 4096)
-        self.assertIn("Showing the first", text)
+        texts = [c.args[0] for c in msg.reply_text.await_args_list]
+        self.assertGreater(len(texts), 1)
+        self.assertTrue(all(len(t) < 4096 for t in texts))
+        joined = "\n".join(texts)
+        self.assertTrue(all(doc["_id"] in joined for doc in docs))
 
     @async_test
     async def test_connected_lists_only_the_senders_links(self):

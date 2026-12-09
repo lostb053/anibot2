@@ -609,7 +609,6 @@ async def app_cmd(client: Client, message: Message):
 _CONNECT_ID_RE = re.compile(r"-[0-9]{1,16}")
 _LISTING_CHAR_BUDGET = 3800  # leaves room under Telegram's 4096-character limit
 _MAX_IDS_PER_CMD = 10
-_MAX_LISTED_CONNECTIONS = 50
 
 CONNECT_HELP_TEXT = HELP_DICT["Connect"]
 
@@ -732,27 +731,38 @@ async def connected_cmd(client: Client, message: Message):
         await message.reply_text(text)
         return
 
-    cursor = CONNECTED_CHANNELS.find({"usr": user_id}).limit(_MAX_LISTED_CONNECTIONS + 1)
-    docs = [doc async for doc in cursor]
+    docs = [doc async for doc in CONNECTED_CHANNELS.find({"usr": user_id})]
     if not docs:
         await message.reply_text(
             "You have no connected chats yet.\n\n" + CONNECT_HELP_TEXT
         )
         return
-    entries: list[str] = []
-    used = 0
-    for doc in docs[:_MAX_LISTED_CONNECTIONS]:
-        title = html.escape(doc.get("title") or "Unknown chat")
-        entry = f"• {title} <code>{html.escape(str(doc['_id']))}</code>"
-        if used + len(entry) > _LISTING_CHAR_BUDGET:
-            break
-        entries.append(entry)
-        used += len(entry) + 1
-    lines = [f"<b>Your connected chats ({len(entries)})</b>", *entries]
-    if len(entries) < len(docs):
-        lines.append(f"Showing the first {len(entries)}.")
-    lines.append("\nRemove one with /disconnect <code>id</code>.")
-    await message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
+    entries = [
+        f"• {html.escape(doc.get('title') or 'Unknown chat')} "
+        f"<code>{html.escape(str(doc['_id']))}</code>"
+        for doc in docs
+    ]
+    entries.insert(0, f"<b>Your connected chats ({len(docs)})</b>")
+    entries.append("\nRemove one with /disconnect <code>id</code>.")
+    # Every link is listed; long lists go out as several messages under Telegram's limit.
+    for chunk in _chunk_lines(entries, _LISTING_CHAR_BUDGET):
+        await message.reply_text(chunk, parse_mode=ParseMode.HTML)
+
+
+def _chunk_lines(lines: list[str], budget: int) -> list[str]:
+    """Join lines into messages of at most `budget` characters each."""
+    chunks: list[str] = []
+    current: list[str] = []
+    size = 0
+    for line in lines:
+        if current and size + len(line) + 1 > budget:
+            chunks.append("\n".join(current))
+            current, size = [], 0
+        current.append(line)
+        size += len(line) + 1
+    if current:
+        chunks.append("\n".join(current))
+    return chunks
 
 
 @on_button(r"^help_(.*)")

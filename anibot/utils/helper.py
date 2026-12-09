@@ -43,6 +43,7 @@ from .. import (
     user,
 )
 from ..utils.db import get_collection
+from .tg import nav_row, page_nav_row
 
 logger = logging.getLogger(__name__)
 
@@ -1037,41 +1038,25 @@ async def clog(
 
 def _scheduled_buttons(day_idx: int, user: int) -> list:
     """Previous/next weekday buttons for the airing schedule (Monday=0 .. Sunday=6)."""
-    row = []
-    if day_idx > 0:
-        row.append(
-            InlineKeyboardButton(
-                str(get_weekday_name(day_idx - 1)),
-                callback_data=_checked_cb(f"sched_{day_idx - 1}_{user}"),
-            )
-        )
-    if day_idx < 6:
-        row.append(
-            InlineKeyboardButton(
-                str(get_weekday_name(day_idx + 1)),
-                callback_data=_checked_cb(f"sched_{day_idx + 1}_{user}"),
-            )
-        )
+    has_prev, has_next = day_idx > 0, day_idx < 6
+    row = nav_row(
+        _checked_cb(f"sched_{day_idx - 1}_{user}") if has_prev else None,
+        _checked_cb(f"sched_{day_idx + 1}_{user}") if has_next else None,
+        prev_label=get_weekday_name(day_idx - 1) if has_prev else "",
+        next_label=get_weekday_name(day_idx + 1) if has_next else "",
+    )
     return [row] if row else []
 
 
 def _relation_buttons(result: list, auth: bool, user: int) -> list:
     """Prequel/Sequel buttons from `get_anime`'s result[3] and result[4] media IDs."""
-    row = []
-    if len(result) > 3 and result[3] not in (None, "None"):
-        row.append(
-            InlineKeyboardButton(
-                text="Prequel",
-                callback_data=_checked_cb(f"btn_{result[3]}_{auth}_{user}"),
-            )
-        )
-    if len(result) > 4 and result[4] not in (None, "None"):
-        row.append(
-            InlineKeyboardButton(
-                text="Sequel",
-                callback_data=_checked_cb(f"btn_{result[4]}_{auth}_{user}"),
-            )
-        )
+
+    def related_cb(idx: int) -> str | None:
+        if len(result) > idx and result[idx] not in (None, "None"):
+            return _checked_cb(f"btn_{result[idx]}_{auth}_{user}")
+        return None
+
+    row = nav_row(related_cb(3), related_cb(4), prev_label="Prequel", next_label="Sequel")
     return [row] if row else []
 
 
@@ -1079,25 +1064,12 @@ def _pagination_buttons(
     media: str, query_suffix: str, list_page: int, has_next: bool, auth: bool, user: int
 ) -> list:
     """Prev/Next buttons for a paginated search result (`page_` callbacks)."""
-    row = []
-    if list_page > 1:
-        row.append(
-            InlineKeyboardButton(
-                text="Prev",
-                callback_data=_checked_cb(
-                    f"page_{media}{query_suffix}_{list_page - 1}_{auth}_{user}"
-                ),
-            )
-        )
-    if has_next:
-        row.append(
-            InlineKeyboardButton(
-                text="Next",
-                callback_data=_checked_cb(
-                    f"page_{media}{query_suffix}_{list_page + 1}_{auth}_{user}"
-                ),
-            )
-        )
+    row = page_nav_row(
+        list_page,
+        has_next,
+        _checked_cb(f"page_{media}{query_suffix}_{list_page - 1}_{auth}_{user}"),
+        _checked_cb(f"page_{media}{query_suffix}_{list_page + 1}_{auth}_{user}"),
+    )
     return [row] if row else []
 
 
@@ -1108,7 +1080,7 @@ def get_btns(
     list_query: str | None = None,
     list_page: int | None = None,
     auth: bool = False,
-    sfw: str = "False",
+    hide_adult: bool = False,
 ) -> InlineKeyboardMarkup:
     """Build inline action and pagination keyboard for AniList/schedule cards.
 
@@ -1124,14 +1096,19 @@ def get_btns(
 
     where meta is [media_id, in_list, list_entry_id, is_fav, "True"/"False" adult].
     `list_query`/`list_page` are set for paginated searches and are threaded into
-    every callback so a button can rebuild the same page. `sfw` is the string
-    "True" when an 18+ card is being hidden in a filtered group; it then drops the
-    buttons that would reveal the content.
+    every callback so a button can rebuild the same page. `hide_adult` is set when
+    an 18+ card is being hidden in a filtered group; it then drops the buttons
+    that would reveal the content.
+
+    Other keyboards (archive, staff, trace.moe, SauceNAO, watch order, browse...)
+    have their own builders next to their handlers; they share the row pieces
+    in `utils/tg.py` (`nav_row`, `page_nav_row`, `tab_label`) instead of being
+    folded into this function.
     """
     buttons = []
     query_suffix = f"_{list_query}" if list_query is not None else ""
     page_suffix = f"_{list_page}" if list_page is not None else ""
-    if media == "ANIME" and sfw == "False":
+    if media == "ANIME" and not hide_adult:
         buttons.append([
             InlineKeyboardButton(
                 "Characters",
@@ -1171,12 +1148,12 @@ def get_btns(
         ])
     elif media == "SCHEDULED":
         buttons.extend(_scheduled_buttons(result[0], user))
-    elif media == "MANGA" and sfw == "False":
+    elif media == "MANGA" and not hide_adult:
         buttons.append([InlineKeyboardButton("More Info", url=result[1][2])])
-    elif media == "AIRING" and sfw == "False":
+    elif media == "AIRING" and not hide_adult:
         buttons.append([InlineKeyboardButton("More Info", url=result[1][0])])
 
-    if auth is True and media != "SCHEDULED" and sfw == "False":
+    if auth is True and media != "SCHEDULED" and not hide_adult:
         buttons.append(
             get_auth_btns(media, user, result[2], list_page=list_page, list_query=list_query)
         )

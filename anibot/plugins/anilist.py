@@ -152,7 +152,9 @@ from ..utils.tg import (
     failed_pic,
     no_pic,
     normalize_markup,
+    page_nav_row,
     reply_temp,
+    tab_label,
 )
 from .livechartme import AIRING_GROUPS, CRUNCHY_GROUPS, HEADLINES_GROUPS, MAL_HEADLINES_GROUPS
 
@@ -493,7 +495,7 @@ async def _handle_paginated_media_search(
             user=display_user_id,
             result=result,
             auth=is_authorized,
-            sfw="True",
+            hide_adult=True,
         )
         await message.reply_photo(
             secrets.choice(no_pic),
@@ -580,7 +582,7 @@ async def _refresh_media_message(
                     auth=True,
                     list_query=query_key,
                     list_page=page,
-                    sfw="True",
+                    hide_adult=True,
                 )
             await _edit_media_safe(
                 callback_query,
@@ -608,7 +610,7 @@ def _build_browse_buttons(active_tab: str, user_id: int | str) -> InlineKeyboard
     """Build Trending / Popular / Upcoming browse switcher buttons."""
     button_row = [
         InlineKeyboardButton(
-            f"• {tab.capitalize()} •" if tab == active_tab else tab.capitalize(),
+            tab_label(tab.capitalize(), tab == active_tab),
             callback_data=f"browse_{tab}_{user_id}",
         )
         for tab in _BROWSE_TABS
@@ -1332,7 +1334,7 @@ async def page_btn(client: Client, cq: CallbackQuery):
             result=result,
             user=display_user_id,
             auth=is_authorized,
-            sfw="True",
+            hide_adult=True,
         )
         await _edit_media_safe(
             cq,
@@ -1833,20 +1835,18 @@ def _char_page_nav(
 ) -> tuple[list[InlineKeyboardButton], str]:
     """Build Prev/Next buttons for the cast list and its "Total Characters" footer."""
     char_page, last_page = cb["char_page"], int(page_info.get("lastPage") or 1)
-    nav_row: list[InlineKeyboardButton] = []
+    pages_row: list[InlineKeyboardButton] = []
     if last_page > 1:
         page_cb_prefix = (
             f"{cb['action']}_{cb['media_id']}_{cb['category']}{list_context}_{cb['auth_flag']}"
         )
-        if char_page > 1:
-            nav_row.append(
-                InlineKeyboardButton(text="Prev", callback_data=f"{page_cb_prefix}_{char_page - 1}_{cb['user_id']}")
-            )
-        if char_page < last_page:
-            nav_row.append(
-                InlineKeyboardButton(text="Next", callback_data=f"{page_cb_prefix}_{char_page + 1}_{cb['user_id']}")
-            )
-    return nav_row, f"\n\nTotal Characters: {page_info['total']}"
+        pages_row = page_nav_row(
+            char_page,
+            char_page < last_page,
+            f"{page_cb_prefix}_{char_page - 1}_{cb['user_id']}",
+            f"{page_cb_prefix}_{char_page + 1}_{cb['user_id']}",
+        )
+    return pages_row, f"\n\nTotal Characters: {page_info['total']}"
 
 
 def _info_back_callback(cb: dict[str, Any], list_context: str) -> str:
@@ -2134,22 +2134,15 @@ async def change_ui_btn(client: Client, cq: CallbackQuery):
 def _archive_buttons(
     season_name: str, year: int, page: int, has_next: bool, user_id: int
 ) -> InlineKeyboardMarkup:
-    nav_row: list[InlineKeyboardButton] = []
-    if page > 1:
-        nav_row.append(
-            InlineKeyboardButton(
-                "Prev", callback_data=f"arch_{season_name}_{year}_{page - 1}_{user_id}"
-            )
-        )
-    if has_next and page < 5:
-        nav_row.append(
-            InlineKeyboardButton(
-                "Next", callback_data=f"arch_{season_name}_{year}_{page + 1}_{user_id}"
-            )
-        )
+    pages_row = page_nav_row(
+        page,
+        has_next and page < 5,
+        f"arch_{season_name}_{year}_{page - 1}_{user_id}",
+        f"arch_{season_name}_{year}_{page + 1}_{user_id}",
+    )
     seasons_row = [
         InlineKeyboardButton(
-            f"• {item.title()} •" if item == season_name else item.title(),
+            tab_label(item.title(), item == season_name),
             callback_data=f"arch_{item}_{year}_1_{user_id}",
         )
         for item in _SEASONS
@@ -2165,8 +2158,8 @@ def _archive_buttons(
         ),
     ]
     rows: list[list[InlineKeyboardButton]] = []
-    if nav_row:
-        rows.append(nav_row)
+    if pages_row:
+        rows.append(pages_row)
     rows.append(seasons_row)
     rows.append(years_row)
     return InlineKeyboardMarkup(rows)
@@ -2252,27 +2245,20 @@ def _staff_buttons(
     )
     tabs_row = [
         InlineKeyboardButton(
-            f"• {label} •" if view_key == active_view else label,
+            tab_label(label, view_key == active_view),
             callback_data=f"stf_{view_key}_{query_key}_{page}_{user_id}",
         )
         for view_key, label in tab_specs
     ]
     rows = [tabs_row]
-    nav_row: list[InlineKeyboardButton] = []
-    if page > 1:
-        nav_row.append(
-            InlineKeyboardButton(
-                "Prev", callback_data=f"stf_info_{query_key}_{page - 1}_{user_id}"
-            )
-        )
-    if has_next:
-        nav_row.append(
-            InlineKeyboardButton(
-                "Next", callback_data=f"stf_info_{query_key}_{page + 1}_{user_id}"
-            )
-        )
-    if nav_row:
-        rows.append(nav_row)
+    pages_row = page_nav_row(
+        page,
+        has_next,
+        f"stf_info_{query_key}_{page - 1}_{user_id}",
+        f"stf_info_{query_key}_{page + 1}_{user_id}",
+    )
+    if pages_row:
+        rows.append(pages_row)
     if site_url:
         rows.append([InlineKeyboardButton("More Info", url=site_url)])
     return InlineKeyboardMarkup(rows)

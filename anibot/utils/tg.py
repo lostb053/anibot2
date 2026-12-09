@@ -1,9 +1,10 @@
-"""Small Telegram send/edit wrappers shared by the plugins.
+"""Small Telegram send/edit wrappers and keyboard pieces shared by the plugins.
 
-Each one wraps a call that every plugin made the same way: replies that delete
-themselves, button-press edits where "message not modified" is harmless, and
-photos that fall back to a placeholder when Telegram cannot fetch the URL.
-They make the same API calls as before, so they add no requests or retries.
+Each one wraps something every plugin did the same way: replies that delete
+themselves, button-press edits where "message not modified" is harmless, photos
+that fall back to a placeholder when Telegram cannot fetch the URL, and the
+Prev/Next and tab rows of paged keyboards. They make the same API calls as
+before, so they add no requests or retries.
 """
 
 import asyncio
@@ -19,6 +20,7 @@ from pyrogram.errors import (
 )
 from pyrogram.types import (
     CallbackQuery,
+    InlineKeyboardButton,
     InlineKeyboardMarkup,
     LinkPreviewOptions,
     Message,
@@ -119,3 +121,38 @@ async def send_photo_or_fallback(client, chat_id: int, photo, **kwargs) -> bool:
     except URL_MEDIA_ERRORS:
         await client.send_photo(chat_id, failed_pic, **kwargs)
         return True
+
+
+# ---------------------------------------------------------------------------
+# Keyboard building blocks
+# ---------------------------------------------------------------------------
+
+
+def nav_row(
+    prev_cb: str | None,
+    next_cb: str | None,
+    prev_label: str = "Prev",
+    next_label: str = "Next",
+) -> list[InlineKeyboardButton]:
+    """A [Prev, Next] button row. A side whose callback is None is left out.
+
+    Returns [] when both are None, so callers can skip empty rows with `if row:`.
+    """
+    row: list[InlineKeyboardButton] = []
+    if prev_cb is not None:
+        row.append(InlineKeyboardButton(prev_label, callback_data=prev_cb))
+    if next_cb is not None:
+        row.append(InlineKeyboardButton(next_label, callback_data=next_cb))
+    return row
+
+
+def page_nav_row(
+    page: int, has_next: bool, prev_cb: str, next_cb: str
+) -> list[InlineKeyboardButton]:
+    """[Prev, Next] for 1-based pages: Prev from page 2 on, Next while `has_next`."""
+    return nav_row(prev_cb if page > 1 else None, next_cb if has_next else None)
+
+
+def tab_label(label: str, active: bool) -> str:
+    """Mark the selected tab of a switcher row as `• Label •`."""
+    return f"• {label} •" if active else label

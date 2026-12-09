@@ -3,7 +3,7 @@
 from contextlib import suppress
 
 import aiohttp
-from pyrogram import Client, filters
+from pyrogram import Client
 from pyrogram.errors import MessageNotModified
 from pyrogram.types import (
     CallbackQuery,
@@ -12,18 +12,15 @@ from pyrogram.types import (
     Message,
 )
 
-from .. import BOT_NAME, TRIGGERS, anibot, get_session
+from .. import get_session
 from ..utils.helper import (
-    check_user,
-    control_user,
     extract_user_id,
-    is_cmd_disabled,
+    on_button,
+    on_command,
     truncate_text,
 )
 
 ANIMECHAN_URL = "https://api.animechan.io/v1/quotes/random"
-
-_QUOTE_FILTER = filters.command(["quote", f"quote{BOT_NAME}"], prefixes=TRIGGERS)
 
 
 async def _fetch_quote() -> dict | None:
@@ -71,14 +68,9 @@ def _format_quote(quote_data: dict) -> str:
     return truncate_text(text)
 
 
-@anibot.on_message(_QUOTE_FILTER)
-@anibot.on_edited_message(_QUOTE_FILTER)
-@control_user
+@on_command("quote")
 async def quote(client: Client, message: Message):
     """Send a random anime quote with a Refresh button."""
-    if await is_cmd_disabled(message.chat.id, "quote"):
-        return
-
     quote_data = await _fetch_quote()
     if not quote_data:
         return await message.reply_text(
@@ -92,8 +84,7 @@ async def quote(client: Client, message: Message):
     await message.reply_text(_format_quote(quote_data), reply_markup=markup)
 
 
-@anibot.on_callback_query(filters.regex(pattern=r"^quoteref_(.*)"))
-@check_user
+@on_button(r"^quoteref_(.*)")
 async def quote_btn(client: Client, cq: CallbackQuery):
     """Refresh the displayed anime quote in place."""
     user_id = (cq.data or "").split("_")[-1]

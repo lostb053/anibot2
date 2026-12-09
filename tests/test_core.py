@@ -1638,6 +1638,117 @@ class TestResourceUse(unittest.TestCase):
         helper._KNOWN_GROUPS.pop(chat_id, None)
 
 
+class TestHandlerShortcuts(unittest.TestCase):
+    """`on_command` / `on_button` must register exactly what the old decorator stacks did."""
+
+    def setUp(self):
+        from anibot.utils import helper
+
+        self.helper = helper
+        self.registered = []
+
+        def recorder(kind):
+            def register(flt):
+                def wrap(func):
+                    self.registered.append((kind, flt, func))
+                    return func
+
+                return wrap
+
+            return register
+
+        self.patches = [
+            mock.patch.object(helper.anibot, kind, recorder(kind), create=True)
+            for kind in ("on_message", "on_edited_message", "on_callback_query")
+        ]
+        for patcher in self.patches:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_on_command_registers_new_and_edited_messages_behind_control_user(self):
+        async def sample_cmd(client, message):
+            return None
+
+        with mock.patch.object(self.helper, "control_user", wraps=self.helper.control_user) as guard:
+            guarded = self.helper.on_command("sample", only=self.helper.OWNER_ONLY)(sample_cmd)
+        guard.assert_called_once_with(sample_cmd)
+        self.assertEqual([kind for kind, _, _ in self.registered], ["on_message", "on_edited_message"])
+        self.assertTrue(all(func is guarded for _, _, func in self.registered))
+        self.assertIs(self.registered[0][1], self.registered[1][1])
+        self.assertIs(guarded.__wrapped__, sample_cmd)
+        self.assertEqual(guarded.__name__, "sample_cmd")
+
+    def test_on_command_can_skip_edited_messages(self):
+        async def sample_cmd(client, message):
+            return None
+
+        self.helper.on_command("sample", edited=False)(sample_cmd)
+        self.assertEqual([kind for kind, _, _ in self.registered], ["on_message"])
+
+    def test_command_filter_adds_bot_mention_variants(self):
+        with mock.patch.object(self.helper, "BOT_NAME", "@HanabiBot"), \
+                mock.patch.object(self.helper.filters, "command", mock.Mock()) as command:
+            self.helper.command_filter("flex", "user")
+        command.assert_called_once_with(
+            ["flex", "flex@HanabiBot", "user", "user@HanabiBot"], prefixes=self.helper.TRIGGERS
+        )
+        with mock.patch.object(self.helper, "BOT_NAME", ""), \
+                mock.patch.object(self.helper.filters, "command", mock.Mock()) as command:
+            self.helper.command_filter("flex")
+        command.assert_called_once_with(["flex"], prefixes=self.helper.TRIGGERS)
+
+    def test_on_button_registers_callback_behind_check_user(self):
+        async def sample_btn(client, cq):
+            return None
+
+        with mock.patch.object(self.helper, "check_user", wraps=self.helper.check_user) as guard, \
+                mock.patch.object(self.helper.filters, "regex", mock.Mock()) as regex:
+            guarded = self.helper.on_button(r"^sample_(.*)")(sample_btn)
+        guard.assert_called_once_with(sample_btn)
+        regex.assert_called_once_with(pattern=r"^sample_(.*)")
+        self.assertEqual([(kind, func) for kind, _, func in self.registered], [("on_callback_query", guarded)])
+        self.assertIs(guarded.__wrapped__, sample_btn)
+
+    def _guarded_call(self, chat_type, disabled):
+        helper = self.helper
+        message = SimpleNamespace(
+            chat=SimpleNamespace(id=-100777 if chat_type != helper.ChatType.PRIVATE else 777, type=chat_type),
+            from_user=SimpleNamespace(id=helper.OWNER[0]),
+            text="/anime@HanabiBot Frieren",
+            caption=None,
+        )
+        handler = mock.AsyncMock()
+        handler.__name__ = "anime_cmd"
+        check = mock.AsyncMock(return_value=disabled)
+        helper._KNOWN_GROUPS[message.chat.id] = True
+        self.addCleanup(helper._KNOWN_GROUPS.pop, message.chat.id, None)
+        with mock.patch.object(helper, "is_user_ignored", mock.AsyncMock(return_value=False)), \
+                mock.patch.object(helper, "is_cmd_disabled", check):
+            _drive(helper.control_user(handler)(None, message))
+        return handler, check
+
+    def test_control_user_alone_blocks_commands_disabled_in_groups(self):
+        # Handlers no longer repeat the disabled-command check, so this gate is the only one.
+        handler, check = self._guarded_call(self.helper.ChatType.SUPERGROUP, disabled=True)
+        check.assert_awaited_once_with(-100777, "anime")
+        handler.assert_not_awaited()
+        handler, _ = self._guarded_call(self.helper.ChatType.SUPERGROUP, disabled=False)
+        handler.assert_awaited_once()
+
+    def test_control_user_never_applies_disabled_commands_in_private(self):
+        handler, check = self._guarded_call(self.helper.ChatType.PRIVATE, disabled=True)
+        check.assert_not_awaited()
+        handler.assert_awaited_once()
+
+    def test_plugins_leave_disabled_command_checks_to_control_user(self):
+        offenders = [
+            path.name
+            for path in sorted((PACKAGE_ROOT / "plugins").glob("*.py"))
+            if "is_cmd_disabled(" in path.read_text(encoding="utf-8")
+        ]
+        self.assertEqual(offenders, [])
+
+
 class TestSauceNaoFormatting(unittest.TestCase):
     PAYLOAD: ClassVar[dict] = {
         "header": {"short_remaining": 4, "long_remaining": 95},
@@ -2187,7 +2298,6 @@ class TestBotPlugin(unittest.TestCase):
                     collection = mock.AsyncMock()
                     with (
                         mock.patch.object(self.bot, "OWNER", {user_id}),
-                        mock.patch.object(self.bot, "is_cmd_disabled", mock.AsyncMock(return_value=False)),
                         mock.patch.object(self.bot, "CONNECTED_CHANNELS", collection),
                     ):
                         await handler(self.client, self.message)
@@ -2218,7 +2328,6 @@ class TestBotPlugin(unittest.TestCase):
             return_value=SimpleNamespace(status=ChatMemberStatus.OWNER)
         )
         with (
-            mock.patch.object(self.bot, "is_cmd_disabled", mock.AsyncMock(return_value=False)),
             mock.patch.object(self.bot, "CONNECTED_CHANNELS", collection),
         ):
             await handler(self.client, self.message)
@@ -2509,8 +2618,12 @@ class TestSourceHygiene(unittest.TestCase):
         patterns = []
         for py_file, (_, tree) in self.sources.items():
             for node in ast.walk(tree):
-                if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
-                        and node.func.attr == "regex"):
+                # Both `filters.regex(...)` and the `@on_button(...)` shorthand.
+                is_regex = isinstance(node, ast.Call) and (
+                    (isinstance(node.func, ast.Attribute) and node.func.attr == "regex")
+                    or (isinstance(node.func, ast.Name) and node.func.id == "on_button")
+                )
+                if not is_regex:
                     continue
                 values = [kw.value for kw in node.keywords if kw.arg == "pattern"] + list(node.args[:1])
                 for value in values:

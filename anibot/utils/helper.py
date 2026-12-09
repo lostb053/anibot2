@@ -21,6 +21,7 @@ from uuid import uuid4
 import aiofiles
 from aiohttp import ContentTypeError
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
+from pyrogram import filters
 from pyrogram.enums import ChatType
 from pyrogram.errors import FloodWait, MessageNotModified, RPCError
 from pyrogram.types import (
@@ -31,6 +32,7 @@ from pyrogram.types import (
 )
 
 from .. import (
+    BOT_NAME,
     DOWN_PATH,
     LOG_CHANNEL_ID,
     OWNER,
@@ -570,6 +572,72 @@ def check_user(func):
         )
 
     return wrapper
+
+
+
+# ---------------------------------------------------------------------------
+# Handler registration shortcuts
+# ---------------------------------------------------------------------------
+
+# Chat/user restrictions for `on_command(..., only=...)`.
+OWNER_ONLY = filters.user(OWNER)
+PRIVATE_ONLY = filters.private
+NOT_PRIVATE = ~filters.private  # groups, supergroups and channels
+
+
+def command_filter(*names: str):
+    """Match `/name` and `/name@BotName` for every name, under any of TRIGGERS."""
+    variants: list[str] = []
+    for name in names:
+        variants.append(name)
+        if BOT_NAME:
+            variants.append(f"{name}{BOT_NAME}")
+    return filters.command(variants, prefixes=TRIGGERS)
+
+
+def on_command(*names: str, only=None, edited: bool = True):
+    """Register a command handler behind `control_user`.
+
+    Replaces the usual four-line stack::
+
+        @anibot.on_message(flt)
+        @anibot.on_edited_message(flt)
+        @control_user
+        async def handler(client, message): ...
+
+    with ``@on_command("name")``. `only` is ANDed in front of the command filter
+    (e.g. OWNER_ONLY, NOT_PRIVATE). Edited messages re-run the command unless
+    `edited=False`. Disabled-command, ban and spam checks all live in
+    `control_user`, so handlers need not repeat them. The guarded function is
+    returned, so `handler.__wrapped__` still reaches the undecorated body.
+    """
+    flt = command_filter(*names)
+    if only is not None:
+        flt = only & flt
+
+    def decorator(func):
+        guarded = control_user(func)
+        anibot.on_message(flt)(guarded)
+        if edited:
+            anibot.on_edited_message(flt)(guarded)
+        return guarded
+
+    return decorator
+
+
+def on_button(pattern: str):
+    """Register a callback-query handler for `pattern` behind `check_user`.
+
+    Shorthand for ``@anibot.on_callback_query(filters.regex(pattern))`` followed
+    by ``@check_user`` (button ownership, connected channels, bans, spam).
+    """
+
+    def decorator(func):
+        guarded = check_user(func)
+        anibot.on_callback_query(filters.regex(pattern=pattern))(guarded)
+        return guarded
+
+    return decorator
 
 
 async def _exec_args(*args: str) -> tuple[str, str, int, int]:

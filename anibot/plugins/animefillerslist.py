@@ -3,7 +3,7 @@
 from contextlib import suppress
 
 import aiohttp
-from pyrogram import Client, filters
+from pyrogram import Client
 from pyrogram.errors import MessageNotModified
 from pyrogram.types import (
     CallbackQuery,
@@ -12,24 +12,20 @@ from pyrogram.types import (
     Message,
 )
 
-from .. import BOT_NAME, TRIGGERS, anibot
 from ..utils.data_parser import parse_filler, search_filler
 from ..utils.helper import (
     BoundedDict,
     cache_get,
     cache_set,
-    check_user,
-    control_user,
     extract_user_id,
-    is_cmd_disabled,
+    on_button,
+    on_command,
     rand_key,
     truncate_text,
 )
 
 FILLERS: BoundedDict = BoundedDict(maxsize=300)
 _MAX_FILLER_BUTTONS = 45
-
-_FILLERS_FILTER = filters.command(["fillers", f"fillers{BOT_NAME}"], prefixes=TRIGGERS)
 
 
 def _format_filler_text(title: str, result: dict | None) -> str:
@@ -51,14 +47,9 @@ def _format_filler_text(title: str, result: dict | None) -> str:
     return truncate_text("\n".join(lines))
 
 
-@anibot.on_message(_FILLERS_FILTER)
-@anibot.on_edited_message(_FILLERS_FILTER)
-@control_user
+@on_command("fillers")
 async def fillers_cmd(client: Client, message: Message):
     """Search anime filler episodes from animefillerlist.com."""
-    if await is_cmd_disabled(message.chat.id, "fillers"):
-        return
-
     user_id = extract_user_id(message)
     args = (message.text or message.caption or "").split(None, 1)
     if len(args) < 2 or not args[1].strip():
@@ -108,8 +99,7 @@ async def fillers_cmd(client: Client, message: Message):
     )
 
 
-@anibot.on_callback_query(filters.regex(pattern=r"^fill_(.*)"))
-@check_user
+@on_button(r"^fill_(.*)")
 async def filler_btn(client: Client, cq: CallbackQuery):
     """Display filler breakdown for a selected anime from the search list."""
     parts = (cq.data or "").split("_")

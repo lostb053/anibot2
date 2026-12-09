@@ -12,7 +12,7 @@ from datetime import UTC, datetime
 
 import aiohttp
 from natsort import natsorted
-from pyrogram import Client, filters
+from pyrogram import Client
 from pyrogram.enums import ChatMemberStatus, ChatType, ParseMode
 from pyrogram.errors import (
     ChannelInvalid,
@@ -39,9 +39,7 @@ from .. import (
     BOT_NAME,
     HELP_DICT,
     OWNER,
-    TRIGGERS,
     WEBAPP_URL,
-    anibot,
     get_session,
 )
 from ..utils.data_parser import (
@@ -60,16 +58,18 @@ from ..utils.helper import (
     DISABLED_CMDS,
     GROUPS,
     IGNORE,
+    NOT_PRIVATE,
+    OWNER_ONLY,
+    PRIVATE_ONLY,
     SFW_GROUPS,
     USER_RATE_LIMITS,
-    check_user,
     clear_guard_caches,
     clog,
-    control_user,
     get_btns,
     invalidate_disabled_cmds_cache,
     invalidate_ignored_user_cache,
-    is_cmd_disabled,
+    on_button,
+    on_command,
 )
 from ..webapp import clear_taxonomy_cache
 from .anilist import auth_link_cmd, code_cmd, failed_pic, logout_cmd
@@ -194,15 +194,7 @@ async def _is_chat_owner(client: Client, chat_id: int, user_id: int) -> bool:
     return member.status == CHAT_OWNER
 
 
-_DISABLE_FILTER = ~filters.private & filters.command(
-    ["disable", f"disable{BOT_NAME}", "enable", f"enable{BOT_NAME}"],
-    prefixes=TRIGGERS,
-)
-
-
-@anibot.on_message(_DISABLE_FILTER)
-@anibot.on_edited_message(_DISABLE_FILTER)
-@control_user
+@on_command("disable", "enable", only=NOT_PRIVATE)
 async def toggle_command_cmd(client: Client, message: Message):
     """Enable or disable specific bot commands in a group chat."""
     chat_id = message.chat.id
@@ -259,15 +251,7 @@ async def toggle_command_cmd(client: Client, message: Message):
         await _reply_temp(message, "Command disabled!!!")
 
 
-_DISABLED_FILTER = ~filters.private & filters.command(
-    ["disabled", f"disabled{BOT_NAME}"],
-    prefixes=TRIGGERS,
-)
-
-
-@anibot.on_message(_DISABLED_FILTER)
-@anibot.on_edited_message(_DISABLED_FILTER)
-@control_user
+@on_command("disabled", only=NOT_PRIVATE)
 async def list_disabled(client: Client, message: Message):
     """List all disabled commands in the current group."""
     disabled_doc = await DISABLED_CMDS.find_one({"_id": message.chat.id})
@@ -286,14 +270,7 @@ async def list_disabled(client: Client, message: Message):
     )
 
 
-_DBCLEANUP_FILTER = filters.user(OWNER) & filters.command(
-    ["dbcleanup", f"dbcleanup{BOT_NAME}"], prefixes=TRIGGERS
-)
-
-
-@anibot.on_message(_DBCLEANUP_FILTER)
-@anibot.on_edited_message(_DBCLEANUP_FILTER)
-@control_user
+@on_command("dbcleanup", only=OWNER_ONLY)
 async def db_cleanup(client: Client, message: Message):
     """Prune unreachable groups and invalid/pending authorized users from MongoDB."""
     removed_count = 0
@@ -405,9 +382,6 @@ async def db_cleanup(client: Client, message: Message):
 
     with suppress(MessageNotModified):
         await status_msg.edit_text(summary)
-
-
-_START_FILTER = filters.command(["start", f"start{BOT_NAME}"], prefixes=TRIGGERS)
 
 
 async def _send_photo_or_fallback(client: Client, chat_id: int, pic, **kwargs) -> None:
@@ -527,15 +501,10 @@ async def _handle_start_deeplink(
     return False
 
 
-@anibot.on_message(_START_FILTER)
-@anibot.on_edited_message(_START_FILTER)
-@control_user
+@on_command("start")
 async def start_(client: Client, message: Message):
     """Handle /start in private chats (including deep links) and groups."""
     chat_id = message.chat.id
-    if await is_cmd_disabled(chat_id, "start"):
-        return
-
     is_private = message.chat.type == ChatType.PRIVATE
     user_id = (message.from_user.id if message.from_user else 0)
 
@@ -593,15 +562,9 @@ async def start_(client: Client, message: Message):
         await message.reply_text("Bot seems online!!!")
 
 
-_HELP_FILTER = filters.command(["help", f"help{BOT_NAME}"], prefixes=TRIGGERS)
-
-
 async def _send_help(client: Client, message: Message) -> None:
     """Render interactive help menu in PM (or for owners) or a PM redirect link in groups."""
     chat_id = message.chat.id
-    if await is_cmd_disabled(chat_id, "help"):
-        return
-
     bot_username = (await client.get_me()).username
     help_pm_markup = InlineKeyboardMarkup(
         [[InlineKeyboardButton("Help", url=f"https://t.me/{bot_username}?start=help")]]
@@ -629,9 +592,7 @@ async def _send_help(client: Client, message: Message) -> None:
         )
 
 
-@anibot.on_message(_HELP_FILTER)
-@anibot.on_edited_message(_HELP_FILTER)
-@control_user
+@on_command("help")
 async def help_(client: Client, message: Message):
     """Display interactive help menu."""
     await _send_help(client, message)
@@ -652,34 +613,16 @@ async def _send_webapp_button(message: Message) -> None:
     await message.reply_text(text, reply_markup=InlineKeyboardMarkup([[button]]))
 
 
-_APP_FILTER = filters.command(["app", f"app{BOT_NAME}"], prefixes=TRIGGERS)
-
-
-@anibot.on_message(_APP_FILTER)
-@anibot.on_edited_message(_APP_FILTER)
-@control_user
+@on_command("app")
 async def app_cmd(client: Client, message: Message):
     """Open the Telegram Mini App."""
-    if await is_cmd_disabled(message.chat.id, "app"):
-        return
     await _send_webapp_button(message)
 
 
-_CONNECT_FILTER = filters.command(
-    ["connect", f"connect{BOT_NAME}", "disconnect", f"disconnect{BOT_NAME}"],
-    prefixes=TRIGGERS,
-)
-
-
-@anibot.on_message(_CONNECT_FILTER)
-@anibot.on_edited_message(_CONNECT_FILTER)
-@control_user
+@on_command("connect", "disconnect")
 async def connect_(client: Client, message: Message):
     """Connect or disconnect a channel/supergroup to a user's AniList session."""
     chat_id = message.chat.id
-    if await is_cmd_disabled(chat_id, "connect"):
-        return
-
     bot_username = (await client.get_me()).username
     pm_markup = InlineKeyboardMarkup(
         [[InlineKeyboardButton("Bot PM", url=f"https://t.me/{bot_username}")]]
@@ -759,8 +702,7 @@ async def connect_(client: Client, message: Message):
         )
 
 
-@anibot.on_callback_query(filters.regex(pattern=r"^help_(.*)"))
-@check_user
+@on_button(r"^help_(.*)")
 async def help_dicc_parser(client: Client, cq: CallbackQuery):
     """Show help text for a selected category."""
     parts = (cq.data or "").split("_")
@@ -780,8 +722,7 @@ async def help_dicc_parser(client: Client, cq: CallbackQuery):
         await cq.edit_message_text(text=help_text, reply_markup=back_markup)
 
 
-@anibot.on_callback_query(filters.regex(pattern=r"^hlplist_(.*)"))
-@check_user
+@on_button(r"^hlplist_(.*)")
 async def help_list_parser(client: Client, cq: CallbackQuery):
     """Return to the main help category keyboard."""
     await cq.answer()
@@ -807,14 +748,7 @@ def help_btns(user_id: int | str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(rows)
 
 
-_STATS_FILTER = filters.user(OWNER) & filters.command(
-    ["stats", f"stats{BOT_NAME}"], prefixes=TRIGGERS
-)
-
-
-@anibot.on_message(_STATS_FILTER)
-@anibot.on_edited_message(_STATS_FILTER)
-@control_user
+@on_command("stats", only=OWNER_ONLY)
 async def stats_(client: Client, message: Message):
     """Report database collection counts, GitHub repo metrics, and bot latency."""
     start_ts = time.perf_counter()
@@ -874,14 +808,7 @@ async def stats_(client: Client, message: Message):
         )
 
 
-_SETTOPIC_FILTER = ~filters.private & filters.command(
-    ["settopic", f"settopic{BOT_NAME}"], prefixes=TRIGGERS
-)
-
-
-@anibot.on_message(_SETTOPIC_FILTER)
-@anibot.on_edited_message(_SETTOPIC_FILTER)
-@control_user
+@on_command("settopic", only=NOT_PRIVATE)
 async def set_topic_cmd(client: Client, message: Message):
     """Bind or clear forum topic for scheduled feed notifications."""
     chat_id = message.chat.id
@@ -918,14 +845,7 @@ async def set_topic_cmd(client: Client, message: Message):
     )
 
 
-_RESETCACHE_FILTER = filters.user(OWNER) & filters.command(
-    ["resetcache", f"resetcache{BOT_NAME}"], prefixes=TRIGGERS
-)
-
-
-@anibot.on_message(_RESETCACHE_FILTER)
-@anibot.on_edited_message(_RESETCACHE_FILTER)
-@control_user
+@on_command("resetcache", only=OWNER_ONLY)
 async def reset_cache_cmd(client: Client, message: Message):
     """Owner-only: clear in-memory reference and guard caches; each refills on next use.
 
@@ -943,30 +863,16 @@ async def reset_cache_cmd(client: Client, message: Message):
     )
 
 
-_PING_FILTER = filters.command(["ping", f"ping{BOT_NAME}"], prefixes=TRIGGERS)
-
-
-@anibot.on_message(_PING_FILTER)
-@anibot.on_edited_message(_PING_FILTER)
-@control_user
+@on_command("ping")
 async def pong_(client: Client, message: Message):
     """Check bot responsiveness and round-trip edit latency."""
-    if await is_cmd_disabled(message.chat.id, "ping"):
-        return
     start_ts = time.perf_counter()
     ping_msg = await message.reply_text("Ping...")
     ping_ms = (time.perf_counter() - start_ts) * 1000
     await ping_msg.edit_text(f"__Pong!!!__\n`{ping_ms:.2f} ms`")
 
 
-_FEED_FILTER = filters.private & filters.command(
-    ["feedback", f"feedback{BOT_NAME}"], prefixes=TRIGGERS
-)
-
-
-@anibot.on_message(_FEED_FILTER)
-@anibot.on_edited_message(_FEED_FILTER)
-@control_user
+@on_command("feedback", only=PRIVATE_ONLY)
 async def feed_(client: Client, message: Message):
     """Provide contact details for bot feedback and support."""
     owner_mention = None
@@ -990,14 +896,7 @@ async def feed_(client: Client, message: Message):
 
 ###### credits to @NotThatMF on tg since he gave me the code for it ######
 
-_EVAL_FILTER = filters.command(["eval", f"eval{BOT_NAME}"], prefixes=TRIGGERS) & filters.user(
-    OWNER
-)
-
-
-@anibot.on_message(_EVAL_FILTER)
-@anibot.on_edited_message(_EVAL_FILTER)
-@control_user
+@on_command("eval", only=OWNER_ONLY)
 async def eval_(client: Client, message: Message):
     """Execute Python code in an async context (bot owners only)."""
     raw_text = message.text or message.caption or ""
@@ -1071,14 +970,8 @@ async def aexec(code: str, client: Client, message: Message):
 
 _TERM_TIMEOUT_SECONDS = 60
 
-_TERM_FILTER = filters.user(OWNER) & filters.command(
-    ["term", f"term{BOT_NAME}", "termwait", f"termwait{BOT_NAME}"], prefixes=TRIGGERS
-)
 
-
-@anibot.on_message(_TERM_FILTER)
-@anibot.on_edited_message(_TERM_FILTER)
-@control_user
+@on_command("term", "termwait", only=OWNER_ONLY)
 async def terminal(client: Client, message: Message):
     """Execute shell command asynchronously (60s timeout for /term; unbounded for /termwait)."""
     raw_text = message.text or message.caption or ""
@@ -1146,10 +1039,6 @@ async def terminal(client: Client, message: Message):
     await message.reply_text(formatted_html, parse_mode=ParseMode.HTML)
 
 
-_BAN_FLT = filters.command(["ban", f"ban{BOT_NAME}"], prefixes=TRIGGERS) & filters.user(OWNER)
-_UNBAN_FLT = filters.command(["unban", f"unban{BOT_NAME}"], prefixes=TRIGGERS) & filters.user(OWNER)
-
-
 def _resolve_target_user_id(message: Message) -> int | None:
     parts = (message.text or "").split(maxsplit=1)
     if len(parts) > 1:
@@ -1162,8 +1051,7 @@ def _resolve_target_user_id(message: Message) -> int | None:
     return None
 
 
-@anibot.on_message(_BAN_FLT)
-@control_user
+@on_command("ban", only=OWNER_ONLY, edited=False)
 async def ban_user_cmd(client: Client, message: Message):
     """Blacklist a user from using the bot by reply or user ID."""
     target_id = _resolve_target_user_id(message)
@@ -1181,8 +1069,7 @@ async def ban_user_cmd(client: Client, message: Message):
     await message.reply_text(f"Banned user `{target_id}`.")
 
 
-@anibot.on_message(_UNBAN_FLT)
-@control_user
+@on_command("unban", only=OWNER_ONLY, edited=False)
 async def unban_user_cmd(client: Client, message: Message):
     """Remove a user from the bot blacklist by reply or user ID."""
     target_id = _resolve_target_user_id(message)

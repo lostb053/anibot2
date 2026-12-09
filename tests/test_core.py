@@ -1445,10 +1445,10 @@ class TestResourceUse(unittest.TestCase):
         livechartme.note_topic_change(-1002, 3)
         self.assertEqual(topic_ids, {-1001: 9, -1002: 3})
         livechartme.note_topic_change(-1001, None)
-        self.assertEqual(topic_ids, {-1002: 3})
+        self.assertEqual(topic_ids, {-1001: None, -1002: 3})
         livechartme._release_topic_ids(topic_ids)
         livechartme.note_topic_change(-1002, None)
-        self.assertEqual(topic_ids, {-1002: 3})
+        self.assertEqual(topic_ids, {-1001: None, -1002: 3})
         self.assertNotIn(topic_ids, livechartme._ACTIVE_TOPIC_MAPS)
 
     @async_test
@@ -1468,8 +1468,37 @@ class TestResourceUse(unittest.TestCase):
             dead = await livechartme._send_text_to_group(mock.MagicMock(), -1001, "hi", None, "AIRING", topic_ids)
         self.assertFalse(dead)
         topics.delete_one.assert_awaited_once_with({"_id": -1001, "thread_id": 7})
-        self.assertEqual(topic_ids, {})
+        self.assertEqual(topic_ids, {-1001: None})
         self.assertIsNone(send.await_args_list[1].kwargs["message_thread_id"])
+
+    @async_test
+    async def test_settopic_during_topic_scan_wins(self):
+        from anibot.plugins import livechartme
+
+        class Cursor:
+            def __aiter__(self):
+                return self._gen()
+
+            async def _gen(self):
+                livechartme.note_topic_change(-1001, 9)  # admin re-binds while the scan runs
+                yield {"_id": -1001, "thread_id": 7}
+                yield {"_id": -1002, "thread_id": 4}
+
+        topics = mock.MagicMock()
+        topics.find.return_value = Cursor()
+        with mock.patch.object(livechartme, "TOPIC_GROUPS", topics):
+            topic_ids = await livechartme._load_topic_ids()
+        livechartme._release_topic_ids(topic_ids)
+        self.assertEqual(topic_ids, {-1001: 9, -1002: 4})
+
+    def test_stale_topic_keeps_binding_changed_mid_send(self):
+        from anibot.plugins import livechartme
+
+        topic_ids = {-1001: 9}  # /settopic moved it to 9 while thread 7 was failing
+        self.assertEqual(livechartme._forget_stale_topic(topic_ids, -1001, 7), 9)
+        self.assertEqual(topic_ids, {-1001: 9})
+        self.assertIsNone(livechartme._forget_stale_topic(topic_ids, -1001, 9))
+        self.assertEqual(topic_ids, {-1001: None})
 
     @async_test
     async def test_sfw_check_is_cached_and_settings_toggle_applies_at_once(self):

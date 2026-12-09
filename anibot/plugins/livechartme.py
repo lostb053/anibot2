@@ -101,25 +101,41 @@ async def _fetch_feed(url: str) -> BeautifulSoup | None:
 
 
 # Topic maps of broadcasts still running, so /settopic can update them mid-broadcast.
-_ACTIVE_TOPIC_MAPS: list[dict[int, int]] = []
+# A value of None records "cleared during this broadcast" (send to General).
+_ACTIVE_TOPIC_MAPS: list[dict[int, int | None]] = []
 
 
-async def _load_topic_ids() -> dict[int, int]:
+async def _load_topic_ids() -> dict[int, int | None]:
     """Map chat_id -> bound forum topic thread_id for every chat that set one.
 
     Loaded once per broadcast so sending to N groups costs one query, not N.
+    The map is registered before the scan, and the scan never overwrites an
+    entry, so a /settopic change made while it runs wins over the stale value.
     The caller must pass the map to `_release_topic_ids` when the broadcast ends.
     """
-    topic_ids = {
-        doc["_id"]: doc["thread_id"]
-        async for doc in TOPIC_GROUPS.find({}, {"thread_id": 1})
-        if doc.get("thread_id") is not None
-    }
+    topic_ids: dict[int, int | None] = {}
     _ACTIVE_TOPIC_MAPS.append(topic_ids)
+    try:
+        async for doc in TOPIC_GROUPS.find({}, {"thread_id": 1}):
+            if doc.get("thread_id") is not None:
+                topic_ids.setdefault(doc["_id"], doc["thread_id"])
+    except BaseException:
+        _release_topic_ids(topic_ids)
+        raise
     return topic_ids
 
 
-def _release_topic_ids(topic_ids: dict[int, int]) -> None:
+def _forget_stale_topic(topic_ids: dict[int, int | None], chat_id: int, failed_thread: int) -> int | None:
+    """Drop a dead topic from the map unless /settopic already replaced it.
+
+    Returns the thread to retry with: the replacement, or None for General.
+    """
+    if topic_ids.get(chat_id) == failed_thread:
+        topic_ids[chat_id] = None
+    return topic_ids.get(chat_id)
+
+
+def _release_topic_ids(topic_ids: dict[int, int | None]) -> None:
     """Stop tracking a finished broadcast's topic map."""
     for index, active in enumerate(_ACTIVE_TOPIC_MAPS):
         if active is topic_ids:
@@ -130,10 +146,7 @@ def _release_topic_ids(topic_ids: dict[int, int]) -> None:
 def note_topic_change(chat_id: int, thread_id: int | None) -> None:
     """Apply a /settopic change to broadcasts already running (None means cleared)."""
     for topic_ids in _ACTIVE_TOPIC_MAPS:
-        if thread_id is None:
-            topic_ids.pop(chat_id, None)
-        else:
-            topic_ids[chat_id] = thread_id
+        topic_ids[chat_id] = thread_id
 
 
 async def _ensure_seed(coll, feed: BeautifulSoup | None, with_guid: bool = True) -> bool:
@@ -205,7 +218,7 @@ async def _send_text_to_group(
     text: str,
     markup: InlineKeyboardMarkup,
     log_tag: str,
-    topic_ids: dict[int, int],
+    topic_ids: dict[int, int | None],
 ) -> bool:
     """Send one feed message to a group with FloodWait/topic retry.
 
@@ -238,8 +251,7 @@ async def _send_text_to_group(
                 # Match the thread too: the group may have re-bound /settopic since
                 # topic_ids was loaded, and that newer binding must survive.
                 await TOPIC_GROUPS.delete_one({"_id": chat_id, "thread_id": thread_id})
-                topic_ids.pop(chat_id, None)
-                thread_id = None
+                thread_id = _forget_stale_topic(topic_ids, chat_id, thread_id)
                 continue
             if _is_dead_chat_error(exc):
                 await _prune_dead_group(grps_coll, chat_id)
@@ -370,8 +382,7 @@ async def _broadcast_photo_headlines(
                                 and attempt == 0
                             ):
                                 await TOPIC_GROUPS.delete_one({"_id": chat_id, "thread_id": thread_id})
-                                topic_ids.pop(chat_id, None)
-                                thread_id = None
+                                thread_id = _forget_stale_topic(topic_ids, chat_id, thread_id)
                                 continue
                             if _is_dead_chat_error(exc):
                                 await _prune_dead_group(grps_coll, chat_id)

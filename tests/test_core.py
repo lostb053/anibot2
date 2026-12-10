@@ -3352,7 +3352,8 @@ class TestWebApp(unittest.TestCase):
         query = mock.AsyncMock(side_effect=responses)
         status, body = self.call("list", {"type": "MANGA"}, query, linked=True)
         self.assertEqual((status, body), (200, {"entries": [{"id": 1}, {"id": 2}]}))
-        self.assertEqual(query.await_args.args[1], {"userId": 77, "type": "MANGA", "status": None})
+        # No status key at all: AniList answers an explicit null status with no lists.
+        self.assertEqual(query.await_args.args[1], {"userId": 77, "type": "MANGA"})
 
     def test_list_all_merges_dedupes_and_sorts(self):
         responses = [
@@ -3363,7 +3364,9 @@ class TestWebApp(unittest.TestCase):
                 {"entries": [{"id": 2, "updatedAt": 30}]},  # same entry again, from a custom list
             ]}}},
         ]
-        status, body = self.call("list", {}, mock.AsyncMock(side_effect=responses), linked=True)
+        query = mock.AsyncMock(side_effect=responses)
+        status, body = self.call("list", {"status": None}, query, linked=True)
+        self.assertNotIn("status", query.await_args.args[1])
         self.assertEqual((status, [e["id"] for e in body["entries"]]), (200, [2, 3, 1]))
 
         responses[1] = {"data": {"MediaListCollection": {"lists": []}}}

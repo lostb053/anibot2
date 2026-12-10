@@ -438,11 +438,14 @@ async def op_list(body: dict, user_id: int, query: QueryFn, is_linked) -> dict:
     viewer = await _viewer(user_id, query, is_linked)
     if not viewer:
         raise ApiError("Link your AniList account with /auth in the bot first.", status=401)
-    variables = {
+    variables: dict[str, Any] = {
         "userId": viewer["id"],
         "type": _choice(body, "type", MEDIA_TYPES, "ANIME"),
-        "status": _choice(body, "status", LIST_STATUSES),
     }
+    # Leave `status` out for every list: AniList returns no lists at all when it is sent as null.
+    status = _choice(body, "status", LIST_STATUSES)
+    if status:
+        variables["status"] = status
     data = _data_or_raise(await query(LIST_QUERY, variables, auth=True, user=user_id))
     lists = (data.get("MediaListCollection") or {}).get("lists") or []
     entries: dict[Any, dict] = {}

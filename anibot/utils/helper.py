@@ -43,7 +43,7 @@ from .. import (
     get_session,
 )
 from ..utils.db import get_collection
-from .tg import nav_row, page_nav_row
+from .tg import flood_wait_seconds, nav_row, page_nav_row
 
 logger = logging.getLogger(__name__)
 
@@ -60,6 +60,7 @@ SFW_GROUPS = get_collection("SFW_GROUPS")
 OAUTH_STATE_TTL_SECONDS = 600
 
 _MAX_TG_TEXT_LEN = 4096
+LISTING_CHAR_BUDGET = 3800  # leaves room under Telegram's 4096-character limit
 _MAX_CALLBACK_BYTES = 64
 _GUARD_CACHE_TTL = 60.0
 
@@ -69,6 +70,27 @@ def truncate_text(text: str, limit: int = _MAX_TG_TEXT_LEN) -> str:
     if len(text) <= limit:
         return text
     return text[: max(1, limit - 3)] + "..."
+
+
+def chunk_lines(
+    lines: list[str], budget: int = LISTING_CHAR_BUDGET, sep: str = "\n"
+) -> list[str]:
+    """Join `lines` with `sep` into messages of at most `budget` characters each.
+
+    Items are never split, so one item longer than `budget` gets a message of its own.
+    """
+    chunks: list[str] = []
+    current: list[str] = []
+    size = 0
+    for line in lines:
+        if current and size + len(sep) + len(line) > budget:
+            chunks.append(sep.join(current))
+            current, size = [], 0
+        size += len(line) + (len(sep) if current else 0)
+        current.append(line)
+    if current:
+        chunks.append(sep.join(current))
+    return chunks
 
 
 async def cache_set(key: str, value: Any) -> None:
@@ -297,10 +319,6 @@ def rand_key() -> str:
     return uuid4().hex[:6]
 
 
-def _flood_wait_seconds(exc: FloodWait) -> int:
-    return int(getattr(exc, "value", getattr(exc, "x", 5))) + 1
-
-
 def _checked_cb(callback_data: str) -> str:
     """Warn if callback_data exceeds Telegram's 64-byte limit."""
     byte_len = len(callback_data.encode("utf-8"))
@@ -389,7 +407,7 @@ async def _execute_with_retry(
             return
         except FloodWait as exc:
             if attempt == 0:
-                await asyncio.sleep(_flood_wait_seconds(exc))
+                await asyncio.sleep(flood_wait_seconds(exc))
             else:
                 return
         except MessageNotModified:
@@ -958,7 +976,7 @@ async def _send_log_with_retry(coro_factory: Callable[[], Any]) -> None:
     try:
         await coro_factory()
     except FloodWait as exc:
-        await asyncio.sleep(_flood_wait_seconds(exc))
+        await asyncio.sleep(flood_wait_seconds(exc))
         await coro_factory()
 
 
@@ -1318,7 +1336,7 @@ async def _user_call(coro_factory: Callable[[], Any]):
             return await coro_factory()
         except FloodWait as exc:
             if attempt == 0:
-                await asyncio.sleep(_flood_wait_seconds(exc))
+                await asyncio.sleep(flood_wait_seconds(exc))
             else:
                 raise
         except ConnectionError:

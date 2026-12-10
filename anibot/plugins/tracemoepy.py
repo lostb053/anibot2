@@ -16,8 +16,6 @@ from pyrogram import Client
 from pyrogram.errors import (
     MessageNotModified,
     RPCError,
-    WebpageCurlFailed,
-    WebpageMediaEmpty,
 )
 from pyrogram.types import (
     CallbackQuery,
@@ -44,7 +42,7 @@ from ..utils.helper import (
     rand_key,
     take_screen_shot,
 )
-from .anilist import failed_pic, no_pic
+from ..utils.tg import URL_MEDIA_ERRORS, failed_pic, nav_row, no_pic
 
 logger = logging.getLogger(__name__)
 
@@ -247,40 +245,26 @@ def _build_trace_buttons(
             ]
         )
 
-    nav_row: list[InlineKeyboardButton] = []
-    if page_idx > 0:
-        nav_row.append(
-            InlineKeyboardButton(
-                "Back",
-                callback_data=f"tracech_{page_idx - 1}_{frame_idx}_{cache_key}_{user_id}",
-            )
-        )
-    if page_idx + 1 < total_results:
-        nav_row.append(
-            InlineKeyboardButton(
-                "Next",
-                callback_data=f"tracech_{page_idx + 1}_{frame_idx}_{cache_key}_{user_id}",
-            )
-        )
-    if nav_row:
-        rows.append(nav_row)
+    results_row = nav_row(
+        f"tracech_{page_idx - 1}_{frame_idx}_{cache_key}_{user_id}" if page_idx > 0 else None,
+        f"tracech_{page_idx + 1}_{frame_idx}_{cache_key}_{user_id}"
+        if page_idx + 1 < total_results
+        else None,
+        prev_label="Back",
+    )
+    if results_row:
+        rows.append(results_row)
 
     if total_frames > 1:
-        frame_row: list[InlineKeyboardButton] = []
-        if frame_idx > 0:
-            frame_row.append(
-                InlineKeyboardButton(
-                    "Prev Frame",
-                    callback_data=f"tracech_0_{frame_idx - 1}_{cache_key}_{user_id}",
-                )
-            )
-        if frame_idx + 1 < total_frames:
-            frame_row.append(
-                InlineKeyboardButton(
-                    "Next Frame",
-                    callback_data=f"tracech_0_{frame_idx + 1}_{cache_key}_{user_id}",
-                )
-            )
+        # Switching frame starts again from that frame's first result (page 0).
+        frame_row = nav_row(
+            f"tracech_0_{frame_idx - 1}_{cache_key}_{user_id}" if frame_idx > 0 else None,
+            f"tracech_0_{frame_idx + 1}_{cache_key}_{user_id}"
+            if frame_idx + 1 < total_frames
+            else None,
+            prev_label="Prev Frame",
+            next_label="Next Frame",
+        )
         if frame_row:
             rows.append(frame_row)
     return InlineKeyboardMarkup(rows)
@@ -329,7 +313,7 @@ async def _send_trace_result(
     elif preview_url:
         try:
             await message.reply_video(preview_url, caption=caption, reply_markup=markup)
-        except (WebpageMediaEmpty, WebpageCurlFailed):
+        except URL_MEDIA_ERRORS:
             # Telegram could not fetch trace.moe's preview clip; show a placeholder image instead.
             await message.reply_photo(failed_pic, caption=caption, reply_markup=markup)
     else:
@@ -500,7 +484,7 @@ async def tracemoe_btn(client: Client, cq: CallbackQuery):
 
     try:
         await cq.edit_message_media(media_item, reply_markup=markup)
-    except (WebpageMediaEmpty, WebpageCurlFailed):
+    except URL_MEDIA_ERRORS:
         with suppress(MessageNotModified):
             await cq.edit_message_media(
                 InputMediaPhoto(failed_pic, caption=caption),

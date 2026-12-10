@@ -34,6 +34,7 @@
   .btn { background: var(--accent); color: var(--accent-text); border-radius: 10px;
     padding: 10px 14px; font-weight: 600; }
   .btn.ghost { background: var(--bg2); color: var(--text); }
+  .btn.danger { background: var(--danger); color: #fff; }
   .btn:disabled { opacity: .5; }
   .seg { display: flex; background: var(--bg2); border-radius: 10px; padding: 3px; gap: 3px; }
   .seg button { flex: 1; padding: 7px 4px; border-radius: 8px; color: var(--hint); font-size: 14px; }
@@ -75,6 +76,12 @@
   .stepper { display: flex; align-items: center; gap: 8px; }
   .stepper button { width: 36px; height: 36px; border-radius: 10px; background: var(--bg); font-size: 18px; }
   .stepper span { min-width: 64px; text-align: center; font-variant-numeric: tabular-nums; }
+  /* Tap the episode/chapter count to type it instead of stepping. */
+  .stepper .num { min-width: 64px; text-align: center; font-variant-numeric: tabular-nums;
+    padding: 2px 0; border-bottom: 1px dashed var(--hint); }
+  .stepper input { width: 72px; height: 36px; padding: 0 6px; text-align: center; background: var(--bg);
+    font-variant-numeric: tabular-nums; -moz-appearance: textfield; }
+  .stepper input::-webkit-inner-spin-button, .stepper input::-webkit-outer-spin-button { -webkit-appearance: none; margin: 0; }
   .desc { white-space: pre-line; color: var(--text); }
   .desc.clamp { display: -webkit-box; -webkit-line-clamp: 5; -webkit-box-orient: vertical; overflow: hidden; }
   .mini { width: 92px; flex: none; text-align: left; }
@@ -107,6 +114,19 @@
   .switch-row { display: flex; gap: 12px; align-items: flex-start; cursor: pointer; }
   .switch-row input { width: 22px; height: 22px; flex: none; margin: 1px 0 0; accent-color: var(--accent); padding: 0; }
   .badge.adult { left: 6px; right: auto; background: var(--danger); }
+  .profile-card { position: relative; display: block; width: 100%; padding: 0; border-radius: 14px;
+    overflow: hidden; background: var(--bg2); box-shadow: 0 8px 24px rgba(0,0,0,.28); }
+  .profile-card img { display: block; width: 100%; height: auto; opacity: 0; transition: opacity .35s ease; }
+  .profile-card.loading { aspect-ratio: 2/1; }
+  .profile-card.loading::after { content: ""; position: absolute; inset: 0;
+    background: linear-gradient(100deg, transparent 20%, rgba(255,255,255,.07) 50%, transparent 80%);
+    background-size: 200% 100%; animation: shimmer 1.2s linear infinite; }
+  .profile-card.ready img { opacity: 1; }
+  .profile-card .open { position: absolute; right: 8px; bottom: 8px; background: rgba(0,0,0,.6); color: #fff;
+    font-size: 11px; font-weight: 600; padding: 3px 8px; border-radius: 999px; opacity: 0; transition: opacity .35s ease; }
+  .profile-card.ready .open { opacity: 1; }
+  @keyframes shimmer { from { background-position: 200% 0; } to { background-position: -200% 0; } }
+  @media (prefers-reduced-motion: reduce) { .profile-card.loading::after { animation: none; } }
   .filter-count { background: var(--accent); color: var(--accent-text); border-radius: 999px;
     font-size: 11px; padding: 1px 6px; margin-left: 4px; }
 </style>
@@ -165,6 +185,13 @@ function toast(msg) {
   setTimeout(() => el.remove(), 2400);
 }
 const spinner = () => h("div", { class: "spinner" });
+// Telegram's own confirm dialog when the client has it (Bot API 6.2+), else the browser's.
+function confirmAsk(msg) {
+  if (tg && tg.showConfirm && tg.isVersionAtLeast && tg.isVersionAtLeast("6.2")) {
+    return new Promise((resolve) => tg.showConfirm(msg, (ok) => resolve(!!ok)));
+  }
+  return Promise.resolve(window.confirm(msg));
+}
 
 async function api(op, body) {
   const res = await fetch("/app/api/" + op, {
@@ -191,7 +218,7 @@ const state = {
   searchSeq: 0,           // latest search request; older responses are dropped
   taxonomyGen: 0,         // bumped when the adult setting changes
   settingsLoaded: false,
-  list: { type: "ANIME", status: "CURRENT" },
+  list: { type: "ANIME", status: "" },  // "" = every status
 };
 
 function setBack() {
@@ -501,7 +528,8 @@ function listEditor(m) {
     const entry = m.mediaListEntry || {};
     const cap = progressCap(m, entry.progress);
     const draft = { status: entry.status || "", progress: entry.progress || 0, score: entry.score || 0 };
-    const progressText = h("span");
+    const progressLimit = cap.limit ?? 1e5;
+    const progressText = h("button", { class: "num", "aria-label": "Type a number", onclick: () => editProgress() });
     const scoreText = h("span");
     const paint = () => {
       progressText.textContent = cap.label(draft.progress);
@@ -513,31 +541,80 @@ function listEditor(m) {
       if (key === "progress" && !draft.status) draft.status = "CURRENT";
       statusSel.value = draft.status; paint();
     };
+    // Swap the count for a number field; Enter or leaving the field saves it, Escape cancels.
+    const editProgress = () => {
+      haptic();
+      const input = h("input", { type: "number", inputmode: "numeric", min: 0, max: progressLimit, value: draft.progress,
+        "aria-label": m.type === "MANGA" ? "Chapters read" : "Episodes watched" });
+      let done = false;
+      const finish = (commit) => {
+        if (done) return;
+        done = true;
+        // valueAsNumber, not parseInt: number fields accept "1e2", which parseInt reads as 1.
+        const typed = Math.trunc(input.valueAsNumber);
+        if (commit && Number.isFinite(typed)) {
+          const value = Math.min(progressLimit, Math.max(0, typed));
+          if (value !== typed) toast(typed < 0 ? "Can't go below 0" : `Max is ${value}`);
+          draft.progress = value;
+          if (!draft.status && value > 0) { draft.status = "CURRENT"; statusSel.value = draft.status; }
+        }
+        input.replaceWith(progressText);
+        paint();
+      };
+      input.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") { e.preventDefault(); finish(true); }
+        else if (e.key === "Escape") finish(false);
+      });
+      input.addEventListener("blur", () => finish(true));
+      progressText.replaceWith(input);
+      input.focus();
+      input.select();
+    };
     const statusSel = h("select", { onchange: (e) => (draft.status = e.target.value) },
       h("option", { value: "" }, "Not in list"),
       ["CURRENT", "PLANNING", "COMPLETED", "PAUSED", "DROPPED", "REPEATING"].map((s) =>
         h("option", { value: s, selected: draft.status === s }, s === "CURRENT" ? (m.type === "MANGA" ? "Reading" : "Watching") : pretty(s))));
     const save = h("button", { class: "btn", style: "width:100%;margin-top:12px", onclick: async () => {
       if (!draft.status) { toast("Pick a status first"); return; }
-      save.disabled = true;
+      save.disabled = true; if (remove) remove.disabled = true;
       try {
         const body = { mediaId: m.id, status: draft.status, progress: draft.progress, score: draft.score };
         m.mediaListEntry = (await api("save", body)).entry;
         haptic("medium"); toast("Saved to AniList");
+        if (!entry.id) { box.replaceWith(listEditor(m)); return; }  // now in the list: show Delete
       } catch (err) { toast(err.message); }
-      save.disabled = false;
+      save.disabled = false; if (remove) remove.disabled = false;
     } }, entry.status ? "Update" : "Add to list");
+    const remove = entry.id && h("button", { class: "btn danger", style: "width:100%;margin-top:8px", onclick: async () => {
+      haptic();
+      // Telegram popups take at most 256 characters, so long titles are shortened.
+      const name = title(m.title);
+      const shown = name.length > 180 ? name.slice(0, 179) + "…" : name;
+      remove.disabled = true; save.disabled = true;
+      try {
+        if (!(await confirmAsk(`Delete ${shown} from your AniList list?`))) {
+          remove.disabled = false; save.disabled = false;
+          return;
+        }
+        await api("delete", { entryId: entry.id });
+        m.mediaListEntry = null;
+        haptic("medium"); toast("Deleted from your list");
+        box.replaceWith(listEditor(m));
+        return;
+      } catch (err) { toast(err.message); }
+      remove.disabled = false; save.disabled = false;
+    } }, "Delete from list");
     paint();
     box.replaceChildren(
       h("div", { class: "field", style: "margin-top:0" }, h("label", {}, "Status"), statusSel),
       h("div", { class: "row field" },
         h("div", { class: "grow" }, h("label", { class: "hint" }, m.type === "MANGA" ? "Chapters" : "Episodes"),
-          h("div", { class: "stepper" }, h("button", { onclick: step("progress", -1, cap.limit ?? 1e5) }, "−"), progressText,
-            h("button", { onclick: step("progress", 1, cap.limit ?? 1e5) }, "+"))),
+          h("div", { class: "stepper" }, h("button", { onclick: step("progress", -1, progressLimit) }, "−"), progressText,
+            h("button", { onclick: step("progress", 1, progressLimit) }, "+"))),
         h("div", { class: "grow" }, h("label", { class: "hint" }, "Score"),
           h("div", { class: "stepper" }, h("button", { onclick: step("score", -0.5, 10) }, "−"), scoreText,
             h("button", { onclick: step("score", 0.5, 10) }, "+")))),
-      save);
+      save, ...(remove ? [remove] : []));
   });
   return box;
 }
@@ -615,10 +692,30 @@ function renderSchedule(view) {
 }
 
 // ---------- My list ----------
+let profileCardStamp = 0;  // one cache-buster per app open, so tab switches reuse the image
+function profileHeader(viewer) {
+  return h("div", { class: "row" }, viewer.avatar && h("img", { src: viewer.avatar.large, style: "width:36px;height:36px;border-radius:50%", alt: "" }),
+    h("div", { class: "grow title", style: "font-size:17px" }, viewer.name));
+}
+function profileCard(viewer) {
+  // The same AniList profile card /flex and /me send (banner, avatar and stats), from img.anili.st.
+  if (!viewer.id) return profileHeader(viewer);
+  profileCardStamp = profileCardStamp || Date.now();
+  const site = viewer.siteUrl || `https://anilist.co/user/${encodeURIComponent(viewer.name)}`;
+  const card = h("button", { class: "profile-card loading", "aria-label": `${viewer.name} on AniList`,
+    onclick: () => { haptic(); openLink(site); } });
+  const img = h("img", { src: `https://img.anili.st/user/${encodeURIComponent(viewer.id)}?a=${profileCardStamp}`, alt: `${viewer.name}'s AniList profile`,
+    onload: () => { card.classList.remove("loading"); card.classList.add("ready"); },
+    onerror: () => card.replaceWith(profileHeader(viewer)) });
+  card.append(img, h("span", { class: "open" }, "AniList ↗"));
+  return card;
+}
 function renderList(view) {
   const L = state.list;
   const body = h("div");
   const page = h("div", { class: "page" });
+  const statuses = ["CURRENT", "PLANNING", "COMPLETED", "PAUSED", "DROPPED", "REPEATING"];
+  const name = (s) => s === "CURRENT" ? (L.type === "MANGA" ? "Reading" : "Watching") : pretty(s);
   view.append(page);
   page.append(spinner());
   ensureViewer().then((viewer) => {
@@ -628,22 +725,19 @@ function renderList(view) {
         h("span", { class: "hint" }, "Send /auth to the bot, then reopen this page.")));
       return;
     }
-    const statuses = ["CURRENT", "PLANNING", "COMPLETED", "PAUSED", "DROPPED", "REPEATING"];
-    const name = (s) => s === "CURRENT" ? (L.type === "MANGA" ? "Reading" : "Watching") : pretty(s);
     page.append(
-      h("div", { class: "row" }, viewer.avatar && h("img", { src: viewer.avatar.large, style: "width:36px;height:36px;border-radius:50%", alt: "" }),
-        h("div", { class: "grow title", style: "font-size:17px" }, viewer.name)),
-      h("div", { class: "seg", style: "margin-top:12px" }, ["ANIME", "MANGA"].map((t) =>
+      profileCard(viewer),
+      h("div", { class: "seg", style: "margin-top:14px" }, ["ANIME", "MANGA"].map((t) =>
         h("button", { class: L.type === t ? "on" : "", onclick: () => { L.type = t; render(); } }, pretty(t)))),
-      h("div", { class: "scroll-x", style: "margin-top:10px" }, statuses.map((s) =>
-        h("button", { class: "chip" + (L.status === s ? " inc" : ""), onclick: () => { haptic(); L.status = s; render(); } }, name(s)))),
+      h("div", { class: "scroll-x", style: "margin-top:10px" }, ["", ...statuses].map((s) =>
+        h("button", { class: "chip" + (L.status === s ? " inc" : ""), onclick: () => { haptic(); L.status = s; render(); } }, s ? name(s) : "All"))),
       body);
     load();
   });
   async function load() {
     body.replaceChildren(spinner());
     try {
-      const { entries } = await api("list", { type: L.type, status: L.status });
+      const { entries } = await api("list", { type: L.type, status: L.status || null });
       body.replaceChildren();
       if (!entries.length) { body.append(h("div", { class: "empty" }, "Nothing here yet.")); return; }
       for (const e of entries) {
@@ -651,9 +745,11 @@ function renderList(view) {
         const cap = progressCap(m, e.progress);
         const total = cap.total;
         const prog = h("span", { class: "hint" });
-        const paint = () => (prog.textContent = cap.label(e.progress || 0) + (e.score ? ` · ★ ${e.score}` : ""));
+        // In the All view each row also says which list it's in.
+        const paint = () => (prog.textContent = (L.status ? "" : name(e.status) + " · ") +
+          cap.label(e.progress || 0) + (e.score ? ` · ★ ${e.score}` : ""));
         paint();
-        const plus = (L.status === "CURRENT" || L.status === "REPEATING") && h("button", { class: "btn ghost", onclick: async (ev) => {
+        const plus = (e.status === "CURRENT" || e.status === "REPEATING") && h("button", { class: "btn ghost", onclick: async (ev) => {
           ev.stopPropagation(); haptic();
           const next = (e.progress || 0) + 1;
           if (cap.limit != null && next > cap.limit) { toast(cap.total ? "Already finished" : "No newer episode has aired yet"); return; }
@@ -664,7 +760,8 @@ function renderList(view) {
             const saved = (await api("save", body)).entry;
             Object.assign(e, saved); paint();
             if (saved.status === "COMPLETED") toast("Completed 🎉");
-            if (saved.status && saved.status !== L.status) { row.remove(); return; }
+            if (L.status && saved.status && saved.status !== L.status) { row.remove(); return; }
+            if (saved.status === "COMPLETED") { plus.remove(); return; }
           } catch (err) { toast(err.message); }
           plus.disabled = false;
         } }, "+1");

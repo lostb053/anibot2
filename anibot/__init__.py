@@ -70,6 +70,18 @@ BOT_NAME = (
     if _raw_bot_name and not _raw_bot_name.startswith("@")
     else _raw_bot_name
 )
+
+
+def _normalize_chat_handle(raw: str, default: str) -> str:
+    """Turn a chat username into an @handle; keep links (https://t.me/...) as given."""
+    value = raw.strip() or default
+    if value.startswith(("@", "http://", "https://")):
+        return value
+    return f"@{value}"
+
+
+# Public chat users are pointed to by /feedback and the spam-ban notice.
+SUPPORT_CHAT = _normalize_chat_handle(os.environ.get("SUPPORT_CHAT", ""), "@fools_club")
 DB_URL = _require_env("DATABASE_URL")
 ANILIST_CLIENT = os.environ.get("ANILIST_CLIENT", "").strip()
 ANILIST_SECRET = os.environ.get("ANILIST_SECRET", "").strip()
@@ -138,64 +150,85 @@ anibot = HanabiClient(
     plugins=plugins,
 )
 
-has_user: bool = False
-user: Client | None = None
-_user_session = os.environ.get("USER_SESSION", "").strip()
-if _user_session:
-    has_user = True
-    user = Client(
+# The optional user account (preview cache). __main__ picks the session at startup:
+# the one saved by /generatesession wins, then USER_SESSION from .env. It is set on
+# `anibot.user_client`, so read it from there rather than importing a copy.
+ENV_USER_SESSION = os.environ.get("USER_SESSION", "").strip()
+
+
+def build_user_client(session_string: str) -> Client:
+    """Create the in-memory user client for a Pyrogram session string."""
+    return Client(
         "user",
-        session_string=_user_session,
+        session_string=session_string,
         api_id=API_ID,
         api_hash=API_HASH,
         in_memory=True,
     )
-    anibot.user_client = user
 
-HELP_DICT["Misc"] = """**Group & Utility Commands**
+HELP_DICT["Search"] = """**Search AniList**
 
-/settings - Toggle 18+ results, feed alerts, and UI style in this group.
-/settopic - Bind feed alerts to this forum topic (`/settopic clear` to reset).
-/disable `<cmd...>` - Disable one or more commands in this group.
-/enable `<cmd...>` - Re-enable disabled commands in this group.
-/disabled - Show all disabled commands in this group.
-"""
-
-HELP_DICT["Additional"] = """**Extra Tools**
-
-/app - Open the AniList app: search with genre/tag filters, schedule, and your list.
-/reverse - Find anime episode from a screenshot, GIF, or video (reply to media).
-/sauce - Find artwork/manga source via SauceNAO (reply to an image).
-/schedule - View airing anime by weekday.
-/watch `<anime>` - Get watch order for a series.
-/fillers `<anime>` - List canon and filler episodes.
-/quote - Get a random anime quote.
-"""
-
-HELP_DICT["Anilist"] = """**AniList Search Commands**
-
-/anime `<name or id>` - Detailed anime info with prequel/sequel buttons.
-/anilist `<name>` - Browse multiple anime matches for a query.
-/manga `<name>` - Search manga info.
-/character `<name>` - Search character info.
-/staff `<name or id>` - Search staff, voice actors, credits, and roles.
-/archive `[season] [year]` - Browse anime by season (e.g. `/archive spring 2020`).
-/airing `<name>` - Check next episode airing countdown.
-/top `<genre or tag>` - Top anime by genre/tag (`/getgenres`, `/gettags`).
-/user `<username>` - View an AniList user profile.
-/browse - View trending, upcoming, or currently airing anime.
+/anime `<name or id>` - Anime info, with prequel and sequel buttons.
+/anilist `<name>` - Pick from several anime matches.
+/manga `<name>` - Manga info.
+/character `<name>` - Character info.
+/staff `<name or id>` - Staff and voice actors, with credits and roles.
+/studio `<name>` - A studio and its anime.
+/user `<username>` - Someone's AniList profile.
+/airing `<name>` - Time until the next episode.
+/browse - Trending, upcoming, and airing now.
+/archive `[season] [year]` - Anime by season, e.g. `/archive spring 2020`.
+/top `<genre or tag>` - Top anime for a genre or tag.
+/getgenres, /gettags - List the genres and tags /top accepts.
 /birthdays - Characters whose birthday is today.
 """
 
-HELP_DICT["Oauth"] = """**AniList Account Commands**
+HELP_DICT["Tools"] = """**Other tools**
 
-/auth - Link your AniList account.
-/logout - Unlink your AniList account.
-/progress `<anime|manga> <id> <num>` - Update episodes watched or chapters read.
+/app - Open the AniList app: filtered search, schedule, and your list.
+/schedule - What airs on each weekday.
+/watch `<anime>` - Watch order for a series.
+/fillers `<anime>` - Canon and filler episodes.
+/reverse - Reply to a screenshot, GIF, or video to find the anime and episode.
+/sauce - Reply to an image to find the artwork's source.
+/quote - A random anime quote.
+"""
+
+HELP_DICT["Account"] = """**Your AniList account**
+
+/auth - Link your AniList account (in my PM).
+/logout - Unlink it.
+/flex - Your AniList stats card.
+/me or /activity - Your recent activity.
+/favourites - Your favourites.
+/progress `<anime|manga> <id> <number>` - Set episodes watched or chapters read.
 /score `<anime|manga> <id> <0-10>` - Set your score (0 clears it).
-/flex - Show your AniList stats card.
-/me or /activity - Show your recent AniList activity.
-/favourites - View your AniList favourites.
 
-Linking your account also adds Favourite, List Status, Progress, and Score buttons to search results.
+Once linked, search results get Favourite, List, Progress, and Score buttons.
+"""
+
+HELP_DICT["Groups"] = """**Group settings** (admins)
+
+/settings - 18+ results, feed alerts, and card style for this group.
+/settopic - Send feed alerts to this forum topic (`/settopic clear` resets).
+/disable `<cmd...>` - Turn commands off here.
+/enable `<cmd...>` - Turn them back on.
+/disabled - List the commands turned off here.
+
+Post as a channel or anonymously? See Connect.
+"""
+
+HELP_DICT["Connect"] = """**Connect a channel or group**
+
+When you post as a channel, or as an anonymous group admin, Telegram hides \
+who you are. Connecting that chat tells me it is you, so posts sent as it \
+use your AniList login, its buttons work for you, and it can open /settings.
+
+/connect - Send in a group you own (not as anonymous) to connect it.
+/connect `<id> [<id>...]` - Connect channels or groups by ID, e.g. from my PM.
+/connected - List the chats you have connected.
+/disconnect `[id]` - Remove a connection. With no ID, the current chat.
+
+IDs look like `-1001234567890`. You must own the chat and I must be an admin there. \
+Each chat links to one person; you can connect as many as you like.
 """

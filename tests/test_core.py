@@ -15,6 +15,7 @@ import functools
 import importlib
 import importlib.util
 import inspect
+import io
 import json
 import os
 import re
@@ -352,6 +353,16 @@ class TestCoreRuntimeConfig(unittest.TestCase):
             anibot._parse_owner_ids("0")
         with self.assertRaises(RuntimeError):
             anibot._parse_owner_ids("   ")
+
+    def test_support_chat_handle_defaults_and_normalizes(self):
+        import anibot
+
+        norm = anibot._normalize_chat_handle
+        self.assertEqual(norm("", "@fools_club"), "@fools_club")
+        self.assertEqual(norm("   ", "@fools_club"), "@fools_club")
+        self.assertEqual(norm("my_support", "@fools_club"), "@my_support")
+        self.assertEqual(norm(" @my_support ", "@fools_club"), "@my_support")
+        self.assertEqual(norm("https://t.me/+abc", "@fools_club"), "https://t.me/+abc")
 
     def _reload_anibot(self, **env):
         import anibot
@@ -920,6 +931,27 @@ class TestOAuthCodeExchange(unittest.TestCase):
         self.assertIsNone(report.kwargs["msg"])
 
     @async_test
+    async def test_git_token_errors_stay_redacted(self):
+        from pyrogram.enums import ChatType
+
+        from anibot.utils import helper
+
+        async def git_cmd(client, message):
+            raise RuntimeError("boom")
+
+        self.message.text = "/git token ghp_example"
+        self.message.caption = None
+        self.message.chat.type = ChatType.PRIVATE
+        with mock.patch.object(helper, "is_user_ignored", mock.AsyncMock(return_value=False)), \
+                mock.patch.object(helper, "_record_spam_and_check_ban", mock.AsyncMock(return_value=None)), \
+                mock.patch.object(helper, "clog", mock.AsyncMock()) as clog:
+            await helper.control_user(git_cmd)(None, self.message)
+        report = clog.await_args
+        self.assertIn("/git [redacted]", report.args[1])
+        self.assertNotIn("ghp_example", repr(report))
+        self.assertIsNone(report.kwargs["msg"])
+
+    @async_test
     async def test_manual_code_rejects_callback_code_of_another_user(self):
         self.message.text = "/code abc"
         self.message.caption = None
@@ -941,10 +973,10 @@ class TestOAuthCodeExchange(unittest.TestCase):
     def test_cover_urls_not_queued_without_user_session(self):
         url = "https://img.anili.st/media/1"
         self.anilist.PIC_LS.clear()
-        with mock.patch.object(self.anilist, "has_user", False):
+        with mock.patch.object(self.anilist.anibot, "user_client", None):
             self.anilist._track_pic_url(url)
         self.assertEqual(self.anilist.PIC_LS, [])
-        with mock.patch.object(self.anilist, "has_user", True):
+        with mock.patch.object(self.anilist.anibot, "user_client", object()):
             self.anilist._track_pic_url(url)
             self.anilist._track_pic_url(url)
         self.assertEqual(self.anilist.PIC_LS, [url])
@@ -1049,6 +1081,20 @@ class TestNewAniListFeatures(unittest.TestCase):
 
     def _query(self, payload):
         return _patch_dp("_query_anilist", mock.AsyncMock(return_value=payload))
+
+    @async_test
+    async def test_callbacks_act_as_the_checked_clicker_for_chat_ids(self):
+        anilist = self.anilist
+        lookup = mock.AsyncMock(return_value=999)
+        with mock.patch.object(anilist, "get_user_from_channel", lookup):
+            # In a callback the clicker was already checked, so no second lookup.
+            for chat_id in (-1001234567890, -4567, "-4567"):
+                self.assertEqual(await anilist._resolve_auth_user(chat_id, 4242), 4242)
+            lookup.assert_not_awaited()
+            self.assertEqual(await anilist._resolve_auth_user(77, 4242), 77)
+            # Commands have no clicker and still resolve the link.
+            self.assertEqual(await anilist._resolve_auth_user(-4567), 999)
+            lookup.assert_awaited_once_with("-4567")
 
     @async_test
     async def test_mutation_refresh_uses_current_chat_policy(self):
@@ -1298,7 +1344,7 @@ class TestTraceMoeFrames(unittest.TestCase):
                 cq = SimpleNamespace(
                     data="tracech_0_0_key_42",
                     message=SimpleNamespace(chat=SimpleNamespace(id=chat_id)),
-                    edit_message_media=mock.AsyncMock(side_effect=[tm.WebpageCurlFailed(), None]),
+                    edit_message_media=mock.AsyncMock(side_effect=[sys.modules["pyrogram.errors"].WebpageCurlFailed(), None]),
                     answer=mock.AsyncMock(),
                 )
                 group = {"_id": chat_id} if filtered else None
@@ -1527,7 +1573,7 @@ class TestResourceUse(unittest.TestCase):
                 mock.patch.object(anilist, "_SETTINGS_TOGGLE_COLLECTIONS", toggles), \
                 mock.patch.object(anilist, "_require_callback_admin", mock.AsyncMock(return_value=True)), \
                 mock.patch.object(anilist, "_build_settings_keyboard", mock.AsyncMock()), \
-                mock.patch.object(anilist, "_edit_markup_safe", mock.AsyncMock()):
+                mock.patch.object(anilist, "edit_markup_safe", mock.AsyncMock()):
             self.assertFalse(await helper.is_sfw_chat(chat_id))
             self.assertFalse(await helper.is_sfw_chat(str(chat_id)))
             self.assertEqual(sfw.find_one.await_count, 1)
@@ -1784,7 +1830,7 @@ class TestHandlerShortcuts(unittest.TestCase):
         message = SimpleNamespace(
             text="/userHanabiBot", caption=None, command=["user"], reply_text=mock.AsyncMock()
         )
-        with mock.patch.object(anilist, "_reply_ephemeral", mock.AsyncMock()) as usage, \
+        with mock.patch.object(anilist, "reply_temp", mock.AsyncMock()) as usage, \
                 mock.patch.object(anilist, "resolve_users", mock.AsyncMock()) as resolve:
             _drive(anilist.flex_cmd.__wrapped__(None, message))
         usage.assert_awaited_once()
@@ -1803,6 +1849,47 @@ class TestHandlerShortcuts(unittest.TestCase):
             if "is_cmd_disabled(" in path.read_text(encoding="utf-8")
         ]
         self.assertEqual(offenders, [])
+
+
+class TestTelegramHelpers(unittest.TestCase):
+    """Shared send/edit wrappers and keyboard rows in `anibot.utils.tg`."""
+
+    def setUp(self):
+        from anibot.utils import tg
+
+        self.tg = tg
+
+    def test_nav_row_skips_missing_sides_and_keeps_order(self):
+        self.assertEqual(self.tg.nav_row(None, None), [])
+        row = self.tg.nav_row("p", "n", prev_label="Back")
+        self.assertEqual([(b.text, b.callback_data) for b in row], [("Back", "p"), ("Next", "n")])
+        self.assertEqual([b.text for b in self.tg.nav_row(None, "n")], ["Next"])
+
+    def test_tab_label_marks_only_the_active_tab(self):
+        self.assertEqual(self.tg.tab_label("Media", True), "• Media •")
+        self.assertEqual(self.tg.tab_label("Media", False), "Media")
+
+    def test_edit_text_safe_ignores_unchanged_message(self):
+        cq = SimpleNamespace(edit_message_text=mock.AsyncMock(side_effect=self.tg.MessageNotModified()))
+        _drive(self.tg.edit_text_safe(cq, "same", reply_markup=[]))
+        cq.edit_message_text.assert_awaited_once_with("same", reply_markup=None)
+
+    def test_reply_temp_deletes_its_reply(self):
+        sent = SimpleNamespace(delete=mock.AsyncMock())
+        message = SimpleNamespace(reply_text=mock.AsyncMock(return_value=sent))
+        with mock.patch.object(self.tg.asyncio, "sleep", mock.AsyncMock()) as sleep:
+            _drive(self.tg.reply_temp(message, "bye", delay=3))
+        sleep.assert_awaited_once_with(3)
+        sent.delete.assert_awaited_once()
+
+    def test_send_photo_or_fallback_reports_the_placeholder(self):
+        client = SimpleNamespace(send_photo=mock.AsyncMock())
+        self.assertFalse(_drive(self.tg.send_photo_or_fallback(client, 1, "ok.jpg", caption="c")))
+        client.send_photo = mock.AsyncMock(side_effect=[self.tg.WebpageCurlFailed(), None])
+        self.assertTrue(_drive(self.tg.send_photo_or_fallback(client, 1, "bad.jpg", caption="c")))
+        client.send_photo.assert_awaited_with(1, self.tg.failed_pic, caption="c")
+        client.send_photo = mock.AsyncMock(side_effect=[self.tg.MediaEmpty(), None])
+        self.assertTrue(_drive(self.tg.send_photo_or_fallback(client, 1, "empty.jpg")))
 
 
 class TestSauceNaoFormatting(unittest.TestCase):
@@ -1870,6 +1957,28 @@ class TestSauceNaoFormatting(unittest.TestCase):
 # anibot/utils/data_parser.py (pure helpers)
 # ---------------------------------------------------------------------------
 
+
+    def test_paging_a_photo_card_always_replaces_the_picture(self):
+        # Result 1 has no thumbnail; result 0's picture must not stay above its caption.
+        from anibot.plugins import saucenao
+
+        for side_effect, expected in ((None, ["failed"]), ([saucenao.URL_MEDIA_ERRORS[2](), None], ["thumb", "failed"])):
+            index = 1 if side_effect is None else 0
+            cq = SimpleNamespace(
+                data=f"sauce_{index}_abc_42",
+                message=SimpleNamespace(photo=object()),
+                edit_message_media=mock.AsyncMock(side_effect=side_effect),
+                edit_message_caption=mock.AsyncMock(),
+                answer=mock.AsyncMock(),
+            )
+            with self.subTest(index=index), \
+                    mock.patch.dict(saucenao.SAUCE_CACHE, {"abc": self.PAYLOAD}):
+                _drive(saucenao.sauce_cb.__wrapped__(None, cq))
+                sent = [call.args[0].media for call in cq.edit_message_media.await_args_list]
+                self.assertEqual(
+                    ["failed" if url == saucenao.failed_pic else "thumb" for url in sent], expected
+                )
+                cq.edit_message_caption.assert_not_awaited()
 
 class TestDataParserHelpers(unittest.TestCase):
     def setUp(self):
@@ -1958,9 +2067,11 @@ class TestDataParserHelpers(unittest.TestCase):
         self.assertEqual(compact, "[JP]**Rom** (`ネイティブ`)")
 
     def test_page_nav_row(self):
-        self.assertEqual(self.dp._build_page_nav_row(1, False, "p", "n"), [])
-        self.assertEqual([b.text for b in self.dp._build_page_nav_row(1, True, "p", "n")], ["Next"])
-        self.assertEqual([b.text for b in self.dp._build_page_nav_row(3, True, "p", "n")], ["Prev", "Next"])
+        from anibot.utils.tg import page_nav_row
+
+        self.assertEqual(page_nav_row(1, False, "p", "n"), [])
+        self.assertEqual([b.text for b in page_nav_row(1, True, "p", "n")], ["Next"])
+        self.assertEqual([b.text for b in page_nav_row(3, True, "p", "n")], ["Prev", "Next"])
 
     def test_small_formatters(self):
         self.assertEqual(self.dp._format_fuzzy_date({"year": 1990, "month": 5, "day": None}), "1990-5")
@@ -2210,6 +2321,141 @@ def _rpc_line(parsed_root) -> bytes:
     return json.dumps(outer).encode("utf-8")
 
 
+class TestFavouritesCoverage(unittest.TestCase):
+    """Favourite state on character, studio and staff cards, and staff/studio lists."""
+
+    def setUp(self):
+        from anibot.utils import data_parser
+
+        self.dp = data_parser
+
+    @async_test
+    async def test_favourites_list_names_staff_and_studios(self):
+        for req, field, node, heading, name in (
+            ("STAFF", "staff", {"name": {"full": "Kana Hanazawa"}}, "Favourite Staff", "Kana Hanazawa"),
+            ("STUDIO", "studios", {"name": "ufotable"}, "Favourite Studios", "ufotable"),
+            ("CHAR", "characters", {"name": {"full": "Nezuko"}}, "Favourite Characters", "Nezuko"),
+            ("ANIME", "anime", {"title": {"romaji": "Mushishi"}}, "Favourite Anime", "Mushishi"),
+        ):
+            with self.subTest(req=req):
+                node = {**node, "siteUrl": "https://anilist.co/x/1"}
+                payload = {"data": {"User": {"favourites": {field: {
+                    "edges": [{"node": node}], "pageInfo": {"hasNextPage": False},
+                }}}}}
+                with _patch_dp("_query_anilist", mock.AsyncMock(return_value=payload)) as query:
+                    _, text, _ = await self.dp.get_user_favourites(7, 42, req, 1, "no")
+                self.assertTrue(text.startswith(heading))
+                self.assertIn(f"[{name}](https://anilist.co/x/1)", text)
+                self.assertIn(f"{field} (page", query.await_args.args[0])
+
+    @async_test
+    async def test_toggle_favourites_uses_the_staff_mutation(self):
+        ok = {"data": {"ToggleFavourite": {}}}
+        with _patch_dp("_query_anilist", mock.AsyncMock(return_value=ok)) as query:
+            self.assertEqual(await self.dp.toggle_favourites(5, "STAFF", 42), "ok")
+        self.assertIn("staffId", query.await_args.args[0])
+
+    @async_test
+    async def test_staff_card_runs_as_the_user_and_marks_favourites(self):
+        staff = {"id": 95, "name": {"full": "Kenjiro Tsuda"}, "isFavourite": True}
+        payload = {"data": {"Page": {"staff": [staff], "pageInfo": {}}}}
+        with _patch_dp("_query_anilist", mock.AsyncMock(return_value=payload)) as query:
+            data = await self.dp.get_staff("Kenjiro Tsuda", page=1, auth=True, user=42)
+        self.assertEqual(query.await_args.kwargs, {"auth": True, "user": 42})
+        self.assertTrue(data["is_fav"])
+        self.assertIn(self.dp.catalog.FAV_LINE, data["caption"])
+
+    @async_test
+    async def test_character_and_studio_cards_show_favourite_line(self):
+        fav_line = self.dp.catalog.FAV_LINE
+        for is_fav in (True, False):
+            char = {"id": 1, "name": {"full": "Nezuko"}, "isFavourite": is_fav}
+            studio = {"id": 2, "name": "ufotable", "isFavourite": is_fav}
+            with self.subTest(is_fav=is_fav), \
+                    _patch_dp("_resolve_cached_query", mock.AsyncMock(return_value="q")):
+                with _patch_dp("_query_anilist", mock.AsyncMock(
+                        return_value={"data": {"Page": {"characters": [char]}}})):
+                    _, (caption, _), _ = await self.dp.get_character("k", 1, auth=True, user=42)
+                with _patch_dp("_query_anilist", mock.AsyncMock(
+                        return_value={"data": {"Page": {"studios": [studio]}}})):
+                    text, _ = await self.dp.get_studios("k", 1, user=42, auth=True)
+                self.assertEqual(fav_line in caption, is_fav)
+                self.assertEqual(fav_line in text, is_fav)
+
+    @async_test
+    async def test_staff_lookup_falls_back_to_public_when_token_fails(self):
+        from anibot.plugins import anilist
+
+        public = {"id": 1, "is_fav": False}
+        with (
+            mock.patch.object(anilist, "_resolve_auth_user", mock.AsyncMock(return_value=42)),
+            mock.patch.object(anilist, "_is_user_authorized", mock.AsyncMock(return_value=True)),
+            mock.patch.object(anilist, "get_staff", mock.AsyncMock(side_effect=[None, public])) as get,
+        ):
+            data, authed = await anilist._staff_lookup("x", 1, 42)
+        self.assertEqual((data, authed), (public, False))
+        self.assertEqual(get.await_args.kwargs, {"page": 1})
+
+    @async_test
+    async def test_favourites_pages_past_five(self):
+        payload = {"data": {"User": {"favourites": {"staff": {"edges": [], "pageInfo": {}}}}}}
+        with _patch_dp("_query_anilist", mock.AsyncMock(return_value=payload)) as query:
+            await self.dp.get_user_favourites(7, 42, "STAFF", 7, "no")
+        self.assertEqual(query.await_args.args[1]["page"], 7)
+
+    @async_test
+    async def test_toggle_favourites_uses_the_studio_mutation(self):
+        ok = {"data": {"ToggleFavourite": {}}}
+        with _patch_dp("_query_anilist", mock.AsyncMock(return_value=ok)) as query:
+            self.assertEqual(await self.dp.toggle_favourites(5, "STUDIO", 42), "ok")
+        self.assertIn("studioId", query.await_args.args[0])
+
+    @async_test
+    async def test_favourite_toggle_is_not_replayed_when_redraw_hits_floodwait(self):
+        from pyrogram.errors import FloodWait
+
+        from anibot.plugins import anilist
+
+        cq = SimpleNamespace(
+            data=f"fav_STAFF_5_abcdef_1_{CHANNEL_ID}", answer=mock.AsyncMock(),
+            message=SimpleNamespace(chat=SimpleNamespace(id=1)), from_user=SimpleNamespace(id=4242),
+        )
+        cq.answer.side_effect = FloodWait(value=30)
+        view = mock.AsyncMock(side_effect=[FloodWait(value=0), True])
+        with (
+            mock.patch.object(anilist, "_ensure_cached_query", mock.AsyncMock(return_value="q")),
+            mock.patch.object(anilist, "_resolve_auth_user", mock.AsyncMock(return_value=4242)),
+            mock.patch.object(anilist, "toggle_favourites", mock.AsyncMock(return_value="ok")) as toggle,
+            mock.patch.object(anilist, "_show_staff_view", view),
+            mock.patch.object(anilist.asyncio, "sleep", mock.AsyncMock()),
+        ):
+            await inspect.unwrap(anilist.toggle_favourites_btn)(None, cq)
+        toggle.assert_awaited_once()
+        self.assertEqual(view.await_count, 2)
+
+    def test_staff_and_favourites_buttons_fit_callback_limit(self):
+        from anibot.plugins import anilist
+
+        markup = anilist._staff_buttons(
+            "abcdef", "info", 5, True, "https://anilist.co/staff/1", CHANNEL_ID, fav=(9999999, True)
+        )
+        fav_btn = markup.inline_keyboard[-1][0]
+        self.assertEqual(fav_btn.text, "Remove from Favs")
+        self.assertEqual(fav_btn.callback_data, f"fav_STAFF_9999999_abcdef_5_{CHANNEL_ID}")
+        no_fav = anilist._staff_buttons("abcdef", "info", 1, False, None, CHANNEL_ID)
+        self.assertFalse(any("fav_" in (b.callback_data or "") for r in no_fav.inline_keyboard for b in r))
+
+        rows = anilist._fav_category_rows(99999999, "yes", CHANNEL_ID)
+        keys = [b.callback_data.split("_")[1] for row in rows for b in row]
+        self.assertEqual(keys, ["ANIME", "MANGA", "CHAR", "STAFF", "STUDIO"])
+        for row in rows:
+            for button in row:
+                self.assertLessEqual(len(button.callback_data.encode()), MAX_CALLBACK_BYTES)
+        for button in markup.inline_keyboard[-1]:
+            if button.callback_data:
+                self.assertLessEqual(len(button.callback_data.encode()), MAX_CALLBACK_BYTES)
+
+
 class TestGoogleTransNew(unittest.TestCase):
     def setUp(self):
         from anibot.utils import google_trans_new
@@ -2397,6 +2643,199 @@ class TestBotPlugin(unittest.TestCase):
             with self.assertRaises(FloodWait):
                 await handler(self.client, self.message)
 
+    def _connect_msg(self, text, chat_id, chat_type, user_id=4242):
+        self.message.from_user.id = user_id
+        self.message.reply_text = mock.AsyncMock()
+        self.message.chat = SimpleNamespace(id=chat_id, type=chat_type, title="Grp")
+        self.message.text = text
+        return self.message
+
+    @async_test
+    async def test_connect_accepts_several_ids_and_stores_titles(self):
+        from pyrogram.enums import ChatMemberStatus, ChatType
+
+        other = -1001111111111
+        msg = self._connect_msg(f"/connect {CHANNEL_ID} {other} nope", 4242, ChatType.PRIVATE)
+        self.client.get_chat_member = mock.AsyncMock(
+            return_value=SimpleNamespace(status=ChatMemberStatus.OWNER)
+        )
+        self.client.get_chat = mock.AsyncMock(return_value=SimpleNamespace(title="Chan"))
+        collection = mock.AsyncMock()
+        with mock.patch.object(self.bot, "CONNECTED_CHANNELS", collection):
+            await inspect.unwrap(self.bot.connect_)(self.client, msg)
+        stored = [c.args[0]["_id"] for c in collection.update_one.await_args_list]
+        self.assertEqual(stored, [str(CHANNEL_ID), str(other)])
+        self.assertEqual(collection.update_one.await_args.args[1]["$set"]["title"], "Chan")
+        reply = msg.reply_text.await_args.args[0]
+        self.assertIn("`nope`: not a chat ID.", reply)
+        self.assertEqual(reply.count(": connected."), 2)
+
+    @async_test
+    async def test_connect_and_disconnect_without_id_in_pm_show_help(self):
+        from pyrogram.enums import ChatType
+
+        for cmd in ("/connect", "/disconnect"):
+            msg = self._connect_msg(cmd, 4242, ChatType.PRIVATE)
+            collection = mock.AsyncMock()
+            with mock.patch.object(self.bot, "CONNECTED_CHANNELS", collection):
+                await inspect.unwrap(self.bot.connect_)(self.client, msg)
+            msg.reply_text.assert_awaited_once_with(self.bot.CONNECT_HELP_TEXT)
+            self.assertEqual(collection.mock_calls, [])
+
+    @async_test
+    async def test_disconnect_without_id_uses_current_chat(self):
+        from pyrogram.enums import ChatType
+
+        msg = self._connect_msg("/disconnect", CHANNEL_ID, ChatType.SUPERGROUP)
+        collection = mock.AsyncMock()
+        collection.find_one.return_value = {"_id": str(CHANNEL_ID), "usr": 4242}
+        self.client.get_chat_member = mock.AsyncMock()
+        with (
+            mock.patch.object(self.bot, "OWNER", set()),
+            mock.patch.object(self.bot, "CONNECTED_CHANNELS", collection),
+        ):
+            await inspect.unwrap(self.bot.connect_)(self.client, msg)
+        # Whoever made the link may remove it without a Telegram ownership check.
+        self.client.get_chat_member.assert_not_awaited()
+        collection.delete_one.assert_awaited_once_with({"_id": str(CHANNEL_ID), "usr": 4242})
+
+    @async_test
+    async def test_disconnect_by_id_refuses_someone_elses_link(self):
+        from pyrogram.enums import ChatMemberStatus, ChatType
+
+        msg = self._connect_msg(f"/disconnect {CHANNEL_ID}", 4242, ChatType.PRIVATE)
+        collection = mock.AsyncMock()
+        collection.find_one.return_value = {"_id": str(CHANNEL_ID), "usr": 999}
+        self.client.get_chat_member = mock.AsyncMock(
+            return_value=SimpleNamespace(status=ChatMemberStatus.MEMBER)
+        )
+        with (
+            mock.patch.object(self.bot, "OWNER", set()),
+            mock.patch.object(self.bot, "CONNECTED_CHANNELS", collection),
+        ):
+            await inspect.unwrap(self.bot.connect_)(self.client, msg)
+        collection.delete_one.assert_not_awaited()
+        self.assertIn("someone else", msg.reply_text.await_args.args[0])
+
+    @async_test
+    async def test_disconnect_allows_chat_owner_and_bot_owner(self):
+        from pyrogram.enums import ChatMemberStatus, ChatType
+
+        for owners, status in (({4242}, ChatMemberStatus.MEMBER), (set(), ChatMemberStatus.OWNER)):
+            with self.subTest(bot_owner=bool(owners)):
+                msg = self._connect_msg(f"/disconnect {CHANNEL_ID}", 4242, ChatType.PRIVATE)
+                collection = mock.AsyncMock()
+                collection.find_one.return_value = {"_id": str(CHANNEL_ID), "usr": 999}
+                self.client.get_chat_member = mock.AsyncMock(
+                    return_value=SimpleNamespace(status=status)
+                )
+                with (
+                    mock.patch.object(self.bot, "OWNER", owners),
+                    mock.patch.object(self.bot, "CONNECTED_CHANNELS", collection),
+                ):
+                    await inspect.unwrap(self.bot.connect_)(self.client, msg)
+                collection.delete_one.assert_awaited_once_with({"_id": str(CHANNEL_ID), "usr": 999})
+
+    @async_test
+    async def test_connect_handles_at_most_ten_ids(self):
+        from pyrogram.enums import ChatMemberStatus, ChatType
+
+        ids = " ".join(f"-100{n:010d}" for n in range(12))
+        msg = self._connect_msg(f"/connect {ids}", 4242, ChatType.PRIVATE)
+        self.client.get_chat_member = mock.AsyncMock(
+            return_value=SimpleNamespace(status=ChatMemberStatus.OWNER)
+        )
+        collection = mock.AsyncMock()
+        with mock.patch.object(self.bot, "CONNECTED_CHANNELS", collection):
+            await inspect.unwrap(self.bot.connect_)(self.client, msg)
+        self.assertEqual(collection.update_one.await_count, 10)
+        self.assertIn("first 10 IDs", msg.reply_text.await_args.args[0])
+
+    @async_test
+    async def test_basic_group_uses_current_chat_without_id(self):
+        from pyrogram.enums import ChatType
+
+        msg = self._connect_msg("/disconnect", -123456789, ChatType.GROUP)
+        collection = mock.AsyncMock()
+        collection.find_one.return_value = {"_id": "-123456789", "usr": 4242}
+        with (
+            mock.patch.object(self.bot, "OWNER", set()),
+            mock.patch.object(self.bot, "CONNECTED_CHANNELS", collection),
+        ):
+            await inspect.unwrap(self.bot.connect_)(self.client, msg)
+        collection.delete_one.assert_awaited_once_with({"_id": "-123456789", "usr": 4242})
+
+    @async_test
+    async def test_connected_listing_stays_under_message_limit(self):
+        from pyrogram.enums import ChatType
+
+        msg = self._connect_msg("/connected", 4242, ChatType.PRIVATE)
+        docs = [{"_id": f"-100{n:010d}", "usr": 4242, "title": "&" * 64} for n in range(80)]
+
+        class _Cursor:
+            def limit(self, _n):
+                return self
+
+            def __aiter__(self):
+                async def gen():
+                    for doc in docs:
+                        yield doc
+                return gen()
+
+        collection = mock.MagicMock()
+        collection.find.return_value = _Cursor()
+        with mock.patch.object(self.bot, "CONNECTED_CHANNELS", collection):
+            await inspect.unwrap(self.bot.connected_cmd)(self.client, msg)
+        texts = [c.args[0] for c in msg.reply_text.await_args_list]
+        self.assertGreater(len(texts), 1)
+        self.assertTrue(all(len(t) < 4096 for t in texts))
+        joined = "\n".join(texts)
+        self.assertTrue(all(doc["_id"] in joined for doc in docs))
+
+    @async_test
+    async def test_connect_normalizes_padded_ids_and_chunks_long_replies(self):
+        from pyrogram.enums import ChatMemberStatus, ChatType
+
+        junk = " ".join(f"x{n:03d}" for n in range(300))
+        msg = self._connect_msg(f"/connect -0{str(CHANNEL_ID)[1:]} {CHANNEL_ID} {junk}", 4242, ChatType.PRIVATE)
+        self.client.get_chat_member = mock.AsyncMock(
+            return_value=SimpleNamespace(status=ChatMemberStatus.OWNER)
+        )
+        collection = mock.AsyncMock()
+        with mock.patch.object(self.bot, "CONNECTED_CHANNELS", collection):
+            await inspect.unwrap(self.bot.connect_)(self.client, msg)
+        collection.update_one.assert_awaited_once()
+        self.assertEqual(collection.update_one.await_args.args[0], {"_id": str(CHANNEL_ID)})
+        texts = [c.args[0] for c in msg.reply_text.await_args_list]
+        self.assertGreater(len(texts), 1)
+        self.assertTrue(all(len(t) < 4096 for t in texts))
+
+    @async_test
+    async def test_connected_lists_only_the_senders_links(self):
+        from pyrogram.enums import ChatType
+
+        msg = self._connect_msg("/connected", 4242, ChatType.PRIVATE)
+        docs = [{"_id": str(CHANNEL_ID), "usr": 4242, "title": "<b>x</b>"}, {"_id": "-1001", "usr": 4242}]
+
+        class _Cursor:
+            def limit(self, _n):
+                return self
+
+            def __aiter__(self):
+                async def gen():
+                    for doc in docs:
+                        yield doc
+                return gen()
+
+        collection = mock.MagicMock()
+        collection.find.return_value = _Cursor()
+        with mock.patch.object(self.bot, "CONNECTED_CHANNELS", collection):
+            await inspect.unwrap(self.bot.connected_cmd)(self.client, msg)
+        collection.find.assert_called_once_with({"usr": 4242})
+        text = msg.reply_text.await_args.args[0]
+        self.assertIn("&lt;b&gt;x&lt;/b&gt;", text)
+        self.assertIn("Unknown chat <code>-1001</code>", text)
+
     @async_test
     async def test_legacy_and_verified_channel_links_both_authorize(self):
         from anibot.utils import helper
@@ -2431,6 +2870,15 @@ class TestBotPlugin(unittest.TestCase):
             run_callback.reset_mock()
             await guarded(self.client, callback)
             run_callback.assert_not_awaited()
+            # A basic group (short negative ID) works like a channel.
+            basic_cb = SimpleNamespace(
+                from_user=SimpleNamespace(id=user_id), data="progress_-4567", answer=mock.AsyncMock(),
+            )
+            collection.find_one.return_value = {"_id": "-4567", "usr": user_id, "ownership_verified": True}
+            run_callback.reset_mock()
+            await guarded(self.client, basic_cb)
+            run_callback.assert_awaited_once()
+            collection.find_one.assert_awaited_with({"_id": "-4567"})
 
     @async_test
     async def test_db_cleanup_keeps_auth_records_out_of_reports(self):
@@ -2904,7 +3352,46 @@ class TestWebApp(unittest.TestCase):
         query = mock.AsyncMock(side_effect=responses)
         status, body = self.call("list", {"type": "MANGA"}, query, linked=True)
         self.assertEqual((status, body), (200, {"entries": [{"id": 1}, {"id": 2}]}))
-        self.assertEqual(query.await_args.args[1], {"userId": 77, "type": "MANGA", "status": "CURRENT"})
+        # No status key at all: AniList answers an explicit null status with no lists.
+        self.assertEqual(query.await_args.args[1], {"userId": 77, "type": "MANGA"})
+
+    def test_list_all_merges_dedupes_and_sorts(self):
+        responses = [
+            {"data": {"Viewer": {"id": 77, "name": "n"}}},
+            {"data": {"MediaListCollection": {"lists": [
+                {"entries": [{"id": 1, "updatedAt": 10}, {"id": 2, "updatedAt": 30}]},
+                {"entries": [{"id": 3, "updatedAt": 20}, None]},
+                {"entries": [{"id": 2, "updatedAt": 30}]},  # same entry again, from a custom list
+            ]}}},
+        ]
+        query = mock.AsyncMock(side_effect=responses)
+        status, body = self.call("list", {"status": None}, query, linked=True)
+        self.assertNotIn("status", query.await_args.args[1])
+        self.assertEqual((status, [e["id"] for e in body["entries"]]), (200, [2, 3, 1]))
+
+        responses[1] = {"data": {"MediaListCollection": {"lists": []}}}
+        query = mock.AsyncMock(side_effect=responses)
+        self.call("list", {"status": "PLANNING"}, query, linked=True)
+        self.assertEqual(query.await_args.args[1]["status"], "PLANNING")
+        self.assertEqual(self.call("list", {"status": "WATCHING"}, mock.AsyncMock(side_effect=responses), linked=True)[0], 400)
+
+    def test_delete_removes_entry_and_validates(self):
+        query = mock.AsyncMock(return_value={"data": {"DeleteMediaListEntry": {"deleted": True}}})
+        self.assertEqual(self.call("delete", {"entryId": 55}, query)[0], 401)
+        query.assert_not_awaited()
+        self.assertEqual(self.call("delete", {"entryId": 55}, query, linked=True), (200, {"deleted": True}))
+        self.assertIn("DeleteMediaListEntry", query.await_args.args[0])
+        self.assertEqual(query.await_args.args[1], {"id": 55})
+        self.assertEqual(query.await_args.kwargs, {"auth": True, "user": 42})
+        for bad in ({}, {"entryId": 0}, {"entryId": "x"}, {"entryId": True}):
+            self.assertEqual(self.call("delete", bad, query, linked=True)[0], 400)
+
+        not_deleted = mock.AsyncMock(return_value={"data": {"DeleteMediaListEntry": {"deleted": False}}})
+        self.assertEqual(self.call("delete", {"entryId": 55}, not_deleted, linked=True)[0], 502)
+        failed = mock.AsyncMock(return_value={
+            "data": {"DeleteMediaListEntry": None}, "errors": [{"message": "Record not found"}]})
+        self.assertEqual(self.call("delete", {"entryId": 55}, failed, linked=True),
+                         (502, {"error": "AniList: Record not found"}))
 
     def test_taxonomy_cached_for_eight_hours(self):
         tax = {"data": {"GenreCollection": ["Action"], "MediaTagCollection": []}}
@@ -3000,6 +3487,556 @@ class TestWebApp(unittest.TestCase):
         for sink in ("insertAdjacentHTML", "outerHTML", "document.write", "createContextualFragment", "DOMParser"):
             self.assertNotIn(sink, page)
         self.assertIn('fetch("/app/api/"', page)
+
+
+# ---------------------------------------------------------------------------
+# Self-update (scripts/self_update.py, /git, /gitpull) and /generatesession
+# ---------------------------------------------------------------------------
+
+
+def _load_self_update():
+    spec = importlib.util.spec_from_file_location("self_update_under_test", PROJECT_ROOT / "scripts" / "self_update.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _process_gone(pid, wait=5.0):
+    """True once pid has exited (or is a zombie waiting for init to reap it)."""
+    import time
+
+    deadline = time.monotonic() + wait
+    while time.monotonic() < deadline:
+        try:
+            if "\tZ" in Path(f"/proc/{pid}/status").read_text().split("State:")[1][:4]:
+                return True
+        except (OSError, IndexError):
+            return True
+        time.sleep(0.1)
+    return False
+
+
+def _git(cwd, *args):
+    import subprocess
+
+    inherited = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env = {**inherited, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t",
+           "GIT_COMMITTER_EMAIL": "t@t"}
+    return subprocess.run(["git", *args], cwd=cwd, env=env, check=True, capture_output=True, text=True)
+
+
+class TestSelfUpdate(unittest.TestCase):
+    def setUp(self):
+        self.su = _load_self_update()
+
+    def test_normalize_repo(self):
+        self.assertEqual(self.su.normalize_repo("lostb053/ani-info"), "https://github.com/lostb053/ani-info.git")
+        self.assertEqual(self.su.normalize_repo("https://github.com/a/b.git"), "https://github.com/a/b.git")
+        self.assertEqual(self.su.normalize_repo(""), "")
+        for bad in ("https://user:tok@github.com/a/b", "git@github.com:a/b.git", "http://github.com/a/b"):
+            with self.subTest(bad=bad), self.assertRaises(self.su.UpdateError):
+                self.su.normalize_repo(bad)
+
+    def test_token_goes_in_env_header_not_argv(self):
+        env = self.su.git_auth_env("secret-token")
+        self.assertEqual(env["GIT_TERMINAL_PROMPT"], "0")
+        self.assertNotIn("secret-token", " ".join(env.values()))
+        self.assertTrue(env["GIT_CONFIG_VALUE_0"].startswith("AUTHORIZATION: basic "))
+        self.assertNotIn("GIT_CONFIG_COUNT", self.su.git_auth_env(""))
+
+    def test_pull_into_folder_without_git_then_update(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src, app = Path(tmp, "src"), Path(tmp, "app")
+            src.mkdir()
+            app.mkdir()
+            _git(src, "init", "-q", "-b", "main")
+            Path(src, "f.txt").write_text("one")
+            _git(src, "add", ".")
+            _git(src, "commit", "-qm", "first")
+            Path(app, "f.txt").write_text("one")  # the image's copy, no .git
+            updater = self.su.Updater(app, "", f"file://{src}", "main")
+            changed, summary = updater.pull()
+            self.assertTrue(changed, summary)
+            changed, summary = self.su.Updater(app, "", "", "main").pull()
+            self.assertFalse(changed)
+            self.assertIn("Already up to date", summary)
+            Path(src, "f.txt").write_text("two")
+            _git(src, "commit", "-qam", "second")
+            changed, summary = self.su.Updater(app, "", "", "main").pull()
+            self.assertTrue(changed)
+            self.assertIn("second", summary)
+            self.assertEqual(Path(app, "f.txt").read_text(), "two")
+            # Local edits to tracked files are never overwritten.
+            Path(app, "f.txt").write_text("local edit")
+            Path(src, "f.txt").write_text("three")
+            _git(src, "commit", "-qam", "third")
+            with self.assertRaises(self.su.UpdateError):
+                self.su.Updater(app, "", "", "main").pull()
+            self.assertEqual(Path(app, "f.txt").read_text(), "local edit")
+
+    def test_requirements_reinstall_only_when_changed(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"VIRTUAL_ENV": tmp}):
+            repo = Path(tmp)
+            Path(repo, "requirements.txt").write_text("natsort\n")
+            ok = SimpleNamespace(returncode=0, stdout="", stderr="")
+            with mock.patch.object(self.su, "run_in_group", return_value=ok) as run:
+                self.assertEqual(self.su.sync_requirements(repo)[0], True)
+                self.assertEqual(run.call_count, 1)
+                self.assertEqual(self.su.sync_requirements(repo), (False, "Requirements unchanged."))
+                self.assertEqual(run.call_count, 1)
+                Path(repo, "requirements.txt").write_text("natsort\npsutil\n")
+                self.su.sync_requirements(repo)
+                self.assertEqual(run.call_count, 2)
+            # A failed install keeps the old stamp, so the next run retries.
+            Path(repo, "requirements.txt").write_text("natsort\npsutil\naiohttp\n")
+            failed = SimpleNamespace(returncode=1, stdout="", stderr="boom")
+            with mock.patch.object(self.su, "run_in_group", return_value=failed), \
+                    self.assertRaises(self.su.UpdateError):
+                self.su.sync_requirements(repo)
+            with mock.patch.object(self.su, "run_in_group", return_value=ok):
+                self.assertTrue(self.su.sync_requirements(repo)[0])
+
+    def _shallow_setup(self, tmp):
+        src, app = Path(tmp, "src"), Path(tmp, "app")
+        src.mkdir()
+        app.mkdir()
+        _git(src, "init", "-q", "-b", "main")
+        Path(src, "anibot").mkdir()
+        Path(src, "anibot", "kept.py").write_text("one")
+        _git(src, "add", ".")
+        _git(src, "commit", "-qm", "first")
+        return src, app
+
+    def test_fresh_checkout_drops_files_the_repo_deleted(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src, app = self._shallow_setup(tmp)
+            Path(app, "anibot").mkdir()
+            Path(app, "anibot", "kept.py").write_text("one")
+            Path(app, "anibot", "removed_plugin.py").write_text("old")
+            Path(app, ".gitignore").write_text("data.txt\n")  # the image's .gitignore
+            Path(app, "data.txt").write_text("keep me")
+            self.su.Updater(app, "", f"file://{src}", "main").pull()
+            self.assertFalse(Path(app, "anibot", "removed_plugin.py").exists())
+            self.assertTrue(Path(app, "data.txt").exists())
+
+    def test_shallow_checkout_keeps_local_commit(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src, app = self._shallow_setup(tmp)
+            self.su.Updater(app, "", f"file://{src}", "main").pull()
+            Path(app, "anibot", "kept.py").write_text("local work")
+            _git(app, "commit", "-qam", "local")
+            Path(src, "anibot", "kept.py").write_text("two")
+            _git(src, "commit", "-qam", "second")
+            with self.assertRaises(self.su.UpdateError):
+                self.su.Updater(app, "", "", "main").pull()
+            self.assertEqual(Path(app, "anibot", "kept.py").read_text(), "local work")
+
+    def test_refused_update_can_run_once_the_edit_is_gone(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src, app = self._shallow_setup(tmp)
+            self.su.Updater(app, "", f"file://{src}", "main").pull()
+            Path(src, "anibot", "kept.py").write_text("two")
+            _git(src, "commit", "-qam", "second")
+            Path(app, "anibot", "kept.py").write_text("local edit")
+            with self.assertRaises(self.su.UpdateError):
+                self.su.Updater(app, "", "", "main").pull()
+            _git(app, "checkout", "--", "anibot/kept.py")
+            changed, _ = self.su.Updater(app, "", "", "main").pull()
+            self.assertTrue(changed)
+            self.assertEqual(Path(app, "anibot", "kept.py").read_text(), "two")
+
+    def test_failed_install_rolls_back_and_next_run_retries(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
+            os.environ, {"VIRTUAL_ENV": tmp, "GIT_TOKEN": "", "GIT_BRANCH": "main", "AUTO_UPDATE": "true"}
+        ):
+            src, app = self._shallow_setup(tmp)
+            Path(src, "requirements.txt").write_text("a\n")
+            _git(src, "add", ".")
+            _git(src, "commit", "-qm", "reqs")
+            with mock.patch.dict(os.environ, {"GIT_REPO": f"file://{src}"}), \
+                    mock.patch.object(self.su, "load_stored_git_config", return_value={}), \
+                    mock.patch.object(self.su, "normalize_repo", side_effect=lambda v: v), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                with mock.patch.object(self.su, "sync_requirements", return_value=(True, "ok")):
+                    self.assertEqual(self.su.main([str(app)]), self.su.EXIT_UPDATED)
+                first = Path(app, "requirements.txt").read_text()
+                Path(src, "requirements.txt").write_text("a\nb\n")
+                _git(src, "commit", "-qam", "new dependency")
+                calls = []
+
+                def failing_install(repo_dir, force=False):
+                    calls.append((Path(repo_dir, "requirements.txt").read_text(), force))
+                    if not force:
+                        raise self.su.UpdateError("pip")
+                    return True, "ok"
+
+                with mock.patch.object(self.su, "sync_requirements", side_effect=failing_install):
+                    self.assertEqual(self.su.main([str(app)]), self.su.EXIT_FAILED)
+                self.assertEqual(Path(app, "requirements.txt").read_text(), first)  # rolled back
+                # ...and the old requirements were reinstalled over any partial upgrade.
+                self.assertEqual(calls, [("a\nb\n", False), (first, True)])
+                with mock.patch.object(self.su, "sync_requirements", return_value=(True, "ok")):
+                    self.assertEqual(self.su.main([str(app)]), self.su.EXIT_UPDATED)
+                self.assertEqual(Path(app, "requirements.txt").read_text(), "a\nb\n")
+
+    def test_failed_first_install_restores_the_image_code(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src, app = self._shallow_setup(tmp)
+            Path(src, "anibot", "kept.py").write_text("needs a new package")
+            _git(src, "commit", "-qam", "second")
+            Path(app, "anibot").mkdir()
+            Path(app, "anibot", "kept.py").write_text("image code")
+            updater = self.su.Updater(app, "", f"file://{src}", "main")
+            self.assertTrue(updater.pull()[0])
+            self.assertEqual(Path(app, "anibot", "kept.py").read_text(), "needs a new package")
+            updater.rollback()
+            self.assertEqual(Path(app, "anibot", "kept.py").read_text(), "image code")
+            # The baseline counts as ours, so the next run updates normally.
+            self.assertTrue(self.su.Updater(app, "", "", "main").pull()[0])
+
+    def test_inherited_git_dir_is_ignored(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src, app = self._shallow_setup(tmp)
+            other = Path(tmp, "other")
+            other.mkdir()
+            _git(other, "init", "-q")
+            with mock.patch.dict(os.environ, {"GIT_DIR": str(other / ".git"), "GIT_WORK_TREE": str(other)}):
+                self.su.Updater(app, "", f"file://{src}", "main").pull()
+            self.assertTrue(Path(app, ".git").is_dir())
+            self.assertEqual(Path(app, "anibot", "kept.py").read_text(), "one")
+
+    def test_branch_names_are_validated(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src, app = self._shallow_setup(tmp)
+            for bad in ("--upload-pack=touch x", "a..b", "-x"):
+                with self.subTest(bad=bad), self.assertRaises(self.su.UpdateError):
+                    self.su.Updater(app, "", f"file://{src}", bad).pull()
+
+    def test_bad_branch_leaves_folder_alone_and_retry_keeps_baseline(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src, app = Path(tmp, "src"), Path(tmp, "app")
+            src.mkdir()
+            app.mkdir()
+            _git(src, "init", "-q", "-b", "main")
+            Path(src, "f.txt").write_text("one")
+            _git(src, "add", ".")
+            _git(src, "commit", "-qm", "first")
+            Path(app, "f.txt").write_text("image")
+            with self.assertRaises(self.su.UpdateError):
+                self.su.Updater(app, "", f"file://{src}", "a..b").pull()
+            self.assertFalse(Path(app, ".git").exists())
+            # An interrupted first run (git init done, no commit yet) still records a baseline.
+            _git(app, "init", "-q")
+            _git(app, "remote", "add", "origin", f"file://{src}")
+            updater = self.su.Updater(app, "", "", "main")
+            self.assertTrue(updater.pull()[0])
+            self.assertTrue(updater.previous)
+            updater.rollback()
+            self.assertEqual(Path(app, "f.txt").read_text(), "image")
+
+    def test_baseline_without_its_ref_still_counts_as_ours(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src, app = self._shallow_setup(tmp)
+            Path(app, "anibot").mkdir()
+            Path(app, "anibot", "kept.py").write_text("image code")
+            updater = self.su.Updater(app, "", f"file://{src}", "main")
+            updater._prepare_repo()
+            updater._commit_baseline()
+            # Simulate a crash before the deployed ref was written.
+            for ref in _git(app, "for-each-ref", "--format=%(refname)", "refs/anibot").stdout.split():
+                _git(app, "update-ref", "-d", ref)
+            self.assertTrue(self.su.Updater(app, "", "", "main").pull()[0])
+            self.assertEqual(Path(app, "anibot", "kept.py").read_text(), "one")
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "reads /proc")
+    def test_timeout_kills_the_whole_process_group(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pid_file = Path(tmp, "child.pid")
+            code = (
+                "import subprocess, sys, time;"
+                "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']);"
+                f"open({str(pid_file)!r}, 'w').write(str(p.pid));"
+                "time.sleep(60)"
+            )
+            with self.assertRaises(self.su.subprocess.TimeoutExpired):
+                self.su.run_in_group([sys.executable, "-c", code], Path(tmp), 2)
+            self.assertTrue(_process_gone(int(pid_file.read_text())), "pip's child survived the timeout")
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "reads /proc")
+    def test_outer_killpg_on_the_updater_also_stops_pip(self):
+        import signal
+        import subprocess
+        import tempfile
+        import time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pid_file = Path(tmp, "child.pid")
+            pip_like = (
+                "import subprocess, sys, time;"
+                "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']);"
+                f"open({str(pid_file)!r}, 'w').write(str(p.pid));"
+                "time.sleep(60)"
+            )
+            updater_like = (
+                "import importlib.util, sys;"
+                f"spec = importlib.util.spec_from_file_location('su', {str(PROJECT_ROOT / "scripts" / "self_update.py")!r});"
+                "su = importlib.util.module_from_spec(spec); spec.loader.exec_module(su);"
+                f"su.run_in_group([sys.executable, '-c', {pip_like!r}], su.Path({tmp!r}), 120)"
+            )
+            # The bot starts the updater in its own session and kills that group on timeout.
+            updater = subprocess.Popen([sys.executable, "-c", updater_like], start_new_session=True)
+            for _ in range(100):
+                if pid_file.exists() and pid_file.read_text():
+                    break
+                time.sleep(0.1)
+            os.killpg(updater.pid, signal.SIGKILL)
+            updater.wait()
+            self.assertTrue(_process_gone(int(pid_file.read_text())), "pip's child survived the outer kill")
+
+    def test_env_overrides_stored_settings(self):
+        stored = {"token": "db-token", "repo": "a/db", "branch": "dev"}
+        with mock.patch.dict(os.environ, {"GIT_TOKEN": "", "GIT_REPO": "", "GIT_BRANCH": ""}):
+            self.assertEqual(self.su.resolve_settings(stored), ("db-token", "https://github.com/a/db.git", "dev"))
+        with mock.patch.dict(os.environ, {"GIT_TOKEN": "env", "GIT_REPO": "a/env", "GIT_BRANCH": "x"}):
+            self.assertEqual(self.su.resolve_settings(stored), ("env", "https://github.com/a/env.git", "x"))
+
+
+class TestGitCommand(unittest.TestCase):
+    def setUp(self):
+        from pyrogram.enums import ChatType
+
+        from anibot.plugins import gitpull
+
+        self.gitpull = gitpull
+        self.handler = inspect.unwrap(gitpull.git_cmd)
+        self.message = mock.MagicMock()
+        self.message.reply_text = mock.AsyncMock()
+        self.message.delete = mock.AsyncMock()
+        self.message.chat = SimpleNamespace(id=12345, type=ChatType.PRIVATE)
+        self.ChatType = ChatType
+
+    def _run(self, text, **patches):
+
+        self.message.text = text
+        set_config = mock.AsyncMock()
+        with mock.patch.object(self.gitpull, "set_config", set_config), \
+                mock.patch.object(self.gitpull, "get_config", mock.AsyncMock(return_value={})):
+            _drive(self.handler(None, self.message))
+        return set_config
+
+    def test_token_is_saved_and_message_deleted(self):
+        set_config = self._run("/git token ghp_secret")
+        self.message.delete.assert_awaited_once()
+        set_config.assert_awaited_once_with("git", token="ghp_secret")
+        self.assertNotIn("ghp_secret", str(self.message.reply_text.await_args))
+
+    def test_repo_and_help(self):
+        set_config = self._run("/git repo lostb053/ani-info")
+        set_config.assert_awaited_once_with("git", repo="https://github.com/lostb053/ani-info.git")
+        self._run("/git")
+        self.assertIn("/git token TOKEN", self.message.reply_text.await_args.args[0])
+        self.message.delete.assert_not_awaited()
+
+
+class TestGenerateSession(unittest.TestCase):
+    def setUp(self):
+        from pyrogram.enums import ChatType
+
+        from anibot.plugins import session
+
+        self.session = session
+        self.ChatType = ChatType
+        session._LOGINS.clear()
+
+    def tearDown(self):
+        self.session._LOGINS.clear()
+
+    def _message(self, text):
+        msg = mock.MagicMock()
+        msg.text = text
+        msg.from_user.id = 12345
+        msg.chat = SimpleNamespace(id=12345, type=self.ChatType.PRIVATE)
+        msg.reply_text = mock.AsyncMock()
+        msg.delete = mock.AsyncMock()
+        return msg
+
+    def test_failed_answer_of_a_replaced_login_spares_the_new_one(self):
+        from pyrogram.errors import RPCError
+
+        old_client, new_client = mock.AsyncMock(), mock.AsyncMock()
+        old = self.session.LoginState(client=old_client)
+        new = self.session.LoginState(client=new_client)
+        self.session._LOGINS[12345] = old
+
+        async def flow():
+            msg = self._message("+49 170 1234567")
+
+            async def delete():
+                # A second /generatesession replaces the login while this delete is pending.
+                self.session._LOGINS[12345] = new
+                raise RPCError()
+
+            msg.delete.side_effect = delete
+            await self.session.login_reply(None, msg)
+
+        _drive(flow())
+        self.assertIs(self.session._LOGINS[12345], new)
+        new_client.disconnect.assert_not_awaited()
+        old_client.disconnect.assert_awaited()
+
+    def test_code_cleanup(self):
+        self.assertEqual(self.session.clean_code("1 2 3 4 5"), "12345")
+        self.assertEqual(self.session.clean_code("1-2-3"), "123")
+        self.assertEqual(self.session.clean_phone("+49 170 123-45 67"), "+491701234567")
+
+    def test_full_login_with_password_saves_session_and_restarts(self):
+
+        from pyrogram.errors import SessionPasswordNeeded
+
+        login_client = mock.AsyncMock()
+        login_client.send_code.return_value = SimpleNamespace(phone_code_hash="hash")
+        login_client.sign_in.side_effect = SessionPasswordNeeded()
+        login_client.get_me.return_value = SimpleNamespace(id=7, username="me")
+        login_client.export_session_string.return_value = "SESSION-STRING"
+        set_config = mock.AsyncMock()
+
+        async def flow():
+            state = self.session.LoginState(client=login_client)
+            self.session._LOGINS[12345] = state
+            for text in ("+49 170 1234567", "1 2 3 4 5", " /hunter2 "):
+                msg = self._message(text)
+                await self.session.login_reply(None, msg)
+                msg.delete.assert_awaited_once()
+            return msg
+
+        with mock.patch.object(self.session, "set_config", set_config), \
+                mock.patch.object(self.session, "_restart", mock.AsyncMock()) as restart, \
+                self.assertLogs(self.session.logger, "INFO") as logs:
+            last = _drive(flow())
+        login_client.send_code.assert_awaited_once_with("+491701234567")
+        login_client.sign_in.assert_awaited_once_with("+491701234567", "hash", "12345")
+        login_client.check_password.assert_awaited_once_with(" /hunter2 ")
+        set_config.assert_awaited_once_with("user_session", session="SESSION-STRING", account="@me", user_id=7)
+        restart.assert_awaited_once()
+        self.assertEqual(self.session._LOGINS, {})
+        login_client.disconnect.assert_awaited()
+        joined = "\n".join(logs.output) + str(last.reply_text.await_args_list)
+        for secret in ("SESSION-STRING", "hunter2", "12345\"", "1701234567"):
+            self.assertNotIn(secret, joined)
+
+    def test_undeletable_answer_stops_login(self):
+
+        from pyrogram.errors import RPCError
+
+        login_client = mock.AsyncMock()
+
+        async def flow():
+            self.session._LOGINS[12345] = self.session.LoginState(client=login_client)
+            msg = self._message("+49 170 1234567")
+            msg.delete.side_effect = RPCError()
+            await self.session.login_reply(None, msg)
+            return msg
+
+        msg = _drive(flow())
+        self.assertEqual(self.session._LOGINS, {})
+        login_client.send_code.assert_not_awaited()
+        self.assertIn("could not delete", msg.reply_text.await_args.args[0])
+
+    def test_cancel_during_sign_in_wins_over_saving(self):
+
+        login_client = mock.AsyncMock()
+        set_config = mock.AsyncMock()
+
+        async def flow():
+            state = self.session.LoginState(client=login_client, step=self.session.STEP_CODE)
+            self.session._LOGINS[12345] = state
+
+            async def sign_in(*args):
+                # /cancel lands while Telegram is still checking the code.
+                await self.session.login_reply(None, self._message("/cancel"))
+                return SimpleNamespace(id=7)
+
+            login_client.sign_in.side_effect = sign_in
+            await self.session.login_reply(None, self._message("1 2 3 4 5"))
+
+        with mock.patch.object(self.session, "set_config", set_config), \
+                mock.patch.object(self.session, "_restart", mock.AsyncMock()) as restart:
+            _drive(flow())
+        set_config.assert_not_awaited()
+        restart.assert_not_awaited()
+        login_client.export_session_string.assert_not_awaited()
+
+    def test_cancel_and_other_commands(self):
+
+        login_client = mock.AsyncMock()
+
+        async def flow():
+            self.session._LOGINS[12345] = self.session.LoginState(client=login_client)
+            other = self._message("/anime naruto")
+            await self.session.login_reply(None, other)
+            other.delete.assert_not_awaited()
+            self.assertIn(12345, self.session._LOGINS)
+            await self.session.login_reply(None, self._message("/cancel"))
+
+        _drive(flow())
+        self.assertEqual(self.session._LOGINS, {})
+        login_client.disconnect.assert_awaited()
+
+
+class TestUserSessionChoice(unittest.TestCase):
+    def test_stored_session_wins_and_bad_one_falls_back_to_env(self):
+
+        import anibot.__main__ as main_mod
+
+        started = []
+
+        def build(session_string):
+            client = mock.AsyncMock()
+            if session_string == "stored-bad":
+                client.start.side_effect = RuntimeError("revoked")
+            client.start.side_effect = client.start.side_effect or (lambda: started.append(session_string))
+            return client
+
+        for stored, env, expected in (
+            ("stored-ok", "env", ["stored-ok"]),
+            ("stored-bad", "env", ["env"]),
+            ("", "env", ["env"]),
+            ("", "", []),
+        ):
+            started.clear()
+            with self.subTest(stored=stored, env=env), \
+                    mock.patch.object(main_mod, "get_stored_user_session", mock.AsyncMock(return_value=stored)), \
+                    mock.patch.object(main_mod, "ENV_USER_SESSION", env), \
+                    mock.patch.object(main_mod, "build_user_client", side_effect=build), \
+                    mock.patch.object(main_mod.anibot, "user_client", None):
+                client = _drive(main_mod._start_user_client())
+                self.assertEqual(started, expected)
+                self.assertIs(main_mod.anibot.user_client, client)
+                self.assertEqual(client is None, not expected)
 
 
 if __name__ == "__main__":

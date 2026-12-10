@@ -1,10 +1,8 @@
 """Anime filler list lookup plugin."""
 
-from contextlib import suppress
 
 import aiohttp
 from pyrogram import Client
-from pyrogram.errors import MessageNotModified
 from pyrogram.types import (
     CallbackQuery,
     InlineKeyboardButton,
@@ -23,6 +21,7 @@ from ..utils.helper import (
     rand_key,
     truncate_text,
 )
+from ..utils.tg import edit_text_safe
 
 FILLERS: BoundedDict = BoundedDict(maxsize=300)
 _MAX_FILLER_BUTTONS = 45
@@ -134,6 +133,5 @@ async def filler_btn(client: Client, cq: CallbackQuery):
             "Could not fetch filler details right now.", show_alert=True
         )
 
-    with suppress(MessageNotModified):
-        await cq.edit_message_text(_format_filler_text(title, result))
+    await edit_text_safe(cq, _format_filler_text(title, result))
     await cq.answer()

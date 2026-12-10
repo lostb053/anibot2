@@ -1,10 +1,8 @@
 """Anime watch-order lookup plugin powered by Chiaki API."""
 
-from contextlib import suppress
 
 import aiohttp
 from pyrogram import Client
-from pyrogram.errors import MessageNotModified
 from pyrogram.types import (
     CallbackQuery,
     InlineKeyboardButton,
@@ -23,6 +21,7 @@ from ..utils.helper import (
     rand_key,
     truncate_text,
 )
+from ..utils.tg import edit_text_safe, nav_row
 
 WATCH_CACHE: BoundedDict = BoundedDict(maxsize=300)
 _MAX_WATCH_BUTTONS = 45
@@ -99,28 +98,15 @@ async def watch_order_cb(client: Client, cq: CallbackQuery):
     if remainder != 0:
         total_pages += 1
 
-    nav_row: list[InlineKeyboardButton] = []
-    if total > 50:
-        if page > 0:
-            nav_row.append(
-                InlineKeyboardButton(
-                    text="Prev",
-                    callback_data=f"{prefix}_{group_id}_{page - 1}_{user_id}",
-                )
-            )
-        if page + 1 < total_pages:
-            nav_row.append(
-                InlineKeyboardButton(
-                    text="Next",
-                    callback_data=f"{prefix}_{group_id}_{page + 1}_{user_id}",
-                )
-            )
-    buttons = [nav_row] if nav_row else []
-    safe_text = truncate_text(watch_text)
-    with suppress(MessageNotModified):
-        await cq.edit_message_text(
-            safe_text, reply_markup=InlineKeyboardMarkup(buttons)
+    pages_row: list[InlineKeyboardButton] = []
+    if total > 50:  # 50 entries per page; a single page needs no buttons
+        pages_row = nav_row(
+            f"{prefix}_{group_id}_{page - 1}_{user_id}" if page > 0 else None,
+            f"{prefix}_{group_id}_{page + 1}_{user_id}" if page + 1 < total_pages else None,
         )
+    buttons = [pages_row] if pages_row else []
+    safe_text = truncate_text(watch_text)
+    await edit_text_safe(cq, safe_text, reply_markup=InlineKeyboardMarkup(buttons))
     await cq.answer()
 
 
@@ -147,9 +133,9 @@ async def watch_search_cb(client: Client, cq: CallbackQuery):
     if not entries:
         return await cq.answer("No results found!!!", show_alert=True)
 
-    with suppress(MessageNotModified):
-        await cq.edit_message_text(
-            f"Found related animes for the query {query}",
-            reply_markup=_build_series_buttons(entries, user_id),
-        )
+    await edit_text_safe(
+        cq,
+        f"Found related animes for the query {query}",
+        reply_markup=_build_series_buttons(entries, user_id),
+    )
     await cq.answer()

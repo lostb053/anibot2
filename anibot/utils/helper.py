@@ -3,6 +3,7 @@ GraphQL client, inline keyboards, log-channel reporting, media conversion for
 reverse search, and the optional link-preview refresh job."""
 
 import asyncio
+import html
 import json
 import logging
 import os
@@ -22,7 +23,7 @@ import aiofiles
 from aiohttp import ContentTypeError
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from pyrogram import filters
-from pyrogram.enums import ChatType
+from pyrogram.enums import ChatType, ParseMode
 from pyrogram.errors import FloodWait, MessageNotModified, RPCError
 from pyrogram.types import (
     CallbackQuery,
@@ -36,13 +37,13 @@ from .. import (
     DOWN_PATH,
     LOG_CHANNEL_ID,
     OWNER,
+    SUPPORT_CHAT,
     TRIGGERS,
     anibot,
     get_session,
-    has_user,
-    user,
 )
 from ..utils.db import get_collection
+from .tg import nav_row, page_nav_row
 
 logger = logging.getLogger(__name__)
 
@@ -412,7 +413,8 @@ async def _execute_with_retry(
             return
 
 
-_SECRET_HANDLERS = frozenset({"man_code_cmd"})
+# Handlers whose message text holds a secret (AniList code, git token): never sent to the log.
+_SECRET_HANDLERS = {"man_code_cmd": "code", "git_cmd": "git"}
 
 
 def control_user(func):
@@ -450,7 +452,7 @@ def control_user(func):
         msg_text = message.text or message.caption or ""
         raw_cmd = _extract_raw_cmd(msg_text)
         matched_cmd = matched_command(message) or raw_cmd
-        check_cmd = "connect" if matched_cmd == "disconnect" else matched_cmd
+        check_cmd = "connect" if matched_cmd in ("disconnect", "connected") else matched_cmd
         if (
             check_cmd
             and chat_type != ChatType.PRIVATE
@@ -471,8 +473,8 @@ def control_user(func):
                     await message.reply_text(
                         "You have been exempted from using this bot "
                         "now due to spamming (10+ actions in 10s)!!!"
-                        "\nTo remove restriction plead to "
-                        "@hanabi_support"
+                        f"\nTo remove restriction plead to {html.escape(SUPPORT_CHAT)}",
+                        parse_mode=ParseMode.HTML,  # keeps "__" in invite links literal
                     )
                 except RPCError as exc:
                     logger.debug("Failed to send ban notice: %s", exc)
@@ -483,10 +485,11 @@ def control_user(func):
         # /code carries an AniList authorization code: keep it out of error reports.
         # Classify by the dispatched handler too, since overlapping prefixes can
         # make the parsed command name differ from the one the filter matched.
-        secret_cmd = func.__name__ in _SECRET_HANDLERS or raw_cmd == "code"
+        secret_name = _SECRET_HANDLERS.get(func.__name__) or (raw_cmd if raw_cmd in ("code", "git") else "")
+        secret_cmd = bool(secret_name)
         await _execute_with_retry(
             lambda: func(client, message),
-            "Message:\n/code [redacted]" if secret_cmd else f"Message:\n{msg_text}",
+            f"Message:\n/{secret_name} [redacted]" if secret_cmd else f"Message:\n{msg_text}",
             "COMMAND",
             msg=None if secret_cmd else message,
             replied=reply_msg,
@@ -537,10 +540,11 @@ def check_user(func):
             return
         cb_data = cq.data or ""
         # Every callback_data ends in `_<id of who asked>`. A user ID only lets that
-        # user press it; a channel ID (-100...) lets whoever /connect-ed that channel.
+        # user press it; a chat ID (negative: channels, supergroups and basic
+        # groups) lets whoever /connect-ed that chat.
         owner_token = cb_data.rsplit("_", 1)[-1] if "_" in cb_data else ""
-        is_channel_query = owner_token.startswith("-100")
         is_numeric_token = bool(owner_token) and owner_token.removeprefix("-").isdigit()
+        is_channel_query = is_numeric_token and owner_token.startswith("-")
         is_owner = user_id in OWNER or (is_numeric_token and user_id == int(owner_token))
         if not is_owner:
             if not is_channel_query:
@@ -1037,41 +1041,25 @@ async def clog(
 
 def _scheduled_buttons(day_idx: int, user: int) -> list:
     """Previous/next weekday buttons for the airing schedule (Monday=0 .. Sunday=6)."""
-    row = []
-    if day_idx > 0:
-        row.append(
-            InlineKeyboardButton(
-                str(get_weekday_name(day_idx - 1)),
-                callback_data=_checked_cb(f"sched_{day_idx - 1}_{user}"),
-            )
-        )
-    if day_idx < 6:
-        row.append(
-            InlineKeyboardButton(
-                str(get_weekday_name(day_idx + 1)),
-                callback_data=_checked_cb(f"sched_{day_idx + 1}_{user}"),
-            )
-        )
+    has_prev, has_next = day_idx > 0, day_idx < 6
+    row = nav_row(
+        _checked_cb(f"sched_{day_idx - 1}_{user}") if has_prev else None,
+        _checked_cb(f"sched_{day_idx + 1}_{user}") if has_next else None,
+        prev_label=get_weekday_name(day_idx - 1) if has_prev else "",
+        next_label=get_weekday_name(day_idx + 1) if has_next else "",
+    )
     return [row] if row else []
 
 
 def _relation_buttons(result: list, auth: bool, user: int) -> list:
     """Prequel/Sequel buttons from `get_anime`'s result[3] and result[4] media IDs."""
-    row = []
-    if len(result) > 3 and result[3] not in (None, "None"):
-        row.append(
-            InlineKeyboardButton(
-                text="Prequel",
-                callback_data=_checked_cb(f"btn_{result[3]}_{auth}_{user}"),
-            )
-        )
-    if len(result) > 4 and result[4] not in (None, "None"):
-        row.append(
-            InlineKeyboardButton(
-                text="Sequel",
-                callback_data=_checked_cb(f"btn_{result[4]}_{auth}_{user}"),
-            )
-        )
+
+    def related_cb(idx: int) -> str | None:
+        if len(result) > idx and result[idx] not in (None, "None"):
+            return _checked_cb(f"btn_{result[idx]}_{auth}_{user}")
+        return None
+
+    row = nav_row(related_cb(3), related_cb(4), prev_label="Prequel", next_label="Sequel")
     return [row] if row else []
 
 
@@ -1079,25 +1067,12 @@ def _pagination_buttons(
     media: str, query_suffix: str, list_page: int, has_next: bool, auth: bool, user: int
 ) -> list:
     """Prev/Next buttons for a paginated search result (`page_` callbacks)."""
-    row = []
-    if list_page > 1:
-        row.append(
-            InlineKeyboardButton(
-                text="Prev",
-                callback_data=_checked_cb(
-                    f"page_{media}{query_suffix}_{list_page - 1}_{auth}_{user}"
-                ),
-            )
-        )
-    if has_next:
-        row.append(
-            InlineKeyboardButton(
-                text="Next",
-                callback_data=_checked_cb(
-                    f"page_{media}{query_suffix}_{list_page + 1}_{auth}_{user}"
-                ),
-            )
-        )
+    row = page_nav_row(
+        list_page,
+        has_next,
+        _checked_cb(f"page_{media}{query_suffix}_{list_page - 1}_{auth}_{user}"),
+        _checked_cb(f"page_{media}{query_suffix}_{list_page + 1}_{auth}_{user}"),
+    )
     return [row] if row else []
 
 
@@ -1108,7 +1083,7 @@ def get_btns(
     list_query: str | None = None,
     list_page: int | None = None,
     auth: bool = False,
-    sfw: str = "False",
+    hide_adult: bool = False,
 ) -> InlineKeyboardMarkup:
     """Build inline action and pagination keyboard for AniList/schedule cards.
 
@@ -1124,14 +1099,19 @@ def get_btns(
 
     where meta is [media_id, in_list, list_entry_id, is_fav, "True"/"False" adult].
     `list_query`/`list_page` are set for paginated searches and are threaded into
-    every callback so a button can rebuild the same page. `sfw` is the string
-    "True" when an 18+ card is being hidden in a filtered group; it then drops the
-    buttons that would reveal the content.
+    every callback so a button can rebuild the same page. `hide_adult` is set when
+    an 18+ card is being hidden in a filtered group; it then drops the buttons
+    that would reveal the content.
+
+    Other keyboards (archive, staff, trace.moe, SauceNAO, watch order, browse...)
+    have their own builders next to their handlers; they share the row pieces
+    in `utils/tg.py` (`nav_row`, `page_nav_row`, `tab_label`) instead of being
+    folded into this function.
     """
     buttons = []
     query_suffix = f"_{list_query}" if list_query is not None else ""
     page_suffix = f"_{list_page}" if list_page is not None else ""
-    if media == "ANIME" and sfw == "False":
+    if media == "ANIME" and not hide_adult:
         buttons.append([
             InlineKeyboardButton(
                 "Characters",
@@ -1171,12 +1151,12 @@ def get_btns(
         ])
     elif media == "SCHEDULED":
         buttons.extend(_scheduled_buttons(result[0], user))
-    elif media == "MANGA" and sfw == "False":
+    elif media == "MANGA" and not hide_adult:
         buttons.append([InlineKeyboardButton("More Info", url=result[1][2])])
-    elif media == "AIRING" and sfw == "False":
+    elif media == "AIRING" and not hide_adult:
         buttons.append([InlineKeyboardButton("More Info", url=result[1][0])])
 
-    if auth is True and media != "SCHEDULED" and sfw == "False":
+    if auth is True and media != "SCHEDULED" and not hide_adult:
         buttons.append(
             get_auth_btns(media, user, result[2], list_page=list_page, list_query=list_query)
         )
@@ -1361,6 +1341,7 @@ async def _files_differ(first_path: str | None, second_path: str | None) -> bool
 
 async def _cleanup_pic_refresh(paths, messages) -> None:
     """Delete the temporary downloads and Saved Messages made while checking a poster."""
+    user_client = anibot.user_client
     for path in paths:
         if path and os.path.exists(path):
             try:
@@ -1370,13 +1351,14 @@ async def _cleanup_pic_refresh(paths, messages) -> None:
     msg_ids = [msg.id for msg in messages if msg is not None]
     if msg_ids:
         try:
-            await user.delete_messages("me", msg_ids)
+            await user_client.delete_messages("me", msg_ids)
         except RPCError as exc:
             logger.debug("Failed to delete temp Saved Messages: %s", exc)
 
 
 async def _refresh_pic_link(link: str, cur_ts: float) -> None:
     """Compare a poster with a cache-busted copy and ask @webpagebot to refresh it if they differ."""
+    user_client = anibot.user_client
     me_msg = None
     orig_msg = None
     orig_path = None
@@ -1384,25 +1366,25 @@ async def _refresh_pic_link(link: str, cur_ts: float) -> None:
     try:
         sep = "&" if "?" in link else "?"
         me_msg = await _user_call(
-            lambda: user.send_photo("me", f"{link}{sep}a={cur_ts}")
+            lambda: user_client.send_photo("me", f"{link}{sep}a={cur_ts}")
         )
-        orig_msg = await _user_call(lambda: user.send_photo("me", link))
+        orig_msg = await _user_call(lambda: user_client.send_photo("me", link))
         await PIC_DB.update_one(
             {"_id": link},
             {"$setOnInsert": {"_id": link}},
             upsert=True,
         )
         await asyncio.sleep(7)
-        orig_path = await user.download_media(
+        orig_path = await user_client.download_media(
             orig_msg.photo,
             file_name=os.path.join(DOWN_PATH, f"{rand_key()}_1.png"),
         )
-        busted_path = await user.download_media(
+        busted_path = await user_client.download_media(
             me_msg.photo,
             file_name=os.path.join(DOWN_PATH, f"{rand_key()}_2.png"),
         )
         if await _files_differ(orig_path, busted_path):
-            await _user_call(lambda: user.send_message("webpagebot", link))
+            await _user_call(lambda: user_client.send_message("webpagebot", link))
     except Exception:
         logger.warning("Failed to refresh webpage preview cache for %s", link, exc_info=True)
     finally:
@@ -1411,7 +1393,7 @@ async def _refresh_pic_link(link: str, cur_ts: float) -> None:
 
 async def update_pics_cache() -> None:
     """Refresh stale Telegram link previews for queued poster URLs once per month."""
-    if not has_user or user is None:
+    if anibot.user_client is None:
         return
     now = datetime.now(UTC)
     cur_month = now.month
@@ -1455,7 +1437,7 @@ helper_scheduler.add_job(remove_useless_elements, "interval", minutes=3)
 
 def start_helper_scheduler() -> None:
     """Start the background preview cache scheduler when a user session is active."""
-    if has_user and not helper_scheduler.running:
+    if anibot.user_client is not None and not helper_scheduler.running:
         helper_scheduler.start()
 
 

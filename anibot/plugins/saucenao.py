@@ -10,8 +10,6 @@ from pyrogram import Client
 from pyrogram.errors import (
     MessageNotModified,
     RPCError,
-    WebpageCurlFailed,
-    WebpageMediaEmpty,
 )
 from pyrogram.types import (
     CallbackQuery,
@@ -33,6 +31,7 @@ from ..utils.helper import (
     on_command,
     rand_key,
 )
+from ..utils.tg import URL_MEDIA_ERRORS, failed_pic, nav_row
 
 SAUCENAO_URL = "https://saucenao.com/search.php"
 SAUCE_CACHE: BoundedDict = BoundedDict(maxsize=300)
@@ -84,16 +83,10 @@ def _source_link_rows(ext_urls: list) -> list[list[InlineKeyboardButton]]:
 
 
 def _sauce_nav_row(index: int, total: int, key: str, user: int) -> list[InlineKeyboardButton]:
-    nav_row: list[InlineKeyboardButton] = []
-    if index > 0:
-        nav_row.append(
-            InlineKeyboardButton("Prev", callback_data=f"sauce_{index - 1}_{key}_{user}")
-        )
-    if index + 1 < total:
-        nav_row.append(
-            InlineKeyboardButton("Next", callback_data=f"sauce_{index + 1}_{key}_{user}")
-        )
-    return nav_row
+    return nav_row(
+        f"sauce_{index - 1}_{key}_{user}" if index > 0 else None,
+        f"sauce_{index + 1}_{key}_{user}" if index + 1 < total else None,
+    )
 
 
 def _format_sauce_result(payload: dict, index: int, key: str, user: int):
@@ -203,7 +196,7 @@ async def sauce_cmd(client: Client, message: Message):
         try:
             await message.reply_photo(thumb, caption=caption, reply_markup=markup)
             return
-        except (WebpageMediaEmpty, WebpageCurlFailed):
+        except URL_MEDIA_ERRORS:
             pass
     await message.reply_text(
         caption,
@@ -241,16 +234,18 @@ async def sauce_cb(client: Client, cq: CallbackQuery):
     caption, thumb, markup = _format_sauce_result(payload, index, cache_key, user_id)
     with suppress(MessageNotModified):
         if cq.message and cq.message.photo:
-            if thumb:
-                try:
-                    await cq.edit_message_media(
-                        InputMediaPhoto(thumb, caption=caption),
-                        reply_markup=markup,
-                    )
-                except (WebpageMediaEmpty, WebpageCurlFailed):
-                    await cq.edit_message_caption(caption, reply_markup=markup)
-            else:
-                await cq.edit_message_caption(caption, reply_markup=markup)
+            # Always swap the picture: editing only the caption would leave the
+            # previous match's thumbnail above this match's details and links.
+            try:
+                await cq.edit_message_media(
+                    InputMediaPhoto(thumb or failed_pic, caption=caption),
+                    reply_markup=markup,
+                )
+            except URL_MEDIA_ERRORS:
+                await cq.edit_message_media(
+                    InputMediaPhoto(failed_pic, caption=caption),
+                    reply_markup=markup,
+                )
         else:
             await cq.edit_message_text(
                 caption,

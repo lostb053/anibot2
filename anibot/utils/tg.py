@@ -1,0 +1,160 @@
+"""Small Telegram send/edit wrappers and keyboard pieces shared by the plugins.
+
+Each one wraps something every plugin did the same way: replies that delete
+themselves, button-press edits where "message not modified" is harmless, photos
+that fall back to a placeholder when Telegram cannot fetch the URL, and the
+Prev/Next and tab rows of paged keyboards. They make the same API calls as
+before, so they add no requests or retries.
+"""
+
+import asyncio
+from contextlib import suppress
+from typing import Any
+
+from pyrogram.enums import ParseMode
+from pyrogram.errors import (
+    MediaEmpty,
+    MessageNotModified,
+    RPCError,
+    WebpageCurlFailed,
+    WebpageMediaEmpty,
+)
+from pyrogram.types import (
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    LinkPreviewOptions,
+    Message,
+)
+
+# Shown when a cover/preview URL is missing or Telegram cannot fetch it.
+failed_pic = "https://telegra.ph/file/09733b49f3a9d5b147d21.png"
+# Shown instead of an 18+ result in groups with the 18+ filter on.
+no_pic = [
+    "https://telegra.ph/file/0d2097f442e816ba3f946.jpg",
+    "https://telegra.ph/file/5a152016056308ef63226.jpg",
+    "https://telegra.ph/file/d2bf913b18688c59828e9.jpg",
+    "https://telegra.ph/file/d53083ea69e84e3b54735.jpg",
+    "https://telegra.ph/file/b5eb1e3606b7d2f1b491f.jpg",
+]
+
+# Telegram could not use the media at the given URL (unreachable, not media, or
+# empty). Every photo/preview send falls back to `failed_pic` on these.
+URL_MEDIA_ERRORS = (WebpageMediaEmpty, WebpageCurlFailed, MediaEmpty)
+
+
+def normalize_markup(
+    markup: InlineKeyboardMarkup | list | str | None,
+) -> InlineKeyboardMarkup | None:
+    """Coerce list/empty-string button structures into `InlineKeyboardMarkup | None`."""
+    if not markup:
+        return None
+    if isinstance(markup, InlineKeyboardMarkup):
+        return markup
+    if isinstance(markup, list):
+        return InlineKeyboardMarkup(markup)
+    return None
+
+
+async def reply_temp(message: Message, text: str, delay: float = 5.0) -> None:
+    """Reply with `text`, then delete that reply after `delay` seconds."""
+    sent = await message.reply_text(text)
+    await asyncio.sleep(delay)
+    with suppress(RPCError):
+        await sent.delete()
+
+
+async def edit_text_safe(
+    callback_query: CallbackQuery,
+    text: str,
+    reply_markup: InlineKeyboardMarkup | list | str | None = None,
+    disable_web_page_preview: bool | None = None,
+    parse_mode: ParseMode | None = None,
+) -> None:
+    """Edit the pressed button's message text, ignoring `MessageNotModified`.
+
+    Pressing a button that would show the same page again is normal, and
+    Telegram rejects an edit that changes nothing.
+    """
+    extra_kwargs: dict[str, Any] = {}
+    if disable_web_page_preview is not None:
+        extra_kwargs["link_preview_options"] = LinkPreviewOptions(
+            is_disabled=disable_web_page_preview
+        )
+    if parse_mode is not None:
+        extra_kwargs["parse_mode"] = parse_mode
+    with suppress(MessageNotModified):
+        await callback_query.edit_message_text(
+            text, reply_markup=normalize_markup(reply_markup), **extra_kwargs
+        )
+
+
+async def edit_caption_safe(
+    callback_query: CallbackQuery,
+    caption: str,
+    reply_markup: InlineKeyboardMarkup | list | str | None = None,
+) -> None:
+    """Edit the pressed button's message caption, ignoring `MessageNotModified`."""
+    with suppress(MessageNotModified):
+        await callback_query.edit_message_caption(
+            caption, reply_markup=normalize_markup(reply_markup)
+        )
+
+
+async def edit_markup_safe(
+    callback_query: CallbackQuery,
+    reply_markup: InlineKeyboardMarkup | list | None,
+) -> None:
+    """Edit only the pressed button's keyboard, ignoring `MessageNotModified`."""
+    with suppress(MessageNotModified):
+        await callback_query.edit_message_reply_markup(
+            reply_markup=normalize_markup(reply_markup)
+        )
+
+
+async def send_photo_or_fallback(client, chat_id: int, photo, **kwargs) -> bool:
+    """Send `photo`, or `failed_pic` if Telegram cannot fetch it.
+
+    Returns True when the placeholder was sent, so callers can log the bad URL.
+    """
+    try:
+        await client.send_photo(chat_id, photo, **kwargs)
+        return False
+    except URL_MEDIA_ERRORS:
+        await client.send_photo(chat_id, failed_pic, **kwargs)
+        return True
+
+
+# ---------------------------------------------------------------------------
+# Keyboard building blocks
+# ---------------------------------------------------------------------------
+
+
+def nav_row(
+    prev_cb: str | None,
+    next_cb: str | None,
+    prev_label: str = "Prev",
+    next_label: str = "Next",
+) -> list[InlineKeyboardButton]:
+    """A [Prev, Next] button row. A side whose callback is None is left out.
+
+    Returns [] when both are None, so callers can skip empty rows with `if row:`.
+    """
+    row: list[InlineKeyboardButton] = []
+    if prev_cb is not None:
+        row.append(InlineKeyboardButton(prev_label, callback_data=prev_cb))
+    if next_cb is not None:
+        row.append(InlineKeyboardButton(next_label, callback_data=next_cb))
+    return row
+
+
+def page_nav_row(
+    page: int, has_next: bool, prev_cb: str, next_cb: str
+) -> list[InlineKeyboardButton]:
+    """[Prev, Next] for 1-based pages: Prev from page 2 on, Next while `has_next`."""
+    return nav_row(prev_cb if page > 1 else None, next_cb if has_next else None)
+
+
+def tab_label(label: str, active: bool) -> str:
+    """Mark the selected tab of a switcher row as `• Label •`."""
+    return f"• {label} •" if active else label

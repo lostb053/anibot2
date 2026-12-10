@@ -1177,26 +1177,35 @@ async def unban_user_cmd(client: Client, message: Message):
 async def migrate_group_settings(old_id: int, new_id: int) -> int:
     """Move a group's stored settings from its old chat ID to its new one.
 
-    A document already stored under the new ID wins (the group may have been used
-    or reconfigured after the upgrade). Returns how many documents were moved.
+    Each old document is claimed with find_one_and_delete, so when Telegram's two
+    migrate messages are handled at the same time only one handler moves it (and
+    a later delivery can't bring back a setting an admin changed since). If
+    writing it under the new ID fails, it is put back under the old ID. A document
+    already stored under the new ID wins. Returns how many documents were moved.
     """
     if old_id == new_id:
         return 0
     moved = 0
-    for collection in _GROUP_KEYED_COLLECTIONS:
-        doc = await collection.find_one({"_id": old_id})
-        if doc is None:
-            continue
-        fields = {key: value for key, value in doc.items() if key != "_id"}
-        await collection.update_one(
-            {"_id": new_id}, {"$setOnInsert": fields}, upsert=True
-        )
-        await collection.delete_one({"_id": old_id})
-        moved += 1
-    for chat_id in (old_id, new_id):
-        invalidate_sfw_cache(chat_id)
-        invalidate_group_ui_cache(chat_id)
-        invalidate_disabled_cmds_cache(chat_id)
+    try:
+        for collection in _GROUP_KEYED_COLLECTIONS:
+            doc = await collection.find_one_and_delete({"_id": old_id})
+            if doc is None:
+                continue
+            fields = {key: value for key, value in doc.items() if key != "_id"}
+            try:
+                await collection.update_one(
+                    {"_id": new_id}, {"$setOnInsert": fields}, upsert=True
+                )
+            except Exception:
+                with suppress(Exception):
+                    await collection.insert_one(doc)
+                raise
+            moved += 1
+    finally:
+        for chat_id in (old_id, new_id):
+            invalidate_sfw_cache(chat_id)
+            invalidate_group_ui_cache(chat_id)
+            invalidate_disabled_cmds_cache(chat_id)
     return moved
 
 

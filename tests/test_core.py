@@ -1562,12 +1562,16 @@ class TestResourceUse(unittest.TestCase):
                 if query["_id"] not in stored:
                     stored[query["_id"]] = {"_id": query["_id"], **update["$setOnInsert"]}
 
-            async def delete_one(query):
-                stored.pop(query["_id"], None)
+            async def find_one_and_delete(query):
+                return stored.pop(query["_id"], None)
+
+            async def insert_one(doc):
+                stored[doc["_id"]] = doc
 
             coll = mock.MagicMock(find_one=mock.AsyncMock(side_effect=find_one),
                                   update_one=mock.AsyncMock(side_effect=update_one),
-                                  delete_one=mock.AsyncMock(side_effect=delete_one))
+                                  find_one_and_delete=mock.AsyncMock(side_effect=find_one_and_delete),
+                                  insert_one=mock.AsyncMock(side_effect=insert_one))
             coll.stored = stored
             return coll
 
@@ -1590,6 +1594,16 @@ class TestResourceUse(unittest.TestCase):
         client.send_message.assert_awaited_once()
         self.assertEqual(client.send_message.await_args.args[0], new_id)
         self.assertIn(str(new_id), client.send_message.await_args.args[1])
+
+        # A failed write puts the document back under the old ID and still clears caches.
+        failing = fake_coll([{"_id": old_id}])
+        failing.update_one.side_effect = RuntimeError("write failed")
+        with mock.patch.object(bot, "_GROUP_KEYED_COLLECTIONS", (failing,)), \
+                mock.patch.object(bot, "invalidate_sfw_cache") as invalidate, \
+                self.assertRaises(RuntimeError):
+            await bot.migrate_group_settings(old_id, new_id)
+        self.assertEqual(failing.stored, {old_id: {"_id": old_id}})
+        self.assertEqual({call.args[0] for call in invalidate.call_args_list}, {old_id, new_id})
 
     @async_test
     async def test_crunchyroll_toggle_lives_under_headlines(self):

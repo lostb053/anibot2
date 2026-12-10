@@ -538,6 +538,15 @@ class TestProgressButtons(unittest.TestCase):
 
 
 class TestHelperUtilities(unittest.TestCase):
+    def test_chunk_lines_respects_budget_and_separator(self):
+        from anibot.utils.helper import chunk_lines
+
+        self.assertEqual(chunk_lines([], 10), [])
+        self.assertEqual(chunk_lines(["aaa", "bbb", "ccc"], 7), ["aaa\nbbb", "ccc"])
+        self.assertEqual(chunk_lines(["aa", "bb", "cc"], 6, sep=", "), ["aa, bb", "cc"])
+        # An item longer than the budget is kept whole, on its own.
+        self.assertEqual(chunk_lines(["x" * 12, "y"], 5), ["x" * 12, "y"])
+
     def test_get_btns_worst_case_callback_lengths(self):
         from anibot.utils.helper import get_btns
 
@@ -2102,6 +2111,23 @@ class TestDataParserAsync(unittest.TestCase):
         self.addCleanup(env_patch.stop)
         os.environ.pop("PREFERRED_LANGUAGE", None)
         os.environ.pop("PREFFERED_LANGUAGE", None)
+
+    @async_test
+    async def test_get_all_tags_splits_under_telegram_limit(self):
+        # AniList has ~360 SFW tags; joined they run past 4096 characters.
+        tags = [f"Tag Name {n:03d}" for n in range(400)]
+        with _patch_dp("_fetch_tag_catalog", mock.AsyncMock(return_value=(tags, ["Nudity"], {"nudity"}))):
+            messages = await self.dp.get_all_tags("/gettags")
+            nsfw = await self.dp.get_all_tags("/gettags nsfw")
+        self.assertGreater(len(messages), 1)
+        self.assertTrue(messages[0].startswith("**Tags List:**\n\n`"))
+        for msg in messages:
+            self.assertLessEqual(len(msg), 4096)
+            self.assertTrue(msg.endswith("`"))
+            self.assertEqual(msg.count("`"), 2)
+        listed = ", ".join(m.split("`")[1] for m in messages).split(", ")
+        self.assertEqual(listed, tags)
+        self.assertEqual(nsfw, ["**Tags List:**\n\n`Nudity`"])
 
     @async_test
     async def test_check_if_adult_null_safe(self):

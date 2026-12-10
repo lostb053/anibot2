@@ -1279,12 +1279,13 @@ async def list_tags_genres_cmd(client: Client, message: Message):
     if await is_sfw_chat(chat_id) and "nsfw" in raw_text.lower():
         await message.reply_text("No nsfw allowed here!!!")
         return
-    reply_text = (
+    replies = (
         await get_all_tags(raw_text)
         if command_name == "gettags"
-        else await get_all_genres()
+        else [await get_all_genres()]
     )
-    await message.reply_text(reply_text)
+    for reply_text in replies:
+        await message.reply_text(reply_text)
 
 
 # ---------------------------------------------------------------------------

@@ -63,6 +63,7 @@ from ..utils.helper import (
     PRIVATE_ONLY,
     SFW_GROUPS,
     USER_RATE_LIMITS,
+    chunk_lines,
     clear_guard_caches,
     clog,
     get_btns,
@@ -608,7 +609,6 @@ async def app_cmd(client: Client, message: Message):
 
 # Supergroups and channels are -100..., basic groups a shorter negative number.
 _CONNECT_ID_RE = re.compile(r"-[0-9]{1,16}")
-_LISTING_CHAR_BUDGET = 3800  # leaves room under Telegram's 4096-character limit
 _MAX_IDS_PER_CMD = 10
 
 CONNECT_HELP_TEXT = HELP_DICT["Connect"]
@@ -717,7 +717,7 @@ async def connect_(client: Client, message: Message):
         lines.append(f"Only the first {_MAX_IDS_PER_CMD} IDs were handled.")
     if invalid:
         lines.append("IDs look like `-1001234567890`. See /connect for help.")
-    for chunk in _chunk_lines(lines, _LISTING_CHAR_BUDGET):
+    for chunk in chunk_lines(lines):
         await message.reply_text(chunk)
 
 
@@ -753,24 +753,9 @@ async def connected_cmd(client: Client, message: Message):
     entries.insert(0, f"<b>Your connected chats ({len(docs)})</b>")
     entries.append("\nRemove one with /disconnect <code>id</code>.")
     # Every link is listed; long lists go out as several messages under Telegram's limit.
-    for chunk in _chunk_lines(entries, _LISTING_CHAR_BUDGET):
+    for chunk in chunk_lines(entries):
         await message.reply_text(chunk, parse_mode=ParseMode.HTML)
 
-
-def _chunk_lines(lines: list[str], budget: int) -> list[str]:
-    """Join lines into messages of at most `budget` characters each."""
-    chunks: list[str] = []
-    current: list[str] = []
-    size = 0
-    for line in lines:
-        if current and size + len(line) + 1 > budget:
-            chunks.append("\n".join(current))
-            current, size = [], 0
-        current.append(line)
-        size += len(line) + 1
-    if current:
-        chunks.append("\n".join(current))
-    return chunks
 
 
 @on_button(r"^help_(.*)")

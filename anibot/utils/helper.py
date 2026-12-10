@@ -60,6 +60,7 @@ SFW_GROUPS = get_collection("SFW_GROUPS")
 OAUTH_STATE_TTL_SECONDS = 600
 
 _MAX_TG_TEXT_LEN = 4096
+LISTING_CHAR_BUDGET = 3800  # leaves room under Telegram's 4096-character limit
 _MAX_CALLBACK_BYTES = 64
 _GUARD_CACHE_TTL = 60.0
 
@@ -69,6 +70,27 @@ def truncate_text(text: str, limit: int = _MAX_TG_TEXT_LEN) -> str:
     if len(text) <= limit:
         return text
     return text[: max(1, limit - 3)] + "..."
+
+
+def chunk_lines(
+    lines: list[str], budget: int = LISTING_CHAR_BUDGET, sep: str = "\n"
+) -> list[str]:
+    """Join `lines` with `sep` into messages of at most `budget` characters each.
+
+    Items are never split, so one item longer than `budget` gets a message of its own.
+    """
+    chunks: list[str] = []
+    current: list[str] = []
+    size = 0
+    for line in lines:
+        if current and size + len(sep) + len(line) > budget:
+            chunks.append(sep.join(current))
+            current, size = [], 0
+        size += len(line) + (len(sep) if current else 0)
+        current.append(line)
+    if current:
+        chunks.append(sep.join(current))
+    return chunks
 
 
 async def cache_set(key: str, value: Any) -> None:

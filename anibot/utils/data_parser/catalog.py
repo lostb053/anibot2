@@ -7,7 +7,7 @@ from typing import Any
 
 from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
-from ..helper import is_sfw_chat
+from ..helper import chunk_lines, is_sfw_chat
 from ..tg import page_nav_row
 from ._core import (
     _FALLBACK_IMAGE_URL,
@@ -167,14 +167,20 @@ async def get_studio_animes(
     return "\n".join(lines), InlineKeyboardMarkup(button_rows)
 
 
-async def get_all_tags(text: str | None = None) -> str:
-    """Return formatted list of SFW (or NSFW if 'nsfw' in text) AniList media tags."""
+async def get_all_tags(text: str | None = None) -> list[str]:
+    """Return SFW (or NSFW if 'nsfw' in text) AniList tag names as one or more messages.
+
+    The SFW list alone is past Telegram's 4096-character limit, so it is split
+    into several messages, each with its own code span.
+    """
     sfw_tags, nsfw_tags, _ = await _fetch_tag_catalog()
     want_nsfw = text is not None and "nsfw" in text.lower()
     selected_tags = nsfw_tags if want_nsfw else sfw_tags
     if not selected_tags:
-        return "**Tags List:**\n\nNo tags available."
-    return f"**Tags List:**\n\n`{', '.join(selected_tags)}`"
+        return ["**Tags List:**\n\nNo tags available."]
+    messages = [f"`{chunk}`" for chunk in chunk_lines(selected_tags, sep=", ")]
+    messages[0] = f"**Tags List:**\n\n{messages[0]}"
+    return messages
 
 
 async def get_all_genres() -> str:

@@ -1547,6 +1547,54 @@ class TestResourceUse(unittest.TestCase):
         self.assertEqual(topic_ids, {-1001: None})
 
     @async_test
+    async def test_crunchyroll_toggle_lives_under_headlines(self):
+        from anibot.plugins import anilist
+
+        chat_id = -100778
+
+        def fake_coll():
+            stored = {}
+
+            async def find_one(doc):
+                return stored.get(doc["_id"])
+
+            async def insert_one(doc):
+                stored[doc["_id"]] = doc
+
+            async def find_one_and_delete(doc):
+                return stored.pop(doc["_id"], None)
+
+            coll = mock.MagicMock(find_one=mock.AsyncMock(side_effect=find_one),
+                                  insert_one=mock.AsyncMock(side_effect=insert_one),
+                                  find_one_and_delete=mock.AsyncMock(side_effect=find_one_and_delete))
+            coll.stored = stored
+            return coll
+
+        livechart, mal, crunchy = fake_coll(), fake_coll(), fake_coll()
+        feeds = (("lchd", "LiveChart", livechart), ("malhd", "MyAnimeList", mal),
+                 ("cr", "Crunchyroll", crunchy))
+        edit = mock.AsyncMock()
+        cq = SimpleNamespace(data=f"headlines_cr_{chat_id}", answer=mock.AsyncMock())
+        with mock.patch.object(anilist, "_HEADLINE_FEEDS", feeds), \
+                mock.patch.object(anilist, "_require_callback_admin", mock.AsyncMock(return_value=True)), \
+                mock.patch.object(anilist, "edit_text_safe", edit):
+            await anilist.headlines_btn(None, cq)
+            self.assertIn(chat_id, crunchy.stored)
+            self.assertEqual(livechart.stored, {})
+            rows = edit.await_args.kwargs["reply_markup"].inline_keyboard
+            labels = [row[0].text for row in rows]
+            self.assertEqual(labels, ["LiveChart: OFF", "MyAnimeList: OFF", "Crunchyroll: ON", "Back"])
+            await anilist.headlines_btn(None, cq)
+            self.assertEqual(crunchy.stored, {})
+
+        with mock.patch.object(anilist, "is_sfw_chat", mock.AsyncMock(return_value=False)), \
+                mock.patch.object(anilist, "AIRING_GROUPS", fake_coll()):
+            keyboard = await anilist._build_settings_keyboard(chat_id)
+        callbacks = [row[0].callback_data for row in keyboard.inline_keyboard]
+        self.assertNotIn(f"settogl_cr_{chat_id}", callbacks)
+        self.assertIn(f"headlines_call_{chat_id}", callbacks)
+
+    @async_test
     async def test_sfw_check_is_cached_and_settings_toggle_applies_at_once(self):
         from anibot.plugins import anilist
         from anibot.utils import helper

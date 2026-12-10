@@ -230,6 +230,7 @@ function setBack() {
 function closeSheets() { document.querySelectorAll(".sheet, .sheet-bg").forEach((el) => el.remove()); }
 function render() {
   state.nav += 1;
+  state.redrawOnClose = false;
   closeSheets();
   const view = $("#view");
   view.replaceChildren();
@@ -372,7 +373,8 @@ async function loadTaxonomy() {
 function openFilters() {
   const d = state.discover;
   const f = JSON.parse(JSON.stringify(d.filters));
-  const bg = h("div", { class: "sheet-bg", onclick: close });
+  // Tapping outside cancels; a redraw held back while the sheet was open runs now.
+  const bg = h("div", { class: "sheet-bg", onclick: () => { close(); if (state.redrawOnClose) render(); } });
   const sheet = h("div", { class: "sheet" }, h("div", { class: "grab" }), spinner());
   document.body.append(bg, sheet);
   function close() { bg.remove(); sheet.remove(); }
@@ -592,7 +594,8 @@ function listEditor(m) {
         const body = { mediaId: m.id, status: draft.status, progress: draft.progress, score: draft.score };
         m.mediaListEntry = (await api("save", body)).entry;
         haptic("medium"); toast("Saved to AniList");
-        if (!entry.id) { closeSheets(); box.replaceWith(listEditor(m)); return; }  // now in the list: show Delete
+        // Now in the list: show Delete. Skip if the user already left this editor.
+        if (!entry.id) { if (box.isConnected) { closeSheets(); box.replaceWith(listEditor(m)); } return; }
       } catch (err) { toast(err.message); }
       save.disabled = false; progressText.disabled = false; if (remove) remove.disabled = false;
     } }, entry.status ? "Update" : "Add to list");
@@ -610,8 +613,7 @@ function listEditor(m) {
         await api("delete", { entryId: entry.id });
         m.mediaListEntry = null;
         haptic("medium"); toast("Deleted from your list");
-        closeSheets();
-        box.replaceWith(listEditor(m));
+        if (box.isConnected) { closeSheets(); box.replaceWith(listEditor(m)); }  // skip if the user already left
         return;
       } catch (err) { toast(err.message); }
       remove.disabled = false; save.disabled = false; progressText.disabled = false;
@@ -819,7 +821,10 @@ function settingsPage(view) {
       state.settingsLoaded = true;
       state.taxonomy = null; state.taxonomyGen += 1; state.searchSeq += 1; state.discover.loaded = false;
       // If the user already went back to Discover, its search was just invalidated: start a fresh one.
-      if (!state.stack.length && state.tab === "discover") render();
+      // Hold the redraw while the filter sheet is open, so unapplied filter edits survive.
+      if (!state.stack.length && state.tab === "discover") {
+        if (document.querySelector(".sheet")) state.redrawOnClose = true; else render();
+      }
       toast(want ? "Adult content on" : "Adult content off");
     } catch (err) { e.target.checked = !want; toast(err.message); }
     box.disabled = false;

@@ -1184,7 +1184,8 @@ async def migrate_group_settings(old_id: int, new_id: int) -> int:
     when Telegram's two migrate messages arrive together only one handler moves the
     settings, and a later delivery can't bring back one an admin changed since.
     Each document is written under the new ID before the old one is deleted, so a
-    failure part-way leaves a copy behind instead of losing it. A document already
+    failure part-way leaves a copy behind instead of losing it, and releases the
+    claim so the next delivery finishes the move. A document already
     stored under the new ID wins. Returns how many documents were moved.
     """
     if old_id == new_id:
@@ -1207,6 +1208,12 @@ async def migrate_group_settings(old_id: int, new_id: int) -> int:
             )
             await collection.delete_one({"_id": old_id})
             moved += 1
+    except Exception:
+        # Release the claim so the other migrate message can finish the move. Only
+        # documents not moved yet are still under the old ID, so nothing comes back.
+        with suppress(Exception):
+            await GROUP_MIGRATIONS.delete_one({"_id": old_id})
+        raise
     finally:
         for chat_id in (old_id, new_id):
             invalidate_sfw_cache(chat_id)

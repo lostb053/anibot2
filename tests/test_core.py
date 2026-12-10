@@ -1605,16 +1605,27 @@ class TestResourceUse(unittest.TestCase):
         self.assertEqual(client.send_message.await_args.args[0], new_id)
         self.assertIn(str(new_id), client.send_message.await_args.args[1])
 
-        # A failed write keeps the old document and still clears caches.
+        # A failed write keeps the old document, clears caches and releases the
+        # claim, so the next delivery finishes the move.
+        claims.clear()
+
+        async def release(query):
+            claims.discard(query["_id"])
+
+        migrations.delete_one = mock.AsyncMock(side_effect=release)
         failing = fake_coll([{"_id": old_id}])
+        update_ok = failing.update_one.side_effect
         failing.update_one.side_effect = RuntimeError("write failed")
         with mock.patch.object(bot, "_GROUP_KEYED_COLLECTIONS", (failing,)), \
-                mock.patch.object(bot, "GROUP_MIGRATIONS", mock.MagicMock(insert_one=mock.AsyncMock())), \
-                mock.patch.object(bot, "invalidate_sfw_cache") as invalidate, \
-                self.assertRaises(RuntimeError):
-            await bot.migrate_group_settings(old_id, new_id)
-        self.assertEqual(failing.stored, {old_id: {"_id": old_id}})
-        self.assertEqual({call.args[0] for call in invalidate.call_args_list}, {old_id, new_id})
+                mock.patch.object(bot, "GROUP_MIGRATIONS", migrations):
+            with mock.patch.object(bot, "invalidate_sfw_cache") as invalidate, \
+                    self.assertRaises(RuntimeError):
+                await bot.migrate_group_settings(old_id, new_id)
+            self.assertEqual(failing.stored, {old_id: {"_id": old_id}})
+            self.assertEqual({call.args[0] for call in invalidate.call_args_list}, {old_id, new_id})
+            failing.update_one.side_effect = update_ok
+            self.assertEqual(await bot.migrate_group_settings(old_id, new_id), 1)
+        self.assertEqual(failing.stored, {new_id: {"_id": new_id}})
 
     @async_test
     async def test_crunchyroll_toggle_lives_under_headlines(self):

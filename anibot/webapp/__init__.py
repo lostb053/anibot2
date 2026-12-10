@@ -233,10 +233,14 @@ query { Viewer { id name siteUrl avatar { large } options { titleLanguage } } }
 LIST_QUERY = """
 query ($userId: Int, $type: MediaType, $status: MediaListStatus) {
   MediaListCollection(userId: $userId, type: $type, status: $status, sort: UPDATED_TIME_DESC) {
-    lists { entries { id status progress score(format: POINT_10_DECIMAL)
+    lists { entries { id status progress score(format: POINT_10_DECIMAL) updatedAt
       media {""" + _MEDIA_CARD + """} } }
   }
 }
+"""
+
+DELETE_ENTRY_MUTATION = """
+mutation ($id: Int) { DeleteMediaListEntry(id: $id) { deleted } }
 """
 
 SAVE_ENTRY_MUTATION = """
@@ -426,19 +430,28 @@ async def _viewer(user_id: int, query: QueryFn, is_linked: Callable[[int], Await
 
 
 async def op_list(body: dict, user_id: int, query: QueryFn, is_linked) -> dict:
-    """The linked user's AniList entries for one media type and status (default CURRENT)."""
+    """The linked user's AniList entries for one media type, optionally narrowed to one status.
+
+    With no status, every list is fetched and merged, newest update first. An entry that also
+    sits in a custom list comes back once per list, so entries are de-duplicated by ID.
+    """
     viewer = await _viewer(user_id, query, is_linked)
     if not viewer:
         raise ApiError("Link your AniList account with /auth in the bot first.", status=401)
     variables = {
         "userId": viewer["id"],
         "type": _choice(body, "type", MEDIA_TYPES, "ANIME"),
-        "status": _choice(body, "status", LIST_STATUSES, "CURRENT"),
+        "status": _choice(body, "status", LIST_STATUSES),
     }
     data = _data_or_raise(await query(LIST_QUERY, variables, auth=True, user=user_id))
     lists = (data.get("MediaListCollection") or {}).get("lists") or []
-    entries = [entry for group in lists for entry in (group or {}).get("entries") or []]
-    return {"entries": entries}
+    entries: dict[Any, dict] = {}
+    for group in lists:
+        for entry in (group or {}).get("entries") or []:
+            if entry:
+                entries.setdefault(entry.get("id"), entry)
+    ordered = sorted(entries.values(), key=lambda entry: entry.get("updatedAt") or 0, reverse=True)
+    return {"entries": ordered}
 
 
 async def op_save(body: dict, user_id: int, query: QueryFn, is_linked) -> dict:
@@ -465,6 +478,19 @@ async def op_save(body: dict, user_id: int, query: QueryFn, is_linked) -> dict:
         raise ApiError("Nothing to save")
     data = _data_or_raise(await query(SAVE_ENTRY_MUTATION, variables, auth=True, user=user_id))
     return {"entry": data.get("SaveMediaListEntry")}
+
+
+async def op_delete(body: dict, user_id: int, query: QueryFn, is_linked) -> dict:
+    """Remove one of the linked user's list entries. AniList only lets a token delete its own."""
+    if not await is_linked(user_id):
+        raise ApiError("Link your AniList account with /auth in the bot first.", status=401)
+    entry_id = _int(body, "entryId", 1, 2**31 - 1)
+    if entry_id is None:
+        raise ApiError("Invalid entryId")
+    data = _data_or_raise(await query(DELETE_ENTRY_MUTATION, {"id": entry_id}, auth=True, user=user_id))
+    if not (data.get("DeleteMediaListEntry") or {}).get("deleted"):
+        raise ApiError("AniList didn't remove the entry.", status=502)
+    return {"deleted": True}
 
 
 async def op_me(body: dict, user_id: int, query: QueryFn, is_linked) -> dict:
@@ -514,7 +540,7 @@ PUBLIC_OPS = {
     "schedule": op_schedule,
     "taxonomy": op_taxonomy,
 }
-ACCOUNT_OPS = {"me": op_me, "list": op_list, "save": op_save}
+ACCOUNT_OPS = {"me": op_me, "list": op_list, "save": op_save, "delete": op_delete}
 SETTINGS_OPS = {"settings": op_settings, "set_settings": op_set_settings}
 
 

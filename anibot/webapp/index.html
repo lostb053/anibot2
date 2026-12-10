@@ -34,6 +34,7 @@
   .btn { background: var(--accent); color: var(--accent-text); border-radius: 10px;
     padding: 10px 14px; font-weight: 600; }
   .btn.ghost { background: var(--bg2); color: var(--text); }
+  .btn.danger { background: var(--danger); color: #fff; }
   .btn:disabled { opacity: .5; }
   .seg { display: flex; background: var(--bg2); border-radius: 10px; padding: 3px; gap: 3px; }
   .seg button { flex: 1; padding: 7px 4px; border-radius: 8px; color: var(--hint); font-size: 14px; }
@@ -178,6 +179,13 @@ function toast(msg) {
   setTimeout(() => el.remove(), 2400);
 }
 const spinner = () => h("div", { class: "spinner" });
+// Telegram's own confirm dialog when the client has it (Bot API 6.2+), else the browser's.
+function confirmAsk(msg) {
+  if (tg && tg.showConfirm && tg.isVersionAtLeast && tg.isVersionAtLeast("6.2")) {
+    return new Promise((resolve) => tg.showConfirm(msg, (ok) => resolve(!!ok)));
+  }
+  return Promise.resolve(window.confirm(msg));
+}
 
 async function api(op, body) {
   const res = await fetch("/app/api/" + op, {
@@ -204,7 +212,7 @@ const state = {
   searchSeq: 0,           // latest search request; older responses are dropped
   taxonomyGen: 0,         // bumped when the adult setting changes
   settingsLoaded: false,
-  list: { type: "ANIME", status: "CURRENT" },
+  list: { type: "ANIME", status: "" },  // "" = every status
 };
 
 function setBack() {
@@ -537,9 +545,23 @@ function listEditor(m) {
         const body = { mediaId: m.id, status: draft.status, progress: draft.progress, score: draft.score };
         m.mediaListEntry = (await api("save", body)).entry;
         haptic("medium"); toast("Saved to AniList");
+        if (!entry.id) { box.replaceWith(listEditor(m)); return; }  // now in the list: show Delete
       } catch (err) { toast(err.message); }
       save.disabled = false;
     } }, entry.status ? "Update" : "Add to list");
+    const remove = entry.id && h("button", { class: "btn danger", style: "width:100%;margin-top:8px", onclick: async () => {
+      haptic();
+      if (!(await confirmAsk(`Delete ${title(m.title)} from your AniList list?`))) return;
+      remove.disabled = true; save.disabled = true;
+      try {
+        await api("delete", { entryId: entry.id });
+        m.mediaListEntry = null;
+        haptic("medium"); toast("Deleted from your list");
+        box.replaceWith(listEditor(m));
+        return;
+      } catch (err) { toast(err.message); }
+      remove.disabled = false; save.disabled = false;
+    } }, "Delete from list");
     paint();
     box.replaceChildren(
       h("div", { class: "field", style: "margin-top:0" }, h("label", {}, "Status"), statusSel),
@@ -550,7 +572,7 @@ function listEditor(m) {
         h("div", { class: "grow" }, h("label", { class: "hint" }, "Score"),
           h("div", { class: "stepper" }, h("button", { onclick: step("score", -0.5, 10) }, "−"), scoreText,
             h("button", { onclick: step("score", 0.5, 10) }, "+")))),
-      save);
+      save, remove);
   });
   return box;
 }
@@ -665,15 +687,15 @@ function renderList(view) {
       profileCard(viewer),
       h("div", { class: "seg", style: "margin-top:14px" }, ["ANIME", "MANGA"].map((t) =>
         h("button", { class: L.type === t ? "on" : "", onclick: () => { L.type = t; render(); } }, pretty(t)))),
-      h("div", { class: "scroll-x", style: "margin-top:10px" }, statuses.map((s) =>
-        h("button", { class: "chip" + (L.status === s ? " inc" : ""), onclick: () => { haptic(); L.status = s; render(); } }, name(s)))),
+      h("div", { class: "scroll-x", style: "margin-top:10px" }, ["", ...statuses].map((s) =>
+        h("button", { class: "chip" + (L.status === s ? " inc" : ""), onclick: () => { haptic(); L.status = s; render(); } }, s ? name(s) : "All"))),
       body);
     load();
   });
   async function load() {
     body.replaceChildren(spinner());
     try {
-      const { entries } = await api("list", { type: L.type, status: L.status });
+      const { entries } = await api("list", { type: L.type, status: L.status || null });
       body.replaceChildren();
       if (!entries.length) { body.append(h("div", { class: "empty" }, "Nothing here yet.")); return; }
       for (const e of entries) {
@@ -681,9 +703,11 @@ function renderList(view) {
         const cap = progressCap(m, e.progress);
         const total = cap.total;
         const prog = h("span", { class: "hint" });
-        const paint = () => (prog.textContent = cap.label(e.progress || 0) + (e.score ? ` · ★ ${e.score}` : ""));
+        // In the All view each row also says which list it's in.
+        const paint = () => (prog.textContent = (L.status ? "" : name(e.status) + " · ") +
+          cap.label(e.progress || 0) + (e.score ? ` · ★ ${e.score}` : ""));
         paint();
-        const plus = (L.status === "CURRENT" || L.status === "REPEATING") && h("button", { class: "btn ghost", onclick: async (ev) => {
+        const plus = (e.status === "CURRENT" || e.status === "REPEATING") && h("button", { class: "btn ghost", onclick: async (ev) => {
           ev.stopPropagation(); haptic();
           const next = (e.progress || 0) + 1;
           if (cap.limit != null && next > cap.limit) { toast(cap.total ? "Already finished" : "No newer episode has aired yet"); return; }
@@ -694,7 +718,8 @@ function renderList(view) {
             const saved = (await api("save", body)).entry;
             Object.assign(e, saved); paint();
             if (saved.status === "COMPLETED") toast("Completed 🎉");
-            if (saved.status && saved.status !== L.status) { row.remove(); return; }
+            if (L.status && saved.status && saved.status !== L.status) { row.remove(); return; }
+            if (saved.status === "COMPLETED") { plus.remove(); return; }
           } catch (err) { toast(err.message); }
           plus.disabled = false;
         } }, "+1");

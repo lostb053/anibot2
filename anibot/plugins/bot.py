@@ -12,6 +12,7 @@ from datetime import UTC, datetime
 
 import aiohttp
 from natsort import natsorted
+from pymongo.errors import DuplicateKeyError
 from pyrogram import Client, filters
 from pyrogram.enums import ChatMemberStatus, ChatType, ParseMode
 from pyrogram.errors import (
@@ -86,6 +87,8 @@ from .livechartme import (
 )
 
 USERS = get_collection("USERS")
+# One entry per upgraded group (old chat ID), so its settings are moved only once.
+GROUP_MIGRATIONS = get_collection("GROUP_MIGRATIONS")
 
 # Per-group documents keyed by {_id: chat_id}. When Telegram upgrades a group to a
 # supergroup the chat gets a new ID, so these are moved to it (see `group_migrated`).
@@ -1177,29 +1180,32 @@ async def unban_user_cmd(client: Client, message: Message):
 async def migrate_group_settings(old_id: int, new_id: int) -> int:
     """Move a group's stored settings from its old chat ID to its new one.
 
-    Each old document is claimed with find_one_and_delete, so when Telegram's two
-    migrate messages are handled at the same time only one handler moves it (and
-    a later delivery can't bring back a setting an admin changed since). If
-    writing it under the new ID fails, it is put back under the old ID. A document
-    already stored under the new ID wins. Returns how many documents were moved.
+    The move is claimed first with a GROUP_MIGRATIONS entry keyed by the old ID, so
+    when Telegram's two migrate messages arrive together only one handler moves the
+    settings, and a later delivery can't bring back one an admin changed since.
+    Each document is written under the new ID before the old one is deleted, so a
+    failure part-way leaves a copy behind instead of losing it. A document already
+    stored under the new ID wins. Returns how many documents were moved.
     """
     if old_id == new_id:
+        return 0
+    try:
+        await GROUP_MIGRATIONS.insert_one(
+            {"_id": old_id, "new_id": new_id, "created_at": datetime.now(UTC)}
+        )
+    except DuplicateKeyError:
         return 0
     moved = 0
     try:
         for collection in _GROUP_KEYED_COLLECTIONS:
-            doc = await collection.find_one_and_delete({"_id": old_id})
+            doc = await collection.find_one({"_id": old_id})
             if doc is None:
                 continue
             fields = {key: value for key, value in doc.items() if key != "_id"}
-            try:
-                await collection.update_one(
-                    {"_id": new_id}, {"$setOnInsert": fields}, upsert=True
-                )
-            except Exception:
-                with suppress(Exception):
-                    await collection.insert_one(doc)
-                raise
+            await collection.update_one(
+                {"_id": new_id}, {"$setOnInsert": fields}, upsert=True
+            )
+            await collection.delete_one({"_id": old_id})
             moved += 1
     finally:
         for chat_id in (old_id, new_id):

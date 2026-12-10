@@ -1562,43 +1562,54 @@ class TestResourceUse(unittest.TestCase):
                 if query["_id"] not in stored:
                     stored[query["_id"]] = {"_id": query["_id"], **update["$setOnInsert"]}
 
-            async def find_one_and_delete(query):
-                return stored.pop(query["_id"], None)
-
-            async def insert_one(doc):
-                stored[doc["_id"]] = doc
+            async def delete_one(query):
+                stored.pop(query["_id"], None)
 
             coll = mock.MagicMock(find_one=mock.AsyncMock(side_effect=find_one),
                                   update_one=mock.AsyncMock(side_effect=update_one),
-                                  find_one_and_delete=mock.AsyncMock(side_effect=find_one_and_delete),
-                                  insert_one=mock.AsyncMock(side_effect=insert_one))
+                                  delete_one=mock.AsyncMock(side_effect=delete_one))
             coll.stored = stored
             return coll
 
+        from pymongo.errors import DuplicateKeyError
+
+        claims = set()
+
+        async def claim(doc):
+            if doc["_id"] in claims:
+                raise DuplicateKeyError("taken")
+            claims.add(doc["_id"])
+
+        migrations = mock.MagicMock(insert_one=mock.AsyncMock(side_effect=claim))
         groups = fake_coll([{"_id": old_id, "grp": "Old"}, {"_id": new_id, "grp": "New"}])
         sfw = fake_coll([{"_id": old_id}])
         ui = fake_coll([{"_id": old_id, "bl": "•", "cs": "Caps"}])
         airing = fake_coll([])
         client = mock.MagicMock(send_message=mock.AsyncMock())
         with mock.patch.object(bot, "_GROUP_KEYED_COLLECTIONS", (groups, sfw, ui, airing)), \
+                mock.patch.object(bot, "GROUP_MIGRATIONS", migrations), \
                 mock.patch.object(bot, "clog", mock.AsyncMock()):
             await bot.group_migrated(client, SimpleNamespace(
                 chat=SimpleNamespace(id=old_id), migrate_to_chat_id=new_id, migrate_from_chat_id=None))
+            # An admin turns the 18+ filter off in the new group; the second migrate
+            # message must not bring it back.
+            sfw.stored.clear()
             await bot.group_migrated(client, SimpleNamespace(
                 chat=SimpleNamespace(id=new_id), migrate_to_chat_id=None, migrate_from_chat_id=old_id))
 
         self.assertEqual(groups.stored, {new_id: {"_id": new_id, "grp": "New"}})  # newer entry wins
-        self.assertEqual(sfw.stored, {new_id: {"_id": new_id}})
+        self.assertEqual(sfw.stored, {})
         self.assertEqual(ui.stored, {new_id: {"_id": new_id, "bl": "•", "cs": "Caps"}})
         self.assertEqual(airing.stored, {})
         client.send_message.assert_awaited_once()
         self.assertEqual(client.send_message.await_args.args[0], new_id)
         self.assertIn(str(new_id), client.send_message.await_args.args[1])
 
-        # A failed write puts the document back under the old ID and still clears caches.
+        # A failed write keeps the old document and still clears caches.
         failing = fake_coll([{"_id": old_id}])
         failing.update_one.side_effect = RuntimeError("write failed")
         with mock.patch.object(bot, "_GROUP_KEYED_COLLECTIONS", (failing,)), \
+                mock.patch.object(bot, "GROUP_MIGRATIONS", mock.MagicMock(insert_one=mock.AsyncMock())), \
                 mock.patch.object(bot, "invalidate_sfw_cache") as invalidate, \
                 self.assertRaises(RuntimeError):
             await bot.migrate_group_settings(old_id, new_id)

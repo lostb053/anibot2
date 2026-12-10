@@ -77,8 +77,12 @@
   .stepper button { width: 36px; height: 36px; border-radius: 10px; background: var(--bg); font-size: 18px; }
   .stepper span { min-width: 64px; text-align: center; font-variant-numeric: tabular-nums; }
   /* Tap the episode/chapter count to type it instead of stepping. */
-  .stepper .num { min-width: 64px; text-align: center; font-variant-numeric: tabular-nums;
-    padding: 2px 0; border-bottom: 1px dashed var(--hint); }
+  /* It is a button, so undo the square −/+ sizing; airing shows put "N aired" on a small second line. */
+  .stepper .num { width: auto; height: auto; min-width: 64px; background: none; border-radius: 0; font-size: inherit;
+    display: flex; flex-direction: column; align-items: center; line-height: 1.15; white-space: nowrap;
+    font-variant-numeric: tabular-nums; padding: 2px 4px; border-bottom: 1px dashed var(--hint); }
+  .stepper .num span { min-width: 0; }
+  .stepper .num .sub { font-size: 11px; color: var(--hint); }
   .stepper input { width: 72px; height: 36px; padding: 0 6px; text-align: center; background: var(--bg);
     font-variant-numeric: tabular-nums; -moz-appearance: textfield; }
   .stepper input::-webkit-inner-spin-button, .stepper input::-webkit-outer-spin-button { -webkit-appearance: none; margin: 0; }
@@ -532,7 +536,10 @@ function listEditor(m) {
     const progressText = h("button", { class: "num", "aria-label": "Type a number", onclick: () => editProgress() });
     const scoreText = h("span");
     const paint = () => {
-      progressText.textContent = cap.label(draft.progress);
+      const p = draft.progress;
+      const main = cap.total ? `${p} / ${cap.total}` : cap.aired != null ? `${p} / ?` : String(p);
+      progressText.replaceChildren(h("span", {}, main),
+        ...(!cap.total && cap.aired != null ? [h("span", { class: "sub" }, `${cap.aired} aired`)] : []));
       scoreText.textContent = draft.score ? draft.score.toFixed(1) : "–";
     };
     const step = (key, delta, max) => () => {

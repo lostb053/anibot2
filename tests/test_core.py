@@ -274,7 +274,8 @@ def _install_simple_stubs() -> None:
         errors_mod.ServerError = type("ServerError", (Exception,), {})
 
 
-if _missing("pyrogram"):
+_REAL_PYROGRAM = not _missing("pyrogram")
+if not _REAL_PYROGRAM:
     _install_pyrogram_stub()
 if _missing("motor"):
     _install_motor_stub()
@@ -538,6 +539,15 @@ class TestProgressButtons(unittest.TestCase):
 
 
 class TestHelperUtilities(unittest.TestCase):
+    def test_chunk_lines_respects_budget_and_separator(self):
+        from anibot.utils.helper import chunk_lines
+
+        self.assertEqual(chunk_lines([], 10), [])
+        self.assertEqual(chunk_lines(["aaa", "bbb", "ccc"], 7), ["aaa\nbbb", "ccc"])
+        self.assertEqual(chunk_lines(["aa", "bb", "cc"], 6, sep=", "), ["aa, bb", "cc"])
+        # An item longer than the budget is kept whole, on its own.
+        self.assertEqual(chunk_lines(["x" * 12, "y"], 5), ["x" * 12, "y"])
+
     def test_get_btns_worst_case_callback_lengths(self):
         from anibot.utils.helper import get_btns
 
@@ -632,10 +642,55 @@ class TestHelperUtilities(unittest.TestCase):
         from anibot.utils.helper import get_thread_id
 
         self.assertIsNone(get_thread_id(None))
-        reply_chain = types.SimpleNamespace(is_topic_message=False, message_thread_id=55)
-        topic_msg = types.SimpleNamespace(is_topic_message=True, message_thread_id=77)
+        reply_chain = types.SimpleNamespace(topic_message=False, message_thread_id=55)
+        topic_msg = types.SimpleNamespace(topic_message=True, message_thread_id=77)
         self.assertIsNone(get_thread_id(reply_chain))
         self.assertEqual(get_thread_id(topic_msg), 77)
+        # Kurigram never sets the Bot API's is_topic_message.
+        self.assertIsNone(get_thread_id(types.SimpleNamespace(is_topic_message=True, message_thread_id=77)))
+        # Thread 1 is the General topic, which takes no thread ID.
+        self.assertIsNone(get_thread_id(types.SimpleNamespace(topic_message=True, message_thread_id=1)))
+
+    @unittest.skipUnless(_REAL_PYROGRAM, "needs kurigram's real Message class")
+    def test_get_thread_id_on_real_kurigram_topic_messages(self):
+        from pyrogram.types import Message
+
+        from anibot.utils.helper import get_thread_id
+
+        # Shapes from a forum supergroup: /settopic replying to the topic root
+        # (no reply_to_top_message_id) and replying inside the topic.
+        to_root = Message(id=88, topic_message=True, message_thread_id=82, reply_to_message_id=82)
+        in_topic = Message(id=90, topic_message=True, message_thread_id=82,
+                           reply_to_message_id=89, reply_to_top_message_id=82)
+        general = Message(id=95)
+        self.assertEqual(get_thread_id(to_root), 82)
+        self.assertEqual(get_thread_id(in_topic), 82)
+        self.assertIsNone(get_thread_id(general))
+
+    @async_test
+    async def test_settopic_binds_the_current_forum_topic(self):
+        from anibot.plugins import bot
+
+        topics = mock.MagicMock(update_one=mock.AsyncMock(), delete_one=mock.AsyncMock())
+        note = mock.MagicMock()
+        handler = bot.set_topic_cmd.__wrapped__
+        # Kurigram's fields for /settopic replying to the topic root (no
+        # reply_to_top_message_id) and replying inside the topic.
+        for msg_id, reply_to, top in ((88, 82, None), (90, 89, 82)):
+            topics.update_one.reset_mock()
+            note.reset_mock()
+            message = types.SimpleNamespace(
+                id=msg_id, text="/settopic", caption=None, topic_message=True, message_thread_id=82,
+                reply_to_message_id=reply_to, reply_to_top_message_id=top,
+                chat=types.SimpleNamespace(id=-1005978823107), reply_text=mock.AsyncMock())
+            with mock.patch.object(bot, "_is_chat_admin", mock.AsyncMock(return_value=True)), \
+                    mock.patch.object(bot, "TOPIC_GROUPS", topics), \
+                    mock.patch.object(bot, "note_topic_change", note):
+                await handler(mock.MagicMock(), message)
+            topics.update_one.assert_awaited_once_with(
+                {"_id": -1005978823107}, {"$set": {"thread_id": 82}}, upsert=True)
+            note.assert_called_once_with(-1005978823107, 82)
+            self.assertIn("Bound", message.reply_text.await_args.args[0])
 
     def test_extract_user_id_fallbacks(self):
         from anibot.utils.helper import extract_user_id
@@ -1547,6 +1602,149 @@ class TestResourceUse(unittest.TestCase):
         self.assertEqual(topic_ids, {-1001: None})
 
     @async_test
+    async def test_group_upgrade_moves_settings_to_the_new_id(self):
+        from anibot.plugins import bot
+
+        old_id, new_id = -5429064460, -1005429064460
+
+        def fake_coll(docs):
+            stored = {doc["_id"]: dict(doc) for doc in docs}
+
+            async def find_one(query):
+                return stored.get(query["_id"])
+
+            async def update_one(query, update, upsert=False):
+                if query["_id"] not in stored:
+                    stored[query["_id"]] = {"_id": query["_id"], **update["$setOnInsert"]}
+
+            async def delete_one(query):
+                stored.pop(query["_id"], None)
+
+            coll = mock.MagicMock(find_one=mock.AsyncMock(side_effect=find_one),
+                                  update_one=mock.AsyncMock(side_effect=update_one),
+                                  delete_one=mock.AsyncMock(side_effect=delete_one))
+            coll.stored = stored
+            return coll
+
+        from pymongo.errors import DuplicateKeyError
+
+        claims = set()
+
+        async def claim(doc):
+            if doc["_id"] in claims:
+                raise DuplicateKeyError("taken")
+            claims.add(doc["_id"])
+
+        migrations = mock.MagicMock(insert_one=mock.AsyncMock(side_effect=claim))
+        groups = fake_coll([{"_id": old_id, "grp": "Old"}, {"_id": new_id, "grp": "New"}])
+        sfw = fake_coll([{"_id": old_id}])
+        ui = fake_coll([{"_id": old_id, "bl": "•", "cs": "Caps"}])
+        airing = fake_coll([])
+        client = mock.MagicMock(send_message=mock.AsyncMock())
+        with mock.patch.object(bot, "_GROUP_KEYED_COLLECTIONS", (groups, sfw, ui, airing)), \
+                mock.patch.object(bot, "GROUP_MIGRATIONS", migrations), \
+                mock.patch.object(bot, "clog", mock.AsyncMock()):
+            await bot.group_migrated(client, SimpleNamespace(
+                chat=SimpleNamespace(id=old_id), migrate_to_chat_id=new_id, migrate_from_chat_id=None))
+            # An admin turns the 18+ filter off in the new group; the second migrate
+            # message must not bring it back.
+            sfw.stored.clear()
+            await bot.group_migrated(client, SimpleNamespace(
+                chat=SimpleNamespace(id=new_id), migrate_to_chat_id=None, migrate_from_chat_id=old_id))
+
+        self.assertEqual(groups.stored, {new_id: {"_id": new_id, "grp": "New"}})  # newer entry wins
+        self.assertEqual(sfw.stored, {})
+        self.assertEqual(ui.stored, {new_id: {"_id": new_id, "bl": "•", "cs": "Caps"}})
+        self.assertEqual(airing.stored, {})
+        client.send_message.assert_awaited_once()
+        self.assertEqual(client.send_message.await_args.args[0], new_id)
+        self.assertIn(str(new_id), client.send_message.await_args.args[1])
+
+        # A failed write keeps the old document, clears caches and releases the
+        # claim, so the next delivery finishes the move.
+        claims.clear()
+
+        async def release(query):
+            claims.discard(query["_id"])
+
+        migrations.delete_one = mock.AsyncMock(side_effect=release)
+        failing = fake_coll([{"_id": old_id}])
+        update_ok = failing.update_one.side_effect
+        failing.update_one.side_effect = RuntimeError("write failed")
+        with mock.patch.object(bot, "_GROUP_KEYED_COLLECTIONS", (failing,)), \
+                mock.patch.object(bot, "GROUP_MIGRATIONS", migrations):
+            with mock.patch.object(bot, "invalidate_sfw_cache") as invalidate, \
+                    self.assertRaises(RuntimeError):
+                await bot.migrate_group_settings(old_id, new_id)
+            self.assertEqual(failing.stored, {old_id: {"_id": old_id}})
+            self.assertEqual({call.args[0] for call in invalidate.call_args_list}, {old_id, new_id})
+            failing.update_one.side_effect = update_ok
+            self.assertEqual(await bot.migrate_group_settings(old_id, new_id), 1)
+        self.assertEqual(failing.stored, {new_id: {"_id": new_id}})
+
+    @async_test
+    async def test_crunchyroll_toggle_lives_under_headlines(self):
+        from anibot.plugins import anilist
+
+        chat_id = -100778
+
+        def fake_coll():
+            stored = {}
+
+            async def find_one(doc):
+                return stored.get(doc["_id"])
+
+            async def insert_one(doc):
+                stored[doc["_id"]] = doc
+
+            async def find_one_and_delete(doc):
+                return stored.pop(doc["_id"], None)
+
+            coll = mock.MagicMock(find_one=mock.AsyncMock(side_effect=find_one),
+                                  insert_one=mock.AsyncMock(side_effect=insert_one),
+                                  find_one_and_delete=mock.AsyncMock(side_effect=find_one_and_delete))
+            coll.stored = stored
+            return coll
+
+        livechart, mal, crunchy = fake_coll(), fake_coll(), fake_coll()
+        feeds = (("lchd", "LiveChart", livechart), ("malhd", "MyAnimeList", mal),
+                 ("cr", "Crunchyroll", crunchy))
+        edit = mock.AsyncMock()
+        cq = SimpleNamespace(data=f"headlines_cr_{chat_id}", answer=mock.AsyncMock())
+        with mock.patch.object(anilist, "_HEADLINE_FEEDS", feeds), \
+                mock.patch.object(anilist, "_require_callback_admin", mock.AsyncMock(return_value=True)), \
+                mock.patch.object(anilist, "edit_text_safe", edit):
+            await anilist.headlines_btn(None, cq)
+            self.assertIn(chat_id, crunchy.stored)
+            self.assertEqual(livechart.stored, {})
+            rows = edit.await_args.kwargs["reply_markup"].inline_keyboard
+            labels = [row[0].text for row in rows]
+            self.assertEqual(labels, ["LiveChart: OFF", "MyAnimeList: OFF", "Crunchyroll: ON", "Back"])
+            await anilist.headlines_btn(None, cq)
+            self.assertEqual(crunchy.stored, {})
+            for action, coll in (("lchd", livechart), ("malhd", mal)):
+                await anilist.headlines_btn(None, SimpleNamespace(
+                    data=f"headlines_{action}_{chat_id}", answer=mock.AsyncMock()))
+                self.assertIn(chat_id, coll.stored)
+            self.assertEqual(crunchy.stored, {})
+
+        legacy = SimpleNamespace(data=f"settogl_cr_{chat_id}", answer=mock.AsyncMock())
+        toggles = dict(anilist._SETTINGS_TOGGLE_COLLECTIONS, cr=(crunchy, "_id"))
+        with mock.patch.object(anilist, "_SETTINGS_TOGGLE_COLLECTIONS", toggles), \
+                mock.patch.object(anilist, "_require_callback_admin", mock.AsyncMock(return_value=True)), \
+                mock.patch.object(anilist, "_build_settings_keyboard", mock.AsyncMock()), \
+                mock.patch.object(anilist, "edit_markup_safe", mock.AsyncMock()):
+            await anilist.nsfw_toggle_btn(None, legacy)
+        self.assertIn(chat_id, crunchy.stored)
+
+        with mock.patch.object(anilist, "is_sfw_chat", mock.AsyncMock(return_value=False)), \
+                mock.patch.object(anilist, "AIRING_GROUPS", fake_coll()):
+            keyboard = await anilist._build_settings_keyboard(chat_id)
+        callbacks = [row[0].callback_data for row in keyboard.inline_keyboard]
+        self.assertNotIn(f"settogl_cr_{chat_id}", callbacks)
+        self.assertIn(f"headlines_call_{chat_id}", callbacks)
+
+    @async_test
     async def test_sfw_check_is_cached_and_settings_toggle_applies_at_once(self):
         from anibot.plugins import anilist
         from anibot.utils import helper
@@ -1874,6 +2072,22 @@ class TestTelegramHelpers(unittest.TestCase):
         _drive(self.tg.edit_text_safe(cq, "same", reply_markup=[]))
         cq.edit_message_text.assert_awaited_once_with("same", reply_markup=None)
 
+    def test_reply_chunks_retries_only_the_chunk_that_hit_flood_wait(self):
+        from pyrogram.errors import FloodWait
+
+        message = SimpleNamespace(reply_text=mock.AsyncMock(side_effect=[None, FloodWait(value=0), None, None]))
+        with mock.patch.object(self.tg.asyncio, "sleep", mock.AsyncMock()) as sleep:
+            _drive(self.tg.reply_chunks(message, ["a", "b", "c"], parse_mode="x"))
+        sent = [c.args[0] for c in message.reply_text.await_args_list]
+        self.assertEqual(sent, ["a", "b", "b", "c"])
+        sleep.assert_awaited_once_with(1)
+
+        # A second FloodWait on the same chunk stops the listing.
+        message = SimpleNamespace(reply_text=mock.AsyncMock(side_effect=[FloodWait(value=0)] * 2))
+        with mock.patch.object(self.tg.asyncio, "sleep", mock.AsyncMock()):
+            _drive(self.tg.reply_chunks(message, ["a", "b"]))
+        self.assertEqual(message.reply_text.await_count, 2)
+
     def test_reply_temp_deletes_its_reply(self):
         sent = SimpleNamespace(delete=mock.AsyncMock())
         message = SimpleNamespace(reply_text=mock.AsyncMock(return_value=sent))
@@ -2102,6 +2316,25 @@ class TestDataParserAsync(unittest.TestCase):
         self.addCleanup(env_patch.stop)
         os.environ.pop("PREFERRED_LANGUAGE", None)
         os.environ.pop("PREFFERED_LANGUAGE", None)
+
+    @async_test
+    async def test_get_all_tags_splits_under_telegram_limit(self):
+        # AniList has ~360 SFW tags; joined they run past 4096 characters.
+        tags = [f"Tag Name {n:03d}" for n in range(400)]
+        with _patch_dp("_fetch_tag_catalog", mock.AsyncMock(return_value=(tags, ["Nudity"], {"nudity"}))):
+            messages = await self.dp.get_all_tags("/gettags")
+            nsfw = await self.dp.get_all_tags("/gettags nsfw")
+        self.assertGreater(len(messages), 1)
+        self.assertTrue(messages[0].startswith("**Tags List:**\n\n`"))
+        for msg in messages:
+            self.assertLessEqual(len(msg), 4096)
+            self.assertTrue(msg.endswith("`"))
+            self.assertEqual(msg.count("`"), 2)
+        listed = ", ".join(m.split("`")[1] for m in messages).split(", ")
+        self.assertEqual(listed, tags)
+        self.assertEqual(nsfw, ["**Tags List:**\n\n`Nudity`"])
+        with _patch_dp("_fetch_tag_catalog", mock.AsyncMock(return_value=([], [], set()))):
+            self.assertEqual(await self.dp.get_all_tags(None), ["**Tags List:**\n\nNo tags available."])
 
     @async_test
     async def test_check_if_adult_null_safe(self):

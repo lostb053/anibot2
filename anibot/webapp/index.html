@@ -75,13 +75,14 @@
   .panel { background: var(--bg2); border-radius: var(--radius); padding: 12px; margin-top: 14px; }
   .stepper { display: flex; align-items: center; gap: 8px; }
   .stepper button { width: 36px; height: 36px; border-radius: 10px; background: var(--bg); font-size: 18px; }
-  .stepper span { min-width: 64px; text-align: center; font-variant-numeric: tabular-nums; }
-  /* Tap the episode/chapter count to type it instead of stepping. */
-  .stepper .num { min-width: 64px; text-align: center; font-variant-numeric: tabular-nums;
-    padding: 2px 0; border-bottom: 1px dashed var(--hint); }
-  .stepper input { width: 72px; height: 36px; padding: 0 6px; text-align: center; background: var(--bg);
-    font-variant-numeric: tabular-nums; -moz-appearance: textfield; }
-  .stepper input::-webkit-inner-spin-button, .stepper input::-webkit-outer-spin-button { -webkit-appearance: none; margin: 0; }
+  /* Both value cells (episodes and score) share one fixed width so the two steppers line up. */
+  .stepper span, .stepper .num { flex: 0 1 64px; min-width: 0; text-align: center; font-variant-numeric: tabular-nums;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .stepper button { flex: none; }  /* at 320px the value cell shrinks, never the −/+ buttons */
+  /* The episode count is a button that opens the progress sheet: undo the square −/+ styling. */
+  .stepper .num { height: 36px; background: none; border-radius: 0; font-size: inherit; padding: 0;
+    text-decoration: underline dotted var(--hint); text-underline-offset: 5px; }
+  .progress-input { text-align: center; font-size: 22px; font-variant-numeric: tabular-nums; }
   .desc { white-space: pre-line; color: var(--text); }
   .desc.clamp { display: -webkit-box; -webkit-line-clamp: 5; -webkit-box-orient: vertical; overflow: hidden; }
   .mini { width: 92px; flex: none; text-align: left; }
@@ -225,8 +226,12 @@ function setBack() {
   if (!tg) return;
   if (state.stack.length) tg.BackButton.show(); else tg.BackButton.hide();
 }
+// A sheet belongs to the page (or editor) that opened it: leaving or redrawing that closes it.
+function closeSheets() { document.querySelectorAll(".sheet, .sheet-bg").forEach((el) => el.remove()); }
 function render() {
   state.nav += 1;
+  state.redrawOnClose = false;
+  closeSheets();
   const view = $("#view");
   view.replaceChildren();
   window.scrollTo(0, 0);
@@ -368,7 +373,8 @@ async function loadTaxonomy() {
 function openFilters() {
   const d = state.discover;
   const f = JSON.parse(JSON.stringify(d.filters));
-  const bg = h("div", { class: "sheet-bg", onclick: close });
+  // Tapping outside cancels; a redraw held back while the sheet was open runs now.
+  const bg = h("div", { class: "sheet-bg", onclick: () => { close(); if (state.redrawOnClose) render(); } });
   const sheet = h("div", { class: "sheet" }, h("div", { class: "grab" }), spinner());
   document.body.append(bg, sheet);
   function close() { bg.remove(); sheet.remove(); }
@@ -529,10 +535,10 @@ function listEditor(m) {
     const cap = progressCap(m, entry.progress);
     const draft = { status: entry.status || "", progress: entry.progress || 0, score: entry.score || 0 };
     const progressLimit = cap.limit ?? 1e5;
-    const progressText = h("button", { class: "num", "aria-label": "Type a number", onclick: () => editProgress() });
+    const progressText = h("button", { class: "num", "aria-label": m.type === "MANGA" ? "Set chapters read" : "Set episodes watched", onclick: () => editProgress() });
     const scoreText = h("span");
     const paint = () => {
-      progressText.textContent = cap.label(draft.progress);
+      progressText.textContent = String(draft.progress);
       scoreText.textContent = draft.score ? draft.score.toFixed(1) : "–";
     };
     const step = (key, delta, max) => () => {
@@ -541,32 +547,39 @@ function listEditor(m) {
       if (key === "progress" && !draft.status) draft.status = "CURRENT";
       statusSel.value = draft.status; paint();
     };
-    // Swap the count for a number field; Enter or leaving the field saves it, Escape cancels.
+    // Tap the count: a sheet with the total (or aired count) and a field to type the progress.
     const editProgress = () => {
       haptic();
-      const input = h("input", { type: "number", inputmode: "numeric", min: 0, max: progressLimit, value: draft.progress,
-        "aria-label": m.type === "MANGA" ? "Chapters read" : "Episodes watched" });
-      let done = false;
-      const finish = (commit) => {
-        if (done) return;
-        done = true;
+      const unit = m.type === "MANGA" ? "chapters" : "episodes";
+      const detail = cap.total ? `${cap.total} ${unit} in total`
+        : cap.aired != null ? `${cap.aired} ${unit} aired so far, total not announced`
+        : "Total not announced yet";
+      const input = h("input", { type: "number", inputmode: "numeric", class: "progress-input", min: 0,
+        max: progressLimit, value: draft.progress, "aria-label": m.type === "MANGA" ? "Chapters read" : "Episodes watched" });
+      const bg = h("div", { class: "sheet-bg", onclick: () => close() });
+      const close = () => { bg.remove(); sheet.remove(); };
+      const apply = (value) => {
         // valueAsNumber, not parseInt: number fields accept "1e2", which parseInt reads as 1.
-        const typed = Math.trunc(input.valueAsNumber);
-        if (commit && Number.isFinite(typed)) {
-          const value = Math.min(progressLimit, Math.max(0, typed));
-          if (value !== typed) toast(typed < 0 ? "Can't go below 0" : `Max is ${value}`);
-          draft.progress = value;
-          if (!draft.status && value > 0) { draft.status = "CURRENT"; statusSel.value = draft.status; }
-        }
-        input.replaceWith(progressText);
-        paint();
+        const typed = value ?? Math.trunc(input.valueAsNumber);
+        if (!Number.isFinite(typed)) { toast("Type a number"); return; }
+        const clamped = Math.min(progressLimit, Math.max(0, typed));
+        if (clamped !== typed) toast(typed < 0 ? "Can't go below 0" : `Max is ${clamped}`);
+        draft.progress = clamped;
+        if (!draft.status && clamped > 0) { draft.status = "CURRENT"; statusSel.value = draft.status; }
+        haptic(); paint(); close();
       };
-      input.addEventListener("keydown", (e) => {
-        if (e.key === "Enter") { e.preventDefault(); finish(true); }
-        else if (e.key === "Escape") finish(false);
-      });
-      input.addEventListener("blur", () => finish(true));
-      progressText.replaceWith(input);
+      input.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); apply(); } });
+      // The aired count, not cap.limit: limit also covers saved progress past what has aired.
+      const newest = cap.total ?? cap.aired;
+      const latest = newest != null && h("button", { class: "btn ghost grow", onclick: () => apply(newest) },
+        cap.total ? `All ${newest}` : `Latest (${newest})`);
+      const sheet = h("div", { class: "sheet" }, h("div", { class: "grab" }),
+        h("div", { class: "title" }, m.type === "MANGA" ? "Chapters read" : "Episodes watched"),
+        h("div", { class: "hint", style: "margin-top:4px" }, detail),
+        h("div", { class: "field" }, input),
+        h("div", { class: "row", style: "margin-top:12px" }, latest,
+          h("button", { class: "btn grow", onclick: () => apply() }, "Set")));
+      document.body.append(bg, sheet);
       input.focus();
       input.select();
     };
@@ -576,33 +589,34 @@ function listEditor(m) {
         h("option", { value: s, selected: draft.status === s }, s === "CURRENT" ? (m.type === "MANGA" ? "Reading" : "Watching") : pretty(s))));
     const save = h("button", { class: "btn", style: "width:100%;margin-top:12px", onclick: async () => {
       if (!draft.status) { toast("Pick a status first"); return; }
-      save.disabled = true; if (remove) remove.disabled = true;
+      save.disabled = true; progressText.disabled = true; if (remove) remove.disabled = true;
       try {
         const body = { mediaId: m.id, status: draft.status, progress: draft.progress, score: draft.score };
         m.mediaListEntry = (await api("save", body)).entry;
         haptic("medium"); toast("Saved to AniList");
-        if (!entry.id) { box.replaceWith(listEditor(m)); return; }  // now in the list: show Delete
+        // Now in the list: show Delete. Skip if the user already left this editor.
+        if (!entry.id) { if (box.isConnected) { closeSheets(); box.replaceWith(listEditor(m)); } return; }
       } catch (err) { toast(err.message); }
-      save.disabled = false; if (remove) remove.disabled = false;
+      save.disabled = false; progressText.disabled = false; if (remove) remove.disabled = false;
     } }, entry.status ? "Update" : "Add to list");
     const remove = entry.id && h("button", { class: "btn danger", style: "width:100%;margin-top:8px", onclick: async () => {
       haptic();
       // Telegram popups take at most 256 characters, so long titles are shortened.
       const name = title(m.title);
       const shown = name.length > 180 ? name.slice(0, 179) + "…" : name;
-      remove.disabled = true; save.disabled = true;
+      remove.disabled = true; save.disabled = true; progressText.disabled = true;
       try {
         if (!(await confirmAsk(`Delete ${shown} from your AniList list?`))) {
-          remove.disabled = false; save.disabled = false;
+          remove.disabled = false; save.disabled = false; progressText.disabled = false;
           return;
         }
         await api("delete", { entryId: entry.id });
         m.mediaListEntry = null;
         haptic("medium"); toast("Deleted from your list");
-        box.replaceWith(listEditor(m));
+        if (box.isConnected) { closeSheets(); box.replaceWith(listEditor(m)); }  // skip if the user already left
         return;
       } catch (err) { toast(err.message); }
-      remove.disabled = false; save.disabled = false;
+      remove.disabled = false; save.disabled = false; progressText.disabled = false;
     } }, "Delete from list");
     paint();
     box.replaceChildren(
@@ -807,7 +821,10 @@ function settingsPage(view) {
       state.settingsLoaded = true;
       state.taxonomy = null; state.taxonomyGen += 1; state.searchSeq += 1; state.discover.loaded = false;
       // If the user already went back to Discover, its search was just invalidated: start a fresh one.
-      if (!state.stack.length && state.tab === "discover") render();
+      // Hold the redraw while the filter sheet is open, so unapplied filter edits survive.
+      if (!state.stack.length && state.tab === "discover") {
+        if (document.querySelector(".sheet")) state.redrawOnClose = true; else render();
+      }
       toast(want ? "Adult content on" : "Adult content off");
     } catch (err) { e.target.checked = !want; toast(err.message); }
     box.disabled = false;

@@ -4,7 +4,8 @@ Each one wraps something every plugin did the same way: replies that delete
 themselves, button-press edits where "message not modified" is harmless, photos
 that fall back to a placeholder when Telegram cannot fetch the URL, and the
 Prev/Next and tab rows of paged keyboards. They make the same API calls as
-before, so they add no requests or retries.
+before; only `reply_chunks` adds a retry, so a FloodWait resumes a multi-message
+reply instead of resending it.
 """
 
 import asyncio
@@ -13,6 +14,7 @@ from typing import Any
 
 from pyrogram.enums import ParseMode
 from pyrogram.errors import (
+    FloodWait,
     MediaEmpty,
     MessageNotModified,
     RPCError,
@@ -41,6 +43,29 @@ no_pic = [
 # Telegram could not use the media at the given URL (unreachable, not media, or
 # empty). Every photo/preview send falls back to `failed_pic` on these.
 URL_MEDIA_ERRORS = (WebpageMediaEmpty, WebpageCurlFailed, MediaEmpty)
+
+
+def flood_wait_seconds(exc: FloodWait) -> int:
+    """Seconds to sleep for a FloodWait, plus one for margin."""
+    return int(getattr(exc, "value", getattr(exc, "x", 5))) + 1
+
+
+async def reply_chunks(message: Message, chunks: list[str], **kwargs: Any) -> None:
+    """Reply with each chunk in order, retrying a FloodWait on the chunk that hit it.
+
+    Handler-level retries rerun the whole handler, which would resend the chunks
+    already delivered, so a multi-message reply waits out FloodWait here instead.
+    A second FloodWait on the same chunk stops the listing.
+    """
+    for chunk in chunks:
+        try:
+            await message.reply_text(chunk, **kwargs)
+        except FloodWait as exc:
+            await asyncio.sleep(flood_wait_seconds(exc))
+            try:
+                await message.reply_text(chunk, **kwargs)
+            except FloodWait:
+                return
 
 
 def normalize_markup(

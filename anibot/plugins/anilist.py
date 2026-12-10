@@ -14,7 +14,7 @@ who may press the button (see `helper.check_user`). Prefixes handled here:
     stuani          page of one studio's anime
     btn             open an anime card by ID (Prequel / Sequel / Back)
     topanimu        page of /top results
-    settogl         group /settings toggles (18+ filter, airing, Crunchyroll)
+    settogl         group /settings toggles (18+ filter, airing)
     myacc           /flex: switch to recent activity
     myfavs/myfavqry favourites: category menu / one category's page
     getusrbc        back to the /flex card
@@ -154,6 +154,7 @@ from ..utils.tg import (
     no_pic,
     normalize_markup,
     page_nav_row,
+    reply_chunks,
     reply_temp,
     tab_label,
 )
@@ -174,13 +175,12 @@ NSFW toggle switches on filtering of 18+ marked content
 
 Airing notifications notifies about airing of anime in recent
 
-Crunchyroll updates will toggle notifications about release of animes on crunchyroll site
-
-Click Headlines button to enable headlines. You can choose from given sources"""
+Click Headlines button to enable news feeds. You can choose from given sources"""
 
 headlines_text = """
 Turn LiveChart option on to get news feeds from livechart.me
 Turn MyAnimeList option on to get news feeds from myanimelist.net
+Turn Crunchyroll option on to get news from crunchyroll.com
 """
 
 BULLETS = ["➤", "•", "⚬", "▲", "▸", "△", "⋟", "»", "None"]
@@ -413,7 +413,7 @@ async def _require_callback_admin(
 
 
 async def _build_settings_keyboard(chat_id: int) -> InlineKeyboardMarkup:
-    """Build the 5-row group `/settings` inline keyboard reflecting live DB state."""
+    """Build the 4-row group `/settings` inline keyboard reflecting live DB state."""
     sfw_label = (
         "NSFW: Not Allowed"
         if await is_sfw_chat(chat_id)
@@ -424,16 +424,10 @@ async def _build_settings_keyboard(chat_id: int) -> InlineKeyboardMarkup:
         if await AIRING_GROUPS.find_one({"_id": chat_id})
         else "Airing notifications: OFF"
     )
-    crunchy_label = (
-        "Crunchyroll Updates: ON"
-        if await CRUNCHY_GROUPS.find_one({"_id": chat_id})
-        else "Crunchyroll Updates: OFF"
-    )
     return InlineKeyboardMarkup(
         [
             [InlineKeyboardButton(text=sfw_label, callback_data=f"settogl_sfw_{chat_id}")],
             [InlineKeyboardButton(text=notif_label, callback_data=f"settogl_notif_{chat_id}")],
-            [InlineKeyboardButton(text=crunchy_label, callback_data=f"settogl_cr_{chat_id}")],
             [InlineKeyboardButton(text="Headlines", callback_data=f"headlines_call_{chat_id}")],
             [InlineKeyboardButton(text="Change UI", callback_data=f"cui_call_{chat_id}")],
         ]
@@ -1279,12 +1273,12 @@ async def list_tags_genres_cmd(client: Client, message: Message):
     if await is_sfw_chat(chat_id) and "nsfw" in raw_text.lower():
         await message.reply_text("No nsfw allowed here!!!")
         return
-    reply_text = (
+    replies = (
         await get_all_tags(raw_text)
         if command_name == "gettags"
-        else await get_all_genres()
+        else [await get_all_genres()]
     )
-    await message.reply_text(reply_text)
+    await reply_chunks(message, replies)
 
 
 # ---------------------------------------------------------------------------
@@ -1487,7 +1481,7 @@ async def top_tags_btn(client: Client, cq: CallbackQuery):
 # `_require_callback_admin` instead. That is why they skip `on_button`.
 @anibot.on_callback_query(filters.regex(pattern=r"^settogl_(.*)"))
 async def nsfw_toggle_btn(client: Client, cq: CallbackQuery):
-    """Toggle group NSFW filter, airing alerts, or Crunchyroll feeds."""
+    """Toggle group NSFW filter or airing alerts (`cr` kept for old Crunchyroll buttons)."""
     parts = cq.data.split("_")
     action = parts[1]
     chat_id = int(parts[2])
@@ -2027,53 +2021,42 @@ async def featured_in_switch_btn(
     await cq.answer()
 
 
+# Headlines menu rows: callback action, button label, and the collection whose
+# {_id: chat_id} entry means the feed is on for that group.
+_HEADLINE_FEEDS = (
+    ("lchd", "LiveChart", HEADLINES_GROUPS),
+    ("malhd", "MyAnimeList", MAL_HEADLINES_GROUPS),
+    ("cr", "Crunchyroll", CRUNCHY_GROUPS),
+)
+
+
 @anibot.on_callback_query(filters.regex(pattern=r"^headlines_(.*)"))
 async def headlines_btn(client: Client, cq: CallbackQuery):
-    """Toggle LiveChart and MyAnimeList news headline feeds for a group."""
+    """Toggle the LiveChart, MyAnimeList and Crunchyroll news feeds for a group."""
     _, action, chat_id_str = cq.data.split("_")
     chat_id = int(chat_id_str)
     if not await _require_callback_admin(client, cq, chat_id):
         return
 
-    if action == "lchd":
-        if await HEADLINES_GROUPS.find_one({"_id": chat_id}):
-            await HEADLINES_GROUPS.find_one_and_delete({"_id": chat_id})
-        else:
-            await HEADLINES_GROUPS.insert_one({"_id": chat_id})
-    elif action == "malhd":
-        if await MAL_HEADLINES_GROUPS.find_one({"_id": chat_id}):
-            await MAL_HEADLINES_GROUPS.find_one_and_delete({"_id": chat_id})
-        else:
-            await MAL_HEADLINES_GROUPS.insert_one({"_id": chat_id})
-
-    livechart_label = (
-        "LiveChart: ON" if await HEADLINES_GROUPS.find_one({"_id": chat_id}) else "LiveChart: OFF"
-    )
-    mal_label = (
-        "MyAnimeList: ON"
-        if await MAL_HEADLINES_GROUPS.find_one({"_id": chat_id})
-        else "MyAnimeList: OFF"
-    )
-    keyboard = InlineKeyboardMarkup(
-        [
+    rows: list[list[InlineKeyboardButton]] = []
+    for feed_action, label, collection in _HEADLINE_FEEDS:
+        enabled = bool(await collection.find_one({"_id": chat_id}))
+        if action == feed_action:
+            if enabled:
+                await collection.find_one_and_delete({"_id": chat_id})
+            else:
+                await collection.insert_one({"_id": chat_id})
+            enabled = not enabled
+        rows.append(
             [
                 InlineKeyboardButton(
-                    text=livechart_label, callback_data=f"headlines_lchd_{chat_id}"
+                    text=f"{label}: {'ON' if enabled else 'OFF'}",
+                    callback_data=f"headlines_{feed_action}_{chat_id}",
                 )
-            ],
-            [
-                InlineKeyboardButton(
-                    text=mal_label, callback_data=f"headlines_malhd_{chat_id}"
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    text="Back", callback_data=f"settogl_call_{chat_id}"
-                )
-            ],
-        ]
-    )
-    await edit_text_safe(cq, headlines_text, reply_markup=keyboard)
+            ]
+        )
+    rows.append([InlineKeyboardButton(text="Back", callback_data=f"settogl_call_{chat_id}")])
+    await edit_text_safe(cq, headlines_text, reply_markup=InlineKeyboardMarkup(rows))
     await cq.answer()
 
 

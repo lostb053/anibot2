@@ -68,8 +68,7 @@ Type `@klein_anibot anime|manga|character|staff|flex|user <query>` in any chat t
 ### News feeds and alerts for groups
 Turn these on from `/settings` in a group:
 - **Airing notifications** when new episodes air.
-- **Crunchyroll news**.
-- **Headlines** from LiveChart.me and MyAnimeList news.
+- **Headlines** from LiveChart.me, MyAnimeList and Crunchyroll news (under the Headlines button).
 
 `/settopic` sends alerts to a specific forum topic (`/settopic clear` resets it).
 

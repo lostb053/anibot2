@@ -12,7 +12,8 @@ from datetime import UTC, datetime
 
 import aiohttp
 from natsort import natsorted
-from pyrogram import Client
+from pymongo.errors import DuplicateKeyError
+from pyrogram import Client, filters
 from pyrogram.enums import ChatMemberStatus, ChatType, ParseMode
 from pyrogram.errors import (
     ChannelInvalid,
@@ -40,6 +41,7 @@ from .. import (
     SUPPORT_CHAT,
     TRIGGERS,
     WEBAPP_URL,
+    anibot,
     get_session,
 )
 from ..utils.data_parser import (
@@ -63,15 +65,18 @@ from ..utils.helper import (
     PRIVATE_ONLY,
     SFW_GROUPS,
     USER_RATE_LIMITS,
+    chunk_lines,
     clear_guard_caches,
     clog,
     get_btns,
+    get_thread_id,
     invalidate_disabled_cmds_cache,
     invalidate_ignored_user_cache,
+    invalidate_sfw_cache,
     on_button,
     on_command,
 )
-from ..utils.tg import edit_text_safe, reply_temp, send_photo_or_fallback
+from ..utils.tg import edit_text_safe, reply_chunks, reply_temp, send_photo_or_fallback
 from ..webapp import clear_taxonomy_cache
 from .anilist import auth_link_cmd, code_cmd, logout_cmd
 from .livechartme import (
@@ -84,6 +89,22 @@ from .livechartme import (
 )
 
 USERS = get_collection("USERS")
+# One entry per upgraded group (old chat ID), so its settings are moved only once.
+GROUP_MIGRATIONS = get_collection("GROUP_MIGRATIONS")
+
+# Per-group documents keyed by {_id: chat_id}. When Telegram upgrades a group to a
+# supergroup the chat gets a new ID, so these are moved to it (see `group_migrated`).
+# TOPIC_GROUPS is left out: basic groups have no topics to carry over.
+_GROUP_KEYED_COLLECTIONS = (
+    GROUPS,
+    SFW_GROUPS,
+    GROUP_UI_COLL,
+    DISABLED_CMDS,
+    AIRING_GROUPS,
+    CRUNCHY_GROUPS,
+    HEADLINES_GROUPS,
+    MAL_HEADLINES_GROUPS,
+)
 
 # Random, URL-safe token issued by the OAuth callback server (secrets.token_urlsafe).
 _LOGIN_LINK_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{20,64}$")
@@ -608,7 +629,6 @@ async def app_cmd(client: Client, message: Message):
 
 # Supergroups and channels are -100..., basic groups a shorter negative number.
 _CONNECT_ID_RE = re.compile(r"-[0-9]{1,16}")
-_LISTING_CHAR_BUDGET = 3800  # leaves room under Telegram's 4096-character limit
 _MAX_IDS_PER_CMD = 10
 
 CONNECT_HELP_TEXT = HELP_DICT["Connect"]
@@ -717,8 +737,7 @@ async def connect_(client: Client, message: Message):
         lines.append(f"Only the first {_MAX_IDS_PER_CMD} IDs were handled.")
     if invalid:
         lines.append("IDs look like `-1001234567890`. See /connect for help.")
-    for chunk in _chunk_lines(lines, _LISTING_CHAR_BUDGET):
-        await message.reply_text(chunk)
+    await reply_chunks(message, chunk_lines(lines))
 
 
 @on_command("connected")
@@ -753,24 +772,8 @@ async def connected_cmd(client: Client, message: Message):
     entries.insert(0, f"<b>Your connected chats ({len(docs)})</b>")
     entries.append("\nRemove one with /disconnect <code>id</code>.")
     # Every link is listed; long lists go out as several messages under Telegram's limit.
-    for chunk in _chunk_lines(entries, _LISTING_CHAR_BUDGET):
-        await message.reply_text(chunk, parse_mode=ParseMode.HTML)
+    await reply_chunks(message, chunk_lines(entries), parse_mode=ParseMode.HTML)
 
-
-def _chunk_lines(lines: list[str], budget: int) -> list[str]:
-    """Join lines into messages of at most `budget` characters each."""
-    chunks: list[str] = []
-    current: list[str] = []
-    size = 0
-    for line in lines:
-        if current and size + len(line) + 1 > budget:
-            chunks.append("\n".join(current))
-            current, size = [], 0
-        current.append(line)
-        size += len(line) + 1
-    if current:
-        chunks.append("\n".join(current))
-    return chunks
 
 
 @on_button(r"^help_(.*)")
@@ -892,11 +895,7 @@ async def set_topic_cmd(client: Client, message: Message):
             "Cleared feed topic binding; notifications will go to General."
         )
 
-    thread_id = (
-        getattr(message, "message_thread_id", None)
-        if getattr(message, "is_topic_message", False)
-        else None
-    )
+    thread_id = get_thread_id(message)
     if not thread_id:
         return await message.reply_text(
             "Run `/settopic` inside a forum topic to bind feed notifications there, "
@@ -1156,3 +1155,74 @@ async def unban_user_cmd(client: Client, message: Message):
         await message.reply_text(f"Unbanned user `{target_id}`.")
     else:
         await message.reply_text(f"User `{target_id}` was not banned.")
+
+
+async def migrate_group_settings(old_id: int, new_id: int) -> int:
+    """Move a group's stored settings from its old chat ID to its new one.
+
+    The move is claimed first with a GROUP_MIGRATIONS entry keyed by the old ID, so
+    when Telegram's two migrate messages arrive together only one handler moves the
+    settings, and a later delivery can't bring back one an admin changed since.
+    Each document is written under the new ID before the old one is deleted, so a
+    failure part-way leaves a copy behind instead of losing it, and releases the
+    claim so the next delivery finishes the move. A document already
+    stored under the new ID wins. Returns how many documents were moved.
+    """
+    if old_id == new_id:
+        return 0
+    try:
+        await GROUP_MIGRATIONS.insert_one(
+            {"_id": old_id, "new_id": new_id, "created_at": datetime.now(UTC)}
+        )
+    except DuplicateKeyError:
+        return 0
+    moved = 0
+    try:
+        for collection in _GROUP_KEYED_COLLECTIONS:
+            doc = await collection.find_one({"_id": old_id})
+            if doc is None:
+                continue
+            fields = {key: value for key, value in doc.items() if key != "_id"}
+            await collection.update_one(
+                {"_id": new_id}, {"$setOnInsert": fields}, upsert=True
+            )
+            await collection.delete_one({"_id": old_id})
+            moved += 1
+    except Exception:
+        # Release the claim so the other migrate message can finish the move. Only
+        # documents not moved yet are still under the old ID, so nothing comes back.
+        with suppress(Exception):
+            await GROUP_MIGRATIONS.delete_one({"_id": old_id})
+        raise
+    finally:
+        for chat_id in (old_id, new_id):
+            invalidate_sfw_cache(chat_id)
+            invalidate_group_ui_cache(chat_id)
+            invalidate_disabled_cmds_cache(chat_id)
+    return moved
+
+
+# Telegram posts one service message in the old group (migrate_to_chat_id) and one
+# in the new supergroup (migrate_from_chat_id). Either one is enough; the second
+# finds nothing left to move, so the group is told about its new ID only once.
+@anibot.on_message(filters.migrate_to_chat_id | filters.migrate_from_chat_id, group=-1)
+async def group_migrated(client: Client, message: Message):
+    """Carry /settings, disabled commands and feeds over when a group becomes a supergroup."""
+    if message.migrate_to_chat_id:
+        old_id, new_id = message.chat.id, message.migrate_to_chat_id
+    else:
+        old_id, new_id = message.migrate_from_chat_id, message.chat.id
+    moved = await migrate_group_settings(int(old_id), int(new_id))
+    if moved:
+        with suppress(RPCError):
+            await client.send_message(
+                int(new_id),
+                f"This group was upgraded, so its ID changed from `{old_id}` to "
+                f"`{new_id}`.\nIts /settings, disabled commands and feeds were moved over.",
+            )
+        await clog(
+            "ANIBOT",
+            f"Group upgraded to a supergroup\n\nOld ID: `{old_id}`\nNew ID: `{new_id}`\n"
+            f"Moved {moved} settings entries",
+            "GROUP_MIGRATED",
+        )

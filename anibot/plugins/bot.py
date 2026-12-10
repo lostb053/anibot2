@@ -72,7 +72,7 @@ from ..utils.helper import (
     on_button,
     on_command,
 )
-from ..utils.tg import edit_text_safe, reply_temp, send_photo_or_fallback
+from ..utils.tg import edit_text_safe, reply_chunks, reply_temp, send_photo_or_fallback
 from ..webapp import clear_taxonomy_cache
 from .anilist import auth_link_cmd, code_cmd, logout_cmd
 from .livechartme import (
@@ -717,8 +717,7 @@ async def connect_(client: Client, message: Message):
         lines.append(f"Only the first {_MAX_IDS_PER_CMD} IDs were handled.")
     if invalid:
         lines.append("IDs look like `-1001234567890`. See /connect for help.")
-    for chunk in chunk_lines(lines):
-        await message.reply_text(chunk)
+    await reply_chunks(message, chunk_lines(lines))
 
 
 @on_command("connected")
@@ -753,8 +752,7 @@ async def connected_cmd(client: Client, message: Message):
     entries.insert(0, f"<b>Your connected chats ({len(docs)})</b>")
     entries.append("\nRemove one with /disconnect <code>id</code>.")
     # Every link is listed; long lists go out as several messages under Telegram's limit.
-    for chunk in chunk_lines(entries):
-        await message.reply_text(chunk, parse_mode=ParseMode.HTML)
+    await reply_chunks(message, chunk_lines(entries), parse_mode=ParseMode.HTML)
 
 
 

@@ -43,7 +43,7 @@ from .. import (
     get_session,
 )
 from ..utils.db import get_collection
-from .tg import nav_row, page_nav_row
+from .tg import flood_wait_seconds, nav_row, page_nav_row
 
 logger = logging.getLogger(__name__)
 
@@ -319,10 +319,6 @@ def rand_key() -> str:
     return uuid4().hex[:6]
 
 
-def _flood_wait_seconds(exc: FloodWait) -> int:
-    return int(getattr(exc, "value", getattr(exc, "x", 5))) + 1
-
-
 def _checked_cb(callback_data: str) -> str:
     """Warn if callback_data exceeds Telegram's 64-byte limit."""
     byte_len = len(callback_data.encode("utf-8"))
@@ -411,7 +407,7 @@ async def _execute_with_retry(
             return
         except FloodWait as exc:
             if attempt == 0:
-                await asyncio.sleep(_flood_wait_seconds(exc))
+                await asyncio.sleep(flood_wait_seconds(exc))
             else:
                 return
         except MessageNotModified:
@@ -980,7 +976,7 @@ async def _send_log_with_retry(coro_factory: Callable[[], Any]) -> None:
     try:
         await coro_factory()
     except FloodWait as exc:
-        await asyncio.sleep(_flood_wait_seconds(exc))
+        await asyncio.sleep(flood_wait_seconds(exc))
         await coro_factory()
 
 
@@ -1340,7 +1336,7 @@ async def _user_call(coro_factory: Callable[[], Any]):
             return await coro_factory()
         except FloodWait as exc:
             if attempt == 0:
-                await asyncio.sleep(_flood_wait_seconds(exc))
+                await asyncio.sleep(flood_wait_seconds(exc))
             else:
                 raise
         except ConnectionError:

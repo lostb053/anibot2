@@ -154,6 +154,7 @@ from ..utils.tg import (
     no_pic,
     normalize_markup,
     page_nav_row,
+    reply_chunks,
     reply_temp,
     tab_label,
 )
@@ -1284,8 +1285,7 @@ async def list_tags_genres_cmd(client: Client, message: Message):
         if command_name == "gettags"
         else [await get_all_genres()]
     )
-    for reply_text in replies:
-        await message.reply_text(reply_text)
+    await reply_chunks(message, replies)
 
 
 # ---------------------------------------------------------------------------

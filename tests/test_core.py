@@ -1883,6 +1883,22 @@ class TestTelegramHelpers(unittest.TestCase):
         _drive(self.tg.edit_text_safe(cq, "same", reply_markup=[]))
         cq.edit_message_text.assert_awaited_once_with("same", reply_markup=None)
 
+    def test_reply_chunks_retries_only_the_chunk_that_hit_flood_wait(self):
+        from pyrogram.errors import FloodWait
+
+        message = SimpleNamespace(reply_text=mock.AsyncMock(side_effect=[None, FloodWait(value=0), None, None]))
+        with mock.patch.object(self.tg.asyncio, "sleep", mock.AsyncMock()) as sleep:
+            _drive(self.tg.reply_chunks(message, ["a", "b", "c"], parse_mode="x"))
+        sent = [c.args[0] for c in message.reply_text.await_args_list]
+        self.assertEqual(sent, ["a", "b", "b", "c"])
+        sleep.assert_awaited_once_with(1)
+
+        # A second FloodWait on the same chunk stops the listing.
+        message = SimpleNamespace(reply_text=mock.AsyncMock(side_effect=[FloodWait(value=0)] * 2))
+        with mock.patch.object(self.tg.asyncio, "sleep", mock.AsyncMock()):
+            _drive(self.tg.reply_chunks(message, ["a", "b"]))
+        self.assertEqual(message.reply_text.await_count, 2)
+
     def test_reply_temp_deletes_its_reply(self):
         sent = SimpleNamespace(delete=mock.AsyncMock())
         message = SimpleNamespace(reply_text=mock.AsyncMock(return_value=sent))
@@ -2128,6 +2144,8 @@ class TestDataParserAsync(unittest.TestCase):
         listed = ", ".join(m.split("`")[1] for m in messages).split(", ")
         self.assertEqual(listed, tags)
         self.assertEqual(nsfw, ["**Tags List:**\n\n`Nudity`"])
+        with _patch_dp("_fetch_tag_catalog", mock.AsyncMock(return_value=([], [], set()))):
+            self.assertEqual(await self.dp.get_all_tags(None), ["**Tags List:**\n\nNo tags available."])
 
     @async_test
     async def test_check_if_adult_null_safe(self):

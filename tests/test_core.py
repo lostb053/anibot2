@@ -1547,6 +1547,51 @@ class TestResourceUse(unittest.TestCase):
         self.assertEqual(topic_ids, {-1001: None})
 
     @async_test
+    async def test_group_upgrade_moves_settings_to_the_new_id(self):
+        from anibot.plugins import bot
+
+        old_id, new_id = -5429064460, -1005429064460
+
+        def fake_coll(docs):
+            stored = {doc["_id"]: dict(doc) for doc in docs}
+
+            async def find_one(query):
+                return stored.get(query["_id"])
+
+            async def update_one(query, update, upsert=False):
+                if query["_id"] not in stored:
+                    stored[query["_id"]] = {"_id": query["_id"], **update["$setOnInsert"]}
+
+            async def delete_one(query):
+                stored.pop(query["_id"], None)
+
+            coll = mock.MagicMock(find_one=mock.AsyncMock(side_effect=find_one),
+                                  update_one=mock.AsyncMock(side_effect=update_one),
+                                  delete_one=mock.AsyncMock(side_effect=delete_one))
+            coll.stored = stored
+            return coll
+
+        groups = fake_coll([{"_id": old_id, "grp": "Old"}, {"_id": new_id, "grp": "New"}])
+        sfw = fake_coll([{"_id": old_id}])
+        ui = fake_coll([{"_id": old_id, "bl": "•", "cs": "Caps"}])
+        airing = fake_coll([])
+        client = mock.MagicMock(send_message=mock.AsyncMock())
+        with mock.patch.object(bot, "_GROUP_KEYED_COLLECTIONS", (groups, sfw, ui, airing)), \
+                mock.patch.object(bot, "clog", mock.AsyncMock()):
+            await bot.group_migrated(client, SimpleNamespace(
+                chat=SimpleNamespace(id=old_id), migrate_to_chat_id=new_id, migrate_from_chat_id=None))
+            await bot.group_migrated(client, SimpleNamespace(
+                chat=SimpleNamespace(id=new_id), migrate_to_chat_id=None, migrate_from_chat_id=old_id))
+
+        self.assertEqual(groups.stored, {new_id: {"_id": new_id, "grp": "New"}})  # newer entry wins
+        self.assertEqual(sfw.stored, {new_id: {"_id": new_id}})
+        self.assertEqual(ui.stored, {new_id: {"_id": new_id, "bl": "•", "cs": "Caps"}})
+        self.assertEqual(airing.stored, {})
+        client.send_message.assert_awaited_once()
+        self.assertEqual(client.send_message.await_args.args[0], new_id)
+        self.assertIn(str(new_id), client.send_message.await_args.args[1])
+
+    @async_test
     async def test_crunchyroll_toggle_lives_under_headlines(self):
         from anibot.plugins import anilist
 
@@ -1586,6 +1631,20 @@ class TestResourceUse(unittest.TestCase):
             self.assertEqual(labels, ["LiveChart: OFF", "MyAnimeList: OFF", "Crunchyroll: ON", "Back"])
             await anilist.headlines_btn(None, cq)
             self.assertEqual(crunchy.stored, {})
+            for action, coll in (("lchd", livechart), ("malhd", mal)):
+                await anilist.headlines_btn(None, SimpleNamespace(
+                    data=f"headlines_{action}_{chat_id}", answer=mock.AsyncMock()))
+                self.assertIn(chat_id, coll.stored)
+            self.assertEqual(crunchy.stored, {})
+
+        legacy = SimpleNamespace(data=f"settogl_cr_{chat_id}", answer=mock.AsyncMock())
+        toggles = dict(anilist._SETTINGS_TOGGLE_COLLECTIONS, cr=(crunchy, "_id"))
+        with mock.patch.object(anilist, "_SETTINGS_TOGGLE_COLLECTIONS", toggles), \
+                mock.patch.object(anilist, "_require_callback_admin", mock.AsyncMock(return_value=True)), \
+                mock.patch.object(anilist, "_build_settings_keyboard", mock.AsyncMock()), \
+                mock.patch.object(anilist, "edit_markup_safe", mock.AsyncMock()):
+            await anilist.nsfw_toggle_btn(None, legacy)
+        self.assertIn(chat_id, crunchy.stored)
 
         with mock.patch.object(anilist, "is_sfw_chat", mock.AsyncMock(return_value=False)), \
                 mock.patch.object(anilist, "AIRING_GROUPS", fake_coll()):

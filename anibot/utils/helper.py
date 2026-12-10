@@ -3,6 +3,7 @@ GraphQL client, inline keyboards, log-channel reporting, media conversion for
 reverse search, and the optional link-preview refresh job."""
 
 import asyncio
+import html
 import json
 import logging
 import os
@@ -22,7 +23,7 @@ import aiofiles
 from aiohttp import ContentTypeError
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from pyrogram import filters
-from pyrogram.enums import ChatType
+from pyrogram.enums import ChatType, ParseMode
 from pyrogram.errors import FloodWait, MessageNotModified, RPCError
 from pyrogram.types import (
     CallbackQuery,
@@ -36,6 +37,7 @@ from .. import (
     DOWN_PATH,
     LOG_CHANNEL_ID,
     OWNER,
+    SUPPORT_CHAT,
     TRIGGERS,
     anibot,
     get_session,
@@ -471,8 +473,8 @@ def control_user(func):
                     await message.reply_text(
                         "You have been exempted from using this bot "
                         "now due to spamming (10+ actions in 10s)!!!"
-                        "\nTo remove restriction plead to "
-                        "@hanabi_support"
+                        f"\nTo remove restriction plead to {html.escape(SUPPORT_CHAT)}",
+                        parse_mode=ParseMode.HTML,  # keeps "__" in invite links literal
                     )
                 except RPCError as exc:
                     logger.debug("Failed to send ban notice: %s", exc)

@@ -37,6 +37,7 @@ from .. import (
     BOT_NAME,
     HELP_DICT,
     OWNER,
+    SUPPORT_CHAT,
     TRIGGERS,
     WEBAPP_URL,
     get_session,
@@ -948,18 +949,22 @@ async def feed_(client: Client, message: Message):
         try:
             owner_user = await client.get_users(OWNER[0])
             if owner_user.username:
-                owner_mention = f"@{owner_user.username}"
+                owner_mention = f"@{html.escape(owner_user.username)}"
             elif owner_user.first_name:
-                owner_mention = f"[{owner_user.first_name}](tg://user?id={OWNER[0]})"
+                owner_mention = (
+                    f'<a href="tg://user?id={OWNER[0]}">{html.escape(owner_user.first_name)}</a>'
+                )
         except (PeerIdInvalid, RPCError, IndexError):
             owner_mention = None
 
+    # HTML with the chat escaped, so Markdown markers in an invite link (e.g. "__") stay intact.
+    support_chat = html.escape(SUPPORT_CHAT)
     contact_text = (
-        f"For issues or queries please contact {owner_mention} or join @hanabi_support"
+        f"For issues or queries please contact {owner_mention} or join {support_chat}"
         if owner_mention
-        else "For issues or queries please contact @hanabi_support"
+        else f"For issues or queries please join {support_chat}"
     )
-    await message.reply_text(contact_text)
+    await message.reply_text(contact_text, parse_mode=ParseMode.HTML)
 
 
 ###### credits to @NotThatMF on tg since he gave me the code for it ######

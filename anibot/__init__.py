@@ -70,6 +70,18 @@ BOT_NAME = (
     if _raw_bot_name and not _raw_bot_name.startswith("@")
     else _raw_bot_name
 )
+
+
+def _normalize_chat_handle(raw: str, default: str) -> str:
+    """Turn a chat username into an @handle; keep links (https://t.me/...) as given."""
+    value = raw.strip() or default
+    if value.startswith(("@", "http://", "https://")):
+        return value
+    return f"@{value}"
+
+
+# Public chat users are pointed to by /feedback and the spam-ban notice.
+SUPPORT_CHAT = _normalize_chat_handle(os.environ.get("SUPPORT_CHAT", ""), "@fools_club")
 DB_URL = _require_env("DATABASE_URL")
 ANILIST_CLIENT = os.environ.get("ANILIST_CLIENT", "").strip()
 ANILIST_SECRET = os.environ.get("ANILIST_SECRET", "").strip()

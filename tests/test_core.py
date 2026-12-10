@@ -354,6 +354,16 @@ class TestCoreRuntimeConfig(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             anibot._parse_owner_ids("   ")
 
+    def test_support_chat_handle_defaults_and_normalizes(self):
+        import anibot
+
+        norm = anibot._normalize_chat_handle
+        self.assertEqual(norm("", "@fools_club"), "@fools_club")
+        self.assertEqual(norm("   ", "@fools_club"), "@fools_club")
+        self.assertEqual(norm("my_support", "@fools_club"), "@my_support")
+        self.assertEqual(norm(" @my_support ", "@fools_club"), "@my_support")
+        self.assertEqual(norm("https://t.me/+abc", "@fools_club"), "https://t.me/+abc")
+
     def _reload_anibot(self, **env):
         import anibot
 

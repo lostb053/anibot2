@@ -107,6 +107,19 @@
   .switch-row { display: flex; gap: 12px; align-items: flex-start; cursor: pointer; }
   .switch-row input { width: 22px; height: 22px; flex: none; margin: 1px 0 0; accent-color: var(--accent); padding: 0; }
   .badge.adult { left: 6px; right: auto; background: var(--danger); }
+  .profile-card { position: relative; display: block; width: 100%; padding: 0; border-radius: 14px;
+    overflow: hidden; background: var(--bg2); box-shadow: 0 8px 24px rgba(0,0,0,.28); }
+  .profile-card img { display: block; width: 100%; height: auto; opacity: 0; transition: opacity .35s ease; }
+  .profile-card.loading { aspect-ratio: 2/1; }
+  .profile-card.loading::after { content: ""; position: absolute; inset: 0;
+    background: linear-gradient(100deg, transparent 20%, rgba(255,255,255,.07) 50%, transparent 80%);
+    background-size: 200% 100%; animation: shimmer 1.2s linear infinite; }
+  .profile-card.ready img { opacity: 1; }
+  .profile-card .open { position: absolute; right: 8px; bottom: 8px; background: rgba(0,0,0,.6); color: #fff;
+    font-size: 11px; font-weight: 600; padding: 3px 8px; border-radius: 999px; opacity: 0; transition: opacity .35s ease; }
+  .profile-card.ready .open { opacity: 1; }
+  @keyframes shimmer { from { background-position: 200% 0; } to { background-position: -200% 0; } }
+  @media (prefers-reduced-motion: reduce) { .profile-card.loading::after { animation: none; } }
   .filter-count { background: var(--accent); color: var(--accent-text); border-radius: 999px;
     font-size: 11px; padding: 1px 6px; margin-left: 4px; }
 </style>
@@ -615,6 +628,24 @@ function renderSchedule(view) {
 }
 
 // ---------- My list ----------
+let profileCardStamp = 0;  // one cache-buster per app open, so tab switches reuse the image
+function profileHeader(viewer) {
+  return h("div", { class: "row" }, viewer.avatar && h("img", { src: viewer.avatar.large, style: "width:36px;height:36px;border-radius:50%", alt: "" }),
+    h("div", { class: "grow title", style: "font-size:17px" }, viewer.name));
+}
+function profileCard(viewer) {
+  // The same AniList profile card /flex and /me send (banner, avatar and stats), from img.anili.st.
+  if (!viewer.id) return profileHeader(viewer);
+  profileCardStamp = profileCardStamp || Date.now();
+  const site = viewer.siteUrl || `https://anilist.co/user/${encodeURIComponent(viewer.name)}`;
+  const card = h("button", { class: "profile-card loading", "aria-label": `${viewer.name} on AniList`,
+    onclick: () => { haptic(); openLink(site); } });
+  const img = h("img", { src: `https://img.anili.st/user/${encodeURIComponent(viewer.id)}?a=${profileCardStamp}`, alt: `${viewer.name}'s AniList profile`,
+    onload: () => { card.classList.remove("loading"); card.classList.add("ready"); },
+    onerror: () => card.replaceWith(profileHeader(viewer)) });
+  card.append(img, h("span", { class: "open" }, "AniList ↗"));
+  return card;
+}
 function renderList(view) {
   const L = state.list;
   const body = h("div");
@@ -631,9 +662,8 @@ function renderList(view) {
     const statuses = ["CURRENT", "PLANNING", "COMPLETED", "PAUSED", "DROPPED", "REPEATING"];
     const name = (s) => s === "CURRENT" ? (L.type === "MANGA" ? "Reading" : "Watching") : pretty(s);
     page.append(
-      h("div", { class: "row" }, viewer.avatar && h("img", { src: viewer.avatar.large, style: "width:36px;height:36px;border-radius:50%", alt: "" }),
-        h("div", { class: "grow title", style: "font-size:17px" }, viewer.name)),
-      h("div", { class: "seg", style: "margin-top:12px" }, ["ANIME", "MANGA"].map((t) =>
+      profileCard(viewer),
+      h("div", { class: "seg", style: "margin-top:14px" }, ["ANIME", "MANGA"].map((t) =>
         h("button", { class: L.type === t ? "on" : "", onclick: () => { L.type = t; render(); } }, pretty(t)))),
       h("div", { class: "scroll-x", style: "margin-top:10px" }, statuses.map((s) =>
         h("button", { class: "chip" + (L.status === s ? " inc" : ""), onclick: () => { haptic(); L.status = s; render(); } }, name(s)))),

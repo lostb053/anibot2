@@ -540,14 +540,14 @@ function listEditor(m) {
         h("option", { value: s, selected: draft.status === s }, s === "CURRENT" ? (m.type === "MANGA" ? "Reading" : "Watching") : pretty(s))));
     const save = h("button", { class: "btn", style: "width:100%;margin-top:12px", onclick: async () => {
       if (!draft.status) { toast("Pick a status first"); return; }
-      save.disabled = true;
+      save.disabled = true; if (remove) remove.disabled = true;
       try {
         const body = { mediaId: m.id, status: draft.status, progress: draft.progress, score: draft.score };
         m.mediaListEntry = (await api("save", body)).entry;
         haptic("medium"); toast("Saved to AniList");
         if (!entry.id) { box.replaceWith(listEditor(m)); return; }  // now in the list: show Delete
       } catch (err) { toast(err.message); }
-      save.disabled = false;
+      save.disabled = false; if (remove) remove.disabled = false;
     } }, entry.status ? "Update" : "Add to list");
     const remove = entry.id && h("button", { class: "btn danger", style: "width:100%;margin-top:8px", onclick: async () => {
       haptic();
@@ -572,7 +572,7 @@ function listEditor(m) {
         h("div", { class: "grow" }, h("label", { class: "hint" }, "Score"),
           h("div", { class: "stepper" }, h("button", { onclick: step("score", -0.5, 10) }, "−"), scoreText,
             h("button", { onclick: step("score", 0.5, 10) }, "+")))),
-      save, remove);
+      save, ...(remove ? [remove] : []));
   });
   return box;
 }
@@ -672,6 +672,8 @@ function renderList(view) {
   const L = state.list;
   const body = h("div");
   const page = h("div", { class: "page" });
+  const statuses = ["CURRENT", "PLANNING", "COMPLETED", "PAUSED", "DROPPED", "REPEATING"];
+  const name = (s) => s === "CURRENT" ? (L.type === "MANGA" ? "Reading" : "Watching") : pretty(s);
   view.append(page);
   page.append(spinner());
   ensureViewer().then((viewer) => {
@@ -681,8 +683,6 @@ function renderList(view) {
         h("span", { class: "hint" }, "Send /auth to the bot, then reopen this page.")));
       return;
     }
-    const statuses = ["CURRENT", "PLANNING", "COMPLETED", "PAUSED", "DROPPED", "REPEATING"];
-    const name = (s) => s === "CURRENT" ? (L.type === "MANGA" ? "Reading" : "Watching") : pretty(s);
     page.append(
       profileCard(viewer),
       h("div", { class: "seg", style: "margin-top:14px" }, ["ANIME", "MANGA"].map((t) =>

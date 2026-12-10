@@ -550,7 +550,8 @@ function listEditor(m) {
       const finish = (commit) => {
         if (done) return;
         done = true;
-        const typed = Number.parseInt(input.value, 10);
+        // valueAsNumber, not parseInt: number fields accept "1e2", which parseInt reads as 1.
+        const typed = Math.trunc(input.valueAsNumber);
         if (commit && Number.isFinite(typed)) {
           const value = Math.min(progressLimit, Math.max(0, typed));
           if (value !== typed) toast(typed < 0 ? "Can't go below 0" : `Max is ${value}`);
@@ -586,9 +587,15 @@ function listEditor(m) {
     } }, entry.status ? "Update" : "Add to list");
     const remove = entry.id && h("button", { class: "btn danger", style: "width:100%;margin-top:8px", onclick: async () => {
       haptic();
-      if (!(await confirmAsk(`Delete ${title(m.title)} from your AniList list?`))) return;
+      // Telegram popups take at most 256 characters, so long titles are shortened.
+      const name = title(m.title);
+      const shown = name.length > 180 ? name.slice(0, 179) + "…" : name;
       remove.disabled = true; save.disabled = true;
       try {
+        if (!(await confirmAsk(`Delete ${shown} from your AniList list?`))) {
+          remove.disabled = false; save.disabled = false;
+          return;
+        }
         await api("delete", { entryId: entry.id });
         m.mediaListEntry = null;
         haptic("medium"); toast("Deleted from your list");

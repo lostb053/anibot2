@@ -303,12 +303,18 @@ def matched_command(message: Message) -> str:
 
 
 def get_thread_id(message: Message | None) -> int | None:
-    """Return forum topic thread ID only if the message belongs to a forum topic."""
-    if message is None:
+    """Return forum topic thread ID only if the message belongs to a forum topic.
+
+    Kurigram flags topic messages with `topic_message` (the Bot API's
+    `is_topic_message` is not set). Thread 1 is the General topic, which takes
+    no thread ID when sending, so it counts as no topic.
+    """
+    if message is None or not getattr(message, "topic_message", False):
         return None
-    if getattr(message, "is_topic_message", False):
-        return getattr(message, "message_thread_id", None)
-    return None
+    thread_id = getattr(message, "message_thread_id", None)
+    if not isinstance(thread_id, int) or thread_id <= 1:
+        return None
+    return thread_id
 
 
 ###### credits to @deleteduser420 on tg, code from USERGE-X ######

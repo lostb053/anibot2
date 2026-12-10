@@ -69,6 +69,7 @@ from ..utils.helper import (
     clear_guard_caches,
     clog,
     get_btns,
+    get_thread_id,
     invalidate_disabled_cmds_cache,
     invalidate_ignored_user_cache,
     invalidate_sfw_cache,
@@ -894,11 +895,7 @@ async def set_topic_cmd(client: Client, message: Message):
             "Cleared feed topic binding; notifications will go to General."
         )
 
-    thread_id = (
-        getattr(message, "message_thread_id", None)
-        if getattr(message, "is_topic_message", False)
-        else None
-    )
+    thread_id = get_thread_id(message)
     if not thread_id:
         return await message.reply_text(
             "Run `/settopic` inside a forum topic to bind feed notifications there, "

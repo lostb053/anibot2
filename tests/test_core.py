@@ -3352,7 +3352,43 @@ class TestWebApp(unittest.TestCase):
         query = mock.AsyncMock(side_effect=responses)
         status, body = self.call("list", {"type": "MANGA"}, query, linked=True)
         self.assertEqual((status, body), (200, {"entries": [{"id": 1}, {"id": 2}]}))
-        self.assertEqual(query.await_args.args[1], {"userId": 77, "type": "MANGA", "status": "CURRENT"})
+        self.assertEqual(query.await_args.args[1], {"userId": 77, "type": "MANGA", "status": None})
+
+    def test_list_all_merges_dedupes_and_sorts(self):
+        responses = [
+            {"data": {"Viewer": {"id": 77, "name": "n"}}},
+            {"data": {"MediaListCollection": {"lists": [
+                {"entries": [{"id": 1, "updatedAt": 10}, {"id": 2, "updatedAt": 30}]},
+                {"entries": [{"id": 3, "updatedAt": 20}, None]},
+                {"entries": [{"id": 2, "updatedAt": 30}]},  # same entry again, from a custom list
+            ]}}},
+        ]
+        status, body = self.call("list", {}, mock.AsyncMock(side_effect=responses), linked=True)
+        self.assertEqual((status, [e["id"] for e in body["entries"]]), (200, [2, 3, 1]))
+
+        responses[1] = {"data": {"MediaListCollection": {"lists": []}}}
+        query = mock.AsyncMock(side_effect=responses)
+        self.call("list", {"status": "PLANNING"}, query, linked=True)
+        self.assertEqual(query.await_args.args[1]["status"], "PLANNING")
+        self.assertEqual(self.call("list", {"status": "WATCHING"}, mock.AsyncMock(side_effect=responses), linked=True)[0], 400)
+
+    def test_delete_removes_entry_and_validates(self):
+        query = mock.AsyncMock(return_value={"data": {"DeleteMediaListEntry": {"deleted": True}}})
+        self.assertEqual(self.call("delete", {"entryId": 55}, query)[0], 401)
+        query.assert_not_awaited()
+        self.assertEqual(self.call("delete", {"entryId": 55}, query, linked=True), (200, {"deleted": True}))
+        self.assertIn("DeleteMediaListEntry", query.await_args.args[0])
+        self.assertEqual(query.await_args.args[1], {"id": 55})
+        self.assertEqual(query.await_args.kwargs, {"auth": True, "user": 42})
+        for bad in ({}, {"entryId": 0}, {"entryId": "x"}, {"entryId": True}):
+            self.assertEqual(self.call("delete", bad, query, linked=True)[0], 400)
+
+        not_deleted = mock.AsyncMock(return_value={"data": {"DeleteMediaListEntry": {"deleted": False}}})
+        self.assertEqual(self.call("delete", {"entryId": 55}, not_deleted, linked=True)[0], 502)
+        failed = mock.AsyncMock(return_value={
+            "data": {"DeleteMediaListEntry": None}, "errors": [{"message": "Record not found"}]})
+        self.assertEqual(self.call("delete", {"entryId": 55}, failed, linked=True),
+                         (502, {"error": "AniList: Record not found"}))
 
     def test_taxonomy_cached_for_eight_hours(self):
         tax = {"data": {"GenreCollection": ["Action"], "MediaTagCollection": []}}

@@ -76,6 +76,12 @@
   .stepper { display: flex; align-items: center; gap: 8px; }
   .stepper button { width: 36px; height: 36px; border-radius: 10px; background: var(--bg); font-size: 18px; }
   .stepper span { min-width: 64px; text-align: center; font-variant-numeric: tabular-nums; }
+  /* Tap the episode/chapter count to type it instead of stepping. */
+  .stepper .num { min-width: 64px; text-align: center; font-variant-numeric: tabular-nums;
+    padding: 2px 0; border-bottom: 1px dashed var(--hint); }
+  .stepper input { width: 72px; height: 36px; padding: 0 6px; text-align: center; background: var(--bg);
+    font-variant-numeric: tabular-nums; -moz-appearance: textfield; }
+  .stepper input::-webkit-inner-spin-button, .stepper input::-webkit-outer-spin-button { -webkit-appearance: none; margin: 0; }
   .desc { white-space: pre-line; color: var(--text); }
   .desc.clamp { display: -webkit-box; -webkit-line-clamp: 5; -webkit-box-orient: vertical; overflow: hidden; }
   .mini { width: 92px; flex: none; text-align: left; }
@@ -522,7 +528,8 @@ function listEditor(m) {
     const entry = m.mediaListEntry || {};
     const cap = progressCap(m, entry.progress);
     const draft = { status: entry.status || "", progress: entry.progress || 0, score: entry.score || 0 };
-    const progressText = h("span");
+    const progressLimit = cap.limit ?? 1e5;
+    const progressText = h("button", { class: "num", "aria-label": "Type a number", onclick: () => editProgress() });
     const scoreText = h("span");
     const paint = () => {
       progressText.textContent = cap.label(draft.progress);
@@ -533,6 +540,34 @@ function listEditor(m) {
       draft[key] = Math.round(Math.min(max, Math.max(0, draft[key] + delta)) * 10) / 10;
       if (key === "progress" && !draft.status) draft.status = "CURRENT";
       statusSel.value = draft.status; paint();
+    };
+    // Swap the count for a number field; Enter or leaving the field saves it, Escape cancels.
+    const editProgress = () => {
+      haptic();
+      const input = h("input", { type: "number", inputmode: "numeric", min: 0, max: progressLimit, value: draft.progress,
+        "aria-label": m.type === "MANGA" ? "Chapters read" : "Episodes watched" });
+      let done = false;
+      const finish = (commit) => {
+        if (done) return;
+        done = true;
+        const typed = Number.parseInt(input.value, 10);
+        if (commit && Number.isFinite(typed)) {
+          const value = Math.min(progressLimit, Math.max(0, typed));
+          if (value !== typed) toast(typed < 0 ? "Can't go below 0" : `Max is ${value}`);
+          draft.progress = value;
+          if (!draft.status && value > 0) { draft.status = "CURRENT"; statusSel.value = draft.status; }
+        }
+        input.replaceWith(progressText);
+        paint();
+      };
+      input.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") { e.preventDefault(); finish(true); }
+        else if (e.key === "Escape") finish(false);
+      });
+      input.addEventListener("blur", () => finish(true));
+      progressText.replaceWith(input);
+      input.focus();
+      input.select();
     };
     const statusSel = h("select", { onchange: (e) => (draft.status = e.target.value) },
       h("option", { value: "" }, "Not in list"),
@@ -567,8 +602,8 @@ function listEditor(m) {
       h("div", { class: "field", style: "margin-top:0" }, h("label", {}, "Status"), statusSel),
       h("div", { class: "row field" },
         h("div", { class: "grow" }, h("label", { class: "hint" }, m.type === "MANGA" ? "Chapters" : "Episodes"),
-          h("div", { class: "stepper" }, h("button", { onclick: step("progress", -1, cap.limit ?? 1e5) }, "−"), progressText,
-            h("button", { onclick: step("progress", 1, cap.limit ?? 1e5) }, "+"))),
+          h("div", { class: "stepper" }, h("button", { onclick: step("progress", -1, progressLimit) }, "−"), progressText,
+            h("button", { onclick: step("progress", 1, progressLimit) }, "+"))),
         h("div", { class: "grow" }, h("label", { class: "hint" }, "Score"),
           h("div", { class: "stepper" }, h("button", { onclick: step("score", -0.5, 10) }, "−"), scoreText,
             h("button", { onclick: step("score", 0.5, 10) }, "+")))),

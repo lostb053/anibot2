@@ -274,7 +274,8 @@ def _install_simple_stubs() -> None:
         errors_mod.ServerError = type("ServerError", (Exception,), {})
 
 
-if _missing("pyrogram"):
+_REAL_PYROGRAM = not _missing("pyrogram")
+if not _REAL_PYROGRAM:
     _install_pyrogram_stub()
 if _missing("motor"):
     _install_motor_stub()
@@ -650,6 +651,7 @@ class TestHelperUtilities(unittest.TestCase):
         # Thread 1 is the General topic, which takes no thread ID.
         self.assertIsNone(get_thread_id(types.SimpleNamespace(topic_message=True, message_thread_id=1)))
 
+    @unittest.skipUnless(_REAL_PYROGRAM, "needs kurigram's real Message class")
     def test_get_thread_id_on_real_kurigram_topic_messages(self):
         from pyrogram.types import Message
 
@@ -667,29 +669,28 @@ class TestHelperUtilities(unittest.TestCase):
 
     @async_test
     async def test_settopic_binds_the_current_forum_topic(self):
-        from pyrogram.types import Message
-
         from anibot.plugins import bot
 
         topics = mock.MagicMock(update_one=mock.AsyncMock(), delete_one=mock.AsyncMock())
         note = mock.MagicMock()
         handler = bot.set_topic_cmd.__wrapped__
+        # Kurigram's fields for /settopic replying to the topic root (no
+        # reply_to_top_message_id) and replying inside the topic.
         for msg_id, reply_to, top in ((88, 82, None), (90, 89, 82)):
             topics.update_one.reset_mock()
             note.reset_mock()
-            message = Message(id=msg_id, text="/settopic", topic_message=True, message_thread_id=82,
-                              reply_to_message_id=reply_to, reply_to_top_message_id=top,
-                              chat=types.SimpleNamespace(id=-1005978823107))
-            reply = mock.AsyncMock()
+            message = types.SimpleNamespace(
+                id=msg_id, text="/settopic", caption=None, topic_message=True, message_thread_id=82,
+                reply_to_message_id=reply_to, reply_to_top_message_id=top,
+                chat=types.SimpleNamespace(id=-1005978823107), reply_text=mock.AsyncMock())
             with mock.patch.object(bot, "_is_chat_admin", mock.AsyncMock(return_value=True)), \
                     mock.patch.object(bot, "TOPIC_GROUPS", topics), \
-                    mock.patch.object(bot, "note_topic_change", note), \
-                    mock.patch.object(Message, "reply_text", reply):
+                    mock.patch.object(bot, "note_topic_change", note):
                 await handler(mock.MagicMock(), message)
             topics.update_one.assert_awaited_once_with(
                 {"_id": -1005978823107}, {"$set": {"thread_id": 82}}, upsert=True)
             note.assert_called_once_with(-1005978823107, 82)
-            self.assertIn("Bound", reply.await_args.args[0])
+            self.assertIn("Bound", message.reply_text.await_args.args[0])
 
     def test_extract_user_id_fallbacks(self):
         from anibot.utils.helper import extract_user_id

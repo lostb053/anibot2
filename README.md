@@ -163,6 +163,7 @@ python -m anibot
 | `ANILIST_CLIENT` | Yes | AniList OAuth client ID |
 | `ANILIST_SECRET` | Yes | AniList OAuth client secret |
 | `ANILIST_REDIRECT_URL` | Yes | OAuth redirect URL, which must match the one set on your AniList client (e.g. `https://your-domain/anilist`). Default: `https://anilist.co/api/v2/oauth/pin`, where AniList shows a code that users send with `/code` |
+| `SUPPORT_CHAT` | Optional | Support chat `@username` or `https://t.me/…` link shown by `/feedback` and the spam-ban notice (default: `@fools_club`) |
 | `SAUCENAO_API_KEY` | Optional | SauceNAO API key for `/sauce` |
 | `TRIGGERS` | Optional | Command prefixes (default: `/ !`) |
 | `PREFERRED_LANGUAGE` | Optional | Target translation language code |

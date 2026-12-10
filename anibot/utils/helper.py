@@ -36,6 +36,7 @@ from .. import (
     DOWN_PATH,
     LOG_CHANNEL_ID,
     OWNER,
+    SUPPORT_CHAT,
     TRIGGERS,
     anibot,
     get_session,
@@ -471,8 +472,7 @@ def control_user(func):
                     await message.reply_text(
                         "You have been exempted from using this bot "
                         "now due to spamming (10+ actions in 10s)!!!"
-                        "\nTo remove restriction plead to "
-                        "@hanabi_support"
+                        f"\nTo remove restriction plead to {SUPPORT_CHAT}"
                     )
                 except RPCError as exc:
                     logger.debug("Failed to send ban notice: %s", exc)

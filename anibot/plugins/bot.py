@@ -37,6 +37,7 @@ from .. import (
     BOT_NAME,
     HELP_DICT,
     OWNER,
+    SUPPORT_CHAT,
     TRIGGERS,
     WEBAPP_URL,
     get_session,
@@ -955,9 +956,9 @@ async def feed_(client: Client, message: Message):
             owner_mention = None
 
     contact_text = (
-        f"For issues or queries please contact {owner_mention} or join @hanabi_support"
+        f"For issues or queries please contact {owner_mention} or join {SUPPORT_CHAT}"
         if owner_mention
-        else "For issues or queries please contact @hanabi_support"
+        else f"For issues or queries please join {SUPPORT_CHAT}"
     )
     await message.reply_text(contact_text)
 

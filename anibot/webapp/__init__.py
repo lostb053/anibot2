@@ -227,7 +227,7 @@ query { GenreCollection MediaTagCollection { name category isAdult } }
 """
 
 VIEWER_QUERY = """
-query { Viewer { id name avatar { large } options { titleLanguage } } }
+query { Viewer { id name siteUrl avatar { large } options { titleLanguage } } }
 """
 
 LIST_QUERY = """

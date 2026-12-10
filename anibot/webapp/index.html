@@ -228,6 +228,8 @@ function setBack() {
 }
 function render() {
   state.nav += 1;
+  // A sheet belongs to the page that opened it, so leaving the page closes it.
+  document.querySelectorAll(".sheet, .sheet-bg").forEach((el) => el.remove());
   const view = $("#view");
   view.replaceChildren();
   window.scrollTo(0, 0);
@@ -564,8 +566,10 @@ function listEditor(m) {
         haptic(); paint(); close();
       };
       input.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); apply(); } });
-      const latest = cap.limit != null && h("button", { class: "btn ghost grow", onclick: () => apply(cap.limit) },
-        cap.total ? `All ${cap.limit}` : `Latest (${cap.limit})`);
+      // The aired count, not cap.limit: limit also covers saved progress past what has aired.
+      const newest = cap.total ?? cap.aired;
+      const latest = newest != null && h("button", { class: "btn ghost grow", onclick: () => apply(newest) },
+        cap.total ? `All ${newest}` : `Latest (${newest})`);
       const sheet = h("div", { class: "sheet" }, h("div", { class: "grab" }),
         h("div", { class: "title" }, m.type === "MANGA" ? "Chapters read" : "Episodes watched"),
         h("div", { class: "hint", style: "margin-top:4px" }, detail),
@@ -582,24 +586,24 @@ function listEditor(m) {
         h("option", { value: s, selected: draft.status === s }, s === "CURRENT" ? (m.type === "MANGA" ? "Reading" : "Watching") : pretty(s))));
     const save = h("button", { class: "btn", style: "width:100%;margin-top:12px", onclick: async () => {
       if (!draft.status) { toast("Pick a status first"); return; }
-      save.disabled = true; if (remove) remove.disabled = true;
+      save.disabled = true; progressText.disabled = true; if (remove) remove.disabled = true;
       try {
         const body = { mediaId: m.id, status: draft.status, progress: draft.progress, score: draft.score };
         m.mediaListEntry = (await api("save", body)).entry;
         haptic("medium"); toast("Saved to AniList");
         if (!entry.id) { box.replaceWith(listEditor(m)); return; }  // now in the list: show Delete
       } catch (err) { toast(err.message); }
-      save.disabled = false; if (remove) remove.disabled = false;
+      save.disabled = false; progressText.disabled = false; if (remove) remove.disabled = false;
     } }, entry.status ? "Update" : "Add to list");
     const remove = entry.id && h("button", { class: "btn danger", style: "width:100%;margin-top:8px", onclick: async () => {
       haptic();
       // Telegram popups take at most 256 characters, so long titles are shortened.
       const name = title(m.title);
       const shown = name.length > 180 ? name.slice(0, 179) + "…" : name;
-      remove.disabled = true; save.disabled = true;
+      remove.disabled = true; save.disabled = true; progressText.disabled = true;
       try {
         if (!(await confirmAsk(`Delete ${shown} from your AniList list?`))) {
-          remove.disabled = false; save.disabled = false;
+          remove.disabled = false; save.disabled = false; progressText.disabled = false;
           return;
         }
         await api("delete", { entryId: entry.id });
@@ -608,7 +612,7 @@ function listEditor(m) {
         box.replaceWith(listEditor(m));
         return;
       } catch (err) { toast(err.message); }
-      remove.disabled = false; save.disabled = false;
+      remove.disabled = false; save.disabled = false; progressText.disabled = false;
     } }, "Delete from list");
     paint();
     box.replaceChildren(

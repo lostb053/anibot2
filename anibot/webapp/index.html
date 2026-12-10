@@ -226,10 +226,11 @@ function setBack() {
   if (!tg) return;
   if (state.stack.length) tg.BackButton.show(); else tg.BackButton.hide();
 }
+// A sheet belongs to the page (or editor) that opened it: leaving or redrawing that closes it.
+function closeSheets() { document.querySelectorAll(".sheet, .sheet-bg").forEach((el) => el.remove()); }
 function render() {
   state.nav += 1;
-  // A sheet belongs to the page that opened it, so leaving the page closes it.
-  document.querySelectorAll(".sheet, .sheet-bg").forEach((el) => el.remove());
+  closeSheets();
   const view = $("#view");
   view.replaceChildren();
   window.scrollTo(0, 0);
@@ -591,7 +592,7 @@ function listEditor(m) {
         const body = { mediaId: m.id, status: draft.status, progress: draft.progress, score: draft.score };
         m.mediaListEntry = (await api("save", body)).entry;
         haptic("medium"); toast("Saved to AniList");
-        if (!entry.id) { box.replaceWith(listEditor(m)); return; }  // now in the list: show Delete
+        if (!entry.id) { closeSheets(); box.replaceWith(listEditor(m)); return; }  // now in the list: show Delete
       } catch (err) { toast(err.message); }
       save.disabled = false; progressText.disabled = false; if (remove) remove.disabled = false;
     } }, entry.status ? "Update" : "Add to list");
@@ -609,6 +610,7 @@ function listEditor(m) {
         await api("delete", { entryId: entry.id });
         m.mediaListEntry = null;
         haptic("medium"); toast("Deleted from your list");
+        closeSheets();
         box.replaceWith(listEditor(m));
         return;
       } catch (err) { toast(err.message); }

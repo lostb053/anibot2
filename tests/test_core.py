@@ -692,6 +692,23 @@ class TestHelperUtilities(unittest.TestCase):
             note.assert_called_once_with(-1005978823107, 82)
             self.assertIn("Bound", message.reply_text.await_args.args[0])
 
+    @async_test
+    async def test_term_runs_noninteractive_without_stdin(self):
+        from anibot.plugins import bot
+
+        proc = mock.MagicMock(communicate=mock.AsyncMock(return_value=(b"ok", b"")))
+        spawn = mock.AsyncMock(return_value=proc)
+        message = types.SimpleNamespace(
+            text="/termwait sudo apt-get install -y htop", caption=None, reply_text=mock.AsyncMock())
+        with mock.patch.object(bot.asyncio, "create_subprocess_shell", spawn):
+            await bot.terminal.__wrapped__(mock.MagicMock(), message)
+        self.assertEqual(spawn.await_args.args, ("sudo apt-get install -y htop",))
+        kwargs = spawn.await_args.kwargs
+        self.assertEqual(kwargs["env"]["DEBIAN_FRONTEND"], "noninteractive")
+        self.assertEqual(kwargs["env"]["PATH"], os.environ["PATH"])
+        self.assertIs(kwargs["stdin"], bot.asyncio.subprocess.DEVNULL)
+        self.assertIn("ok", message.reply_text.await_args.args[0])
+
     def test_extract_user_id_fallbacks(self):
         from anibot.utils.helper import extract_user_id
 

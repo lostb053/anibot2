@@ -20,7 +20,9 @@ RUN useradd -u 10001 -m appuser \
         printf '%s\n' 'Defaults env_keep += "DEBIAN_FRONTEND"' 'appuser ALL=(root) NOPASSWD: ALL' \
             > /etc/sudoers.d/appuser \
         && chmod 0440 /etc/sudoers.d/appuser \
-        && visudo -cf /etc/sudoers.d/appuser; \
+        && visudo -cf /etc/sudoers.d/appuser \
+        && printf '%s\n' 'Dpkg::Options { "--force-confdef"; "--force-confold"; };' \
+            > /etc/apt/apt.conf.d/90-noninteractive; \
     fi \
     && python -m venv /opt/venv \
     && chown -R 10001:10001 /opt/venv

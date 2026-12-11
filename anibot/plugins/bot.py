@@ -5,11 +5,13 @@ import html
 import io
 import os
 import re
+import signal
 import sys
 import time
 import traceback
 from contextlib import suppress
 from datetime import UTC, datetime
+from pathlib import Path
 
 import aiohttp
 from natsort import natsorted
@@ -1042,7 +1044,45 @@ async def aexec(code: str, client: Client, message: Message):
 
 
 _TERM_TIMEOUT_SECONDS = 60
-_SUDO_WORD = re.compile(r"(?<![\w./-])sudo(?![\w-])")
+# sudo where a command starts: line start, or after ; & | ( ` $( and optional VAR=value prefixes.
+_SUDO_WORD = re.compile(r"(?:^|[;&|(`\n])\s*(?:[A-Za-z_]\w*=\S*\s+)*sudo(?![\w-])")
+_TERM_KILL_GRACE_SECONDS = 5
+
+
+async def _stop_process_group(process) -> bool:
+    """SIGTERM the command's process group (sudo relays it), then SIGKILL. True if it is gone."""
+    if not hasattr(os, "killpg"):
+        with suppress(ProcessLookupError, OSError):
+            process.kill()
+        return True
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        with suppress(ProcessLookupError, OSError):
+            os.killpg(process.pid, sig)
+        with suppress(TimeoutError):
+            await asyncio.wait_for(process.wait(), timeout=_TERM_KILL_GRACE_SECONDS)
+    return not _group_has_live_process(process.pid)
+
+
+def _group_has_live_process(pgid: int) -> bool:
+    """True if a non-zombie process is still in the group (orphans may never be reaped here)."""
+    try:
+        stats = list(Path("/proc").glob("[0-9]*/stat"))
+    except OSError:
+        stats = []
+    if not stats:
+        try:
+            os.killpg(pgid, 0)
+        except ProcessLookupError:
+            return False
+        except OSError:
+            return True  # EPERM: a root process from sudo is still in the group
+        return True
+    for stat in stats:
+        with suppress(OSError, ValueError, IndexError):
+            fields = stat.read_text().rsplit(")", 1)[1].split()
+            if int(fields[2]) == pgid and fields[0] not in ("Z", "X"):
+                return True
+    return False
 
 
 def _sudo_allowed() -> bool:
@@ -1074,6 +1114,8 @@ async def terminal(client: Client, message: Message):
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            # Own process group, so a timeout can stop the commands the shell started too.
+            start_new_session=True,
         )
         try:
             if is_termwait:
@@ -1083,12 +1125,14 @@ async def terminal(client: Client, message: Message):
                     process.communicate(), timeout=_TERM_TIMEOUT_SECONDS
                 )
         except TimeoutError:
-            with suppress(ProcessLookupError, OSError):
-                process.kill()
-            with suppress(Exception):
-                await process.wait()
+            stopped = await _stop_process_group(process)
+            outcome = (
+                "was terminated"
+                if stopped
+                else "was signalled, but part of it may still be running (check with <code>ps -ef</code>)"
+            )
             await message.reply_text(
-                f"<b>Timeout:</b> Command exceeded {_TERM_TIMEOUT_SECONDS}s and was terminated. "
+                f"<b>Timeout:</b> Command exceeded {_TERM_TIMEOUT_SECONDS}s and {outcome}. "
                 "Use <code>/termwait</code> for commands without a timeout.",
                 parse_mode=ParseMode.HTML,
             )

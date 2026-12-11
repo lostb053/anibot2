@@ -720,7 +720,9 @@ class TestHelperUtilities(unittest.TestCase):
             ("", "sudo apt-get update", False),
             ("false", "ls && sudo id", False),
             ("true", "sudo apt-get update", True),
-            ("", "apt-cache search sudo-ish; ls /usr/bin/sudo", True),
+            ("", "apt-cache search sudo; ls /usr/bin/sudo; echo 'sudo'", True),
+            ("", "FOO=1 sudo id", False),
+            ("", "echo $(sudo id)", False),
         ):
             spawn.reset_mock()
             message = types.SimpleNamespace(text=f"/termwait {cmd}", caption=None, reply_text=mock.AsyncMock())
@@ -730,6 +732,22 @@ class TestHelperUtilities(unittest.TestCase):
             self.assertEqual(spawn.await_count, int(runs), cmd)
             if not runs:
                 self.assertIn("ALLOW_SUDO=true", message.reply_text.await_args.args[0])
+
+    def test_term_timeout_stops_the_whole_process_group(self):
+        import asyncio
+
+        from anibot.plugins import bot
+
+        async def run():
+            proc = await asyncio.create_subprocess_shell(
+                "sleep 30 & sleep 30; wait", start_new_session=True,
+                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+            await asyncio.sleep(0.2)
+            return proc.pid, await bot._stop_process_group(proc)
+
+        pgid, stopped = asyncio.run(run())
+        self.assertTrue(stopped)
+        self.assertFalse(bot._group_has_live_process(pgid))
 
     def test_extract_user_id_fallbacks(self):
         from anibot.utils.helper import extract_user_id

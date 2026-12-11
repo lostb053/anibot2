@@ -315,6 +315,11 @@ def _drive(coro):
     raise AssertionError("coroutine suspended on real I/O; mock the awaited call")
 
 
+async def _await_in_order(*awaitables):
+    """Loop-free stand-in for asyncio.gather."""
+    return [await aw for aw in awaitables]
+
+
 def _reset_sfw_cache():
     """The 18+ filter answer is cached per chat; clear it when a test swaps the policy."""
     from anibot.utils.helper import invalidate_sfw_cache
@@ -755,6 +760,36 @@ class TestHelperUtilities(unittest.TestCase):
         self.assertTrue(stopped)
         self.assertTrue(marker.exists(), "SIGKILL came before the TERM grace period")
         self.assertFalse(bot._group_has_live_process(pgid))
+
+    @async_test
+    async def test_stats_counts_current_collections_and_anibot2_repo(self):
+        from anibot.plugins import bot
+
+        names = ("USERS", "AUTH_USERS", "GROUPS", "SFW_GROUPS", "HEADLINES_GROUPS",
+                 "MAL_HEADLINES_GROUPS", "AIRING_GROUPS", "CRUNCHY_GROUPS",
+                 "CONNECTED_CHANNELS", "TOPIC_GROUPS", "IGNORE")
+        colls = {name: mock.MagicMock(estimated_document_count=mock.AsyncMock(return_value=i + 1))
+                 for i, name in enumerate(names)}
+        response = mock.MagicMock(status=200)
+        response.json = mock.AsyncMock(return_value={"stargazers_count": 7, "forks": 3})
+        ctx = mock.MagicMock()
+        ctx.__aenter__ = mock.AsyncMock(return_value=response)
+        ctx.__aexit__ = mock.AsyncMock(return_value=False)
+        session = mock.MagicMock(get=mock.MagicMock(return_value=ctx))
+        status_msg = mock.MagicMock(edit_text=mock.AsyncMock())
+        message = mock.MagicMock(reply_text=mock.AsyncMock(return_value=status_msg))
+        with contextlib.ExitStack() as stack:
+            for name, coll in colls.items():
+                stack.enter_context(mock.patch.object(bot, name, coll))
+            stack.enter_context(mock.patch.object(bot, "get_session", mock.AsyncMock(return_value=session)))
+            # _drive runs without an event loop, so await the counts one by one.
+            stack.enter_context(mock.patch.object(bot.asyncio, "gather", _await_in_order))
+            await bot.stats_.__wrapped__(mock.MagicMock(), message)
+        self.assertEqual(session.get.call_args.args[0], "https://api.github.com/repos/lostb053/anibot2")
+        text = status_msg.edit_text.await_args.args[0]
+        for label, count in (("Connected Channels", 9), ("Feed Topic Groups", 10),
+                             ("Banned Users", 11), ("Stargazers", 7), ("Forks", 3)):
+            self.assertIn(f"**{label}:** {count}", text)
 
     def test_extract_user_id_fallbacks(self):
         from anibot.utils.helper import extract_user_id

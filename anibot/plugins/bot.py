@@ -823,6 +823,9 @@ def help_btns(user_id: int | str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(rows)
 
 
+_STATS_REPO = "lostb053/anibot2"
+
+
 @on_command("stats", only=OWNER_ONLY)
 async def stats_(client: Client, message: Message):
     """Report database collection counts, GitHub repo metrics, and bot latency."""
@@ -839,6 +842,9 @@ async def stats_(client: Client, message: Message):
         mal_headlines_count,
         airing_count,
         crunchyroll_count,
+        channels_count,
+        topic_groups_count,
+        banned_count,
     ) = await asyncio.gather(
         USERS.estimated_document_count(),
         AUTH_USERS.estimated_document_count(),
@@ -848,13 +854,16 @@ async def stats_(client: Client, message: Message):
         MAL_HEADLINES_GROUPS.estimated_document_count(),
         AIRING_GROUPS.estimated_document_count(),
         CRUNCHY_GROUPS.estimated_document_count(),
+        CONNECTED_CHANNELS.estimated_document_count(),
+        TOPIC_GROUPS.estimated_document_count(),
+        IGNORE.estimated_document_count(),
     )
 
     repo_data: dict = {}
     try:
         session = await get_session()
         async with session.get(
-            "https://api.github.com/repos/lostb053/anibot"
+            f"https://api.github.com/repos/{_STATS_REPO}"
         ) as resp:
             if resp.status == 200:
                 payload = await resp.json()
@@ -877,6 +886,9 @@ async def stats_(client: Client, message: Message):
             f"**LC Headline Groups:** {lc_headlines_count}\n"
             f"**MAL Headline Groups:** {mal_headlines_count}\n"
             f"**SFW Groups:** {sfw_groups_count}\n"
+            f"**Feed Topic Groups:** {topic_groups_count}\n"
+            f"**Connected Channels:** {channels_count}\n"
+            f"**Banned Users:** {banned_count}\n"
             f"**Stargazers:** {stars}\n"
             f"**Forks:** {forks}\n"
             f"**Ping:** `{ping_ms:.2f} ms`"

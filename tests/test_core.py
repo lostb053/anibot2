@@ -315,6 +315,11 @@ def _drive(coro):
     raise AssertionError("coroutine suspended on real I/O; mock the awaited call")
 
 
+async def _await_in_order(*awaitables):
+    """Loop-free stand-in for asyncio.gather."""
+    return [await aw for aw in awaitables]
+
+
 def _reset_sfw_cache():
     """The 18+ filter answer is cached per chat; clear it when a test swaps the policy."""
     from anibot.utils.helper import invalidate_sfw_cache
@@ -691,6 +696,100 @@ class TestHelperUtilities(unittest.TestCase):
                 {"_id": -1005978823107}, {"$set": {"thread_id": 82}}, upsert=True)
             note.assert_called_once_with(-1005978823107, 82)
             self.assertIn("Bound", message.reply_text.await_args.args[0])
+
+    @async_test
+    async def test_term_runs_noninteractive_without_stdin(self):
+        from anibot.plugins import bot
+
+        proc = mock.MagicMock(communicate=mock.AsyncMock(return_value=(b"ok", b"")))
+        spawn = mock.AsyncMock(return_value=proc)
+        message = types.SimpleNamespace(
+            text="/termwait sudo apt-get install -y htop", caption=None, reply_text=mock.AsyncMock())
+        with mock.patch.dict(os.environ, {"ALLOW_SUDO": "true"}), \
+                mock.patch.object(bot.asyncio, "create_subprocess_shell", spawn):
+            await bot.terminal.__wrapped__(mock.MagicMock(), message)
+        self.assertEqual(spawn.await_args.args, ("sudo apt-get install -y htop",))
+        kwargs = spawn.await_args.kwargs
+        self.assertEqual(kwargs["env"]["DEBIAN_FRONTEND"], "noninteractive")
+        self.assertEqual(kwargs["env"]["PATH"], os.environ["PATH"])
+        self.assertIs(kwargs["stdin"], bot.asyncio.subprocess.DEVNULL)
+        self.assertIn("ok", message.reply_text.await_args.args[0])
+
+    @async_test
+    async def test_term_sudo_is_opt_in(self):
+        from anibot.plugins import bot
+
+        spawn = mock.AsyncMock(return_value=mock.MagicMock(
+            communicate=mock.AsyncMock(return_value=(b"ok", b""))))
+        for allow, cmd, runs in (
+            ("", "sudo apt-get update", False),
+            ("false", "ls && sudo id", False),
+            ("true", "sudo apt-get update", True),
+            ("", "apt-cache search sudo; ls /usr/bin/sudo; echo 'sudo'", True),
+            ("", "FOO=1 sudo id", False),
+            ("", "echo $(sudo id)", False),
+        ):
+            spawn.reset_mock()
+            message = types.SimpleNamespace(text=f"/termwait {cmd}", caption=None, reply_text=mock.AsyncMock())
+            with mock.patch.dict(os.environ, {"ALLOW_SUDO": allow}), \
+                    mock.patch.object(bot.asyncio, "create_subprocess_shell", spawn):
+                await bot.terminal.__wrapped__(mock.MagicMock(), message)
+            self.assertEqual(spawn.await_count, int(runs), cmd)
+            if not runs:
+                self.assertIn("ALLOW_SUDO=true", message.reply_text.await_args.args[0])
+
+    @unittest.skipUnless(os.name == "posix", "uses POSIX process groups and shell sleep")
+    def test_term_timeout_stops_the_whole_process_group(self):
+        import asyncio
+        import tempfile
+
+        from anibot.plugins import bot
+
+        # The shell exits at once; its background child traps TERM and needs 0.5s to clean up.
+        marker = Path(tempfile.mkdtemp()) / "cleaned"
+        script = f"trap 'sleep 0.5; touch {marker}; exit 0' TERM; sleep 30 & wait"
+
+        async def run():
+            proc = await asyncio.create_subprocess_shell(
+                f'sh -c "{script}" & exit 0', start_new_session=True,
+                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+            await asyncio.sleep(0.3)
+            return proc.pid, await bot._stop_process_group(proc)
+
+        pgid, stopped = asyncio.run(run())
+        self.assertTrue(stopped)
+        self.assertTrue(marker.exists(), "SIGKILL came before the TERM grace period")
+        self.assertFalse(bot._group_has_live_process(pgid))
+
+    @async_test
+    async def test_stats_counts_current_collections_and_anibot2_repo(self):
+        from anibot.plugins import bot
+
+        names = ("USERS", "AUTH_USERS", "GROUPS", "SFW_GROUPS", "HEADLINES_GROUPS",
+                 "MAL_HEADLINES_GROUPS", "AIRING_GROUPS", "CRUNCHY_GROUPS",
+                 "CONNECTED_CHANNELS", "TOPIC_GROUPS", "IGNORE")
+        colls = {name: mock.MagicMock(estimated_document_count=mock.AsyncMock(return_value=i + 1))
+                 for i, name in enumerate(names)}
+        response = mock.MagicMock(status=200)
+        response.json = mock.AsyncMock(return_value={"stargazers_count": 7, "forks": 3})
+        ctx = mock.MagicMock()
+        ctx.__aenter__ = mock.AsyncMock(return_value=response)
+        ctx.__aexit__ = mock.AsyncMock(return_value=False)
+        session = mock.MagicMock(get=mock.MagicMock(return_value=ctx))
+        status_msg = mock.MagicMock(edit_text=mock.AsyncMock())
+        message = mock.MagicMock(reply_text=mock.AsyncMock(return_value=status_msg))
+        with contextlib.ExitStack() as stack:
+            for name, coll in colls.items():
+                stack.enter_context(mock.patch.object(bot, name, coll))
+            stack.enter_context(mock.patch.object(bot, "get_session", mock.AsyncMock(return_value=session)))
+            # _drive runs without an event loop, so await the counts one by one.
+            stack.enter_context(mock.patch.object(bot.asyncio, "gather", _await_in_order))
+            await bot.stats_.__wrapped__(mock.MagicMock(), message)
+        self.assertEqual(session.get.call_args.args[0], "https://api.github.com/repos/lostb053/anibot2")
+        text = status_msg.edit_text.await_args.args[0]
+        for label, count in (("Connected Channels", 9), ("Feed Topic Groups", 10),
+                             ("Banned Users", 11), ("Stargazers", 7), ("Forks", 3)):
+            self.assertIn(f"**{label}:** {count}", text)
 
     def test_extract_user_id_fallbacks(self):
         from anibot.utils.helper import extract_user_id

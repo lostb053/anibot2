@@ -5,6 +5,7 @@
 ![License](https://img.shields.io/github/license/lostb053/anibot2)
 [![Live Bot](https://img.shields.io/badge/Bot-%40klein__anibot-26A5E4?logo=telegram&logoColor=white)](https://t.me/klein_anibot)
 [![Codacy Badge](https://app.codacy.com/project/badge/Grade/2403bbb5cd3642918727e065b3d17544)](https://app.codacy.com/gh/lostb053/anibot2/dashboard?utm_source=gh&utm_medium=referral&utm_content=&utm_campaign=Badge_grade)
+[![CodeFactor](https://www.codefactor.io/repository/github/lostb053/anibot2/badge)](https://www.codefactor.io/repository/github/lostb053/anibot2)
 
 **AniList, inside Telegram.** Search anything, read everything, and manage your own list without ever leaving the chat.
 
@@ -87,7 +88,7 @@ Only the IDs in `OWNER_ID` can use these:
 - `/ban`, `/unban`: block or unblock a user from the bot, by reply or user ID.
 - `/dbcleanup`: remove groups the bot can no longer reach and stale linked accounts.
 - `/resetcache`: clear the in-memory caches; they refill on next use.
-- `/eval`, `/term`, `/termwait`: run Python or a shell command on the server.
+- `/eval`, `/term`, `/termwait`: run Python or a shell command on the server. `sudo` is opt-in: it works when `ALLOW_SUDO=true`, which the Docker image sets and backs with passwordless sudo for the bot user, so `/termwait sudo apt-get update && sudo apt-get install -y htop` works (use `-y`, since there is no prompt to answer). Packages installed this way last until the container is removed; add them to the `Dockerfile` to keep them. Build with `--build-arg ALLOW_SUDO=false` to leave sudo out of the image. Outside Docker, `/term` refuses `sudo` unless you set `ALLOW_SUDO=true`.
 - `/restart`, `/gitpull`, `/git`, `/generatesession`: see [Updating](#updating) and [User session](#user-session-generatesession).
 
 ### Built-in OAuth callback server
@@ -186,6 +187,7 @@ python -m anibot
 | `GIT_BRANCH` | Optional | Branch to pull (default: `main`). Overrides `/git branch` |
 | `GIT_TOKEN` | Optional | GitHub token for a private repo. Overrides `/git token` |
 | `AUTO_UPDATE` | Optional | Set to `false` to stop pulling code on start and `/restart` (default: `true`) |
+| `ALLOW_SUDO` | Optional | Set to `true` to let `/term` run `sudo` (default: `false`; the Docker image sets `true`) |
 | `WEBAPP_URL` | Optional | Public HTTPS URL of the Mini App (default: the host of your own `ANILIST_REDIRECT_URL` + `/app`). With the PIN default there is no host to derive, so set it to your server's `https://…/app` to enable `/app` |
 | `PORT` | Optional | Built-in OAuth HTTP server port (default: `5000`) |
 

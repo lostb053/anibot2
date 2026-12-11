@@ -5,17 +5,17 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     VIRTUAL_ENV=/opt/venv \
     PATH=/opt/venv/bin:$PATH
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    ffmpeg \
-    git \
-    sudo \
-    && rm -rf /var/lib/apt/lists/*
-
 # Lets the owner run `sudo apt-get ...` (or any root command) from /term without a password.
-# /term is owner-only. Build with --build-arg ALLOW_SUDO=false to leave root out of reach.
+# /term is owner-only. Build with --build-arg ALLOW_SUDO=false to leave sudo out of the image.
 # Outside this image /term refuses sudo unless ALLOW_SUDO=true is set (opt-in).
 ARG ALLOW_SUDO=true
 ENV ALLOW_SUDO=$ALLOW_SUDO
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ffmpeg \
+    git \
+    && if [ "$ALLOW_SUDO" = "true" ]; then apt-get install -y --no-install-recommends sudo; fi \
+    && rm -rf /var/lib/apt/lists/*
 
 RUN useradd -u 10001 -m appuser \
     && if [ "$ALLOW_SUDO" = "true" ]; then \

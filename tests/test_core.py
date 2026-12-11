@@ -733,20 +733,27 @@ class TestHelperUtilities(unittest.TestCase):
             if not runs:
                 self.assertIn("ALLOW_SUDO=true", message.reply_text.await_args.args[0])
 
+    @unittest.skipUnless(os.name == "posix", "uses POSIX process groups and shell sleep")
     def test_term_timeout_stops_the_whole_process_group(self):
         import asyncio
+        import tempfile
 
         from anibot.plugins import bot
 
+        # The shell exits at once; its background child traps TERM and needs 0.5s to clean up.
+        marker = Path(tempfile.mkdtemp()) / "cleaned"
+        script = f"trap 'sleep 0.5; touch {marker}; exit 0' TERM; sleep 30 & wait"
+
         async def run():
             proc = await asyncio.create_subprocess_shell(
-                "sleep 30 & sleep 30; wait", start_new_session=True,
+                f'sh -c "{script}" & exit 0', start_new_session=True,
                 stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
-            await asyncio.sleep(0.2)
+            await asyncio.sleep(0.3)
             return proc.pid, await bot._stop_process_group(proc)
 
         pgid, stopped = asyncio.run(run())
         self.assertTrue(stopped)
+        self.assertTrue(marker.exists(), "SIGKILL came before the TERM grace period")
         self.assertFalse(bot._group_has_live_process(pgid))
 
     def test_extract_user_id_fallbacks(self):

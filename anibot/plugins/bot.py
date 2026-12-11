@@ -1058,9 +1058,23 @@ async def _stop_process_group(process) -> bool:
     for sig in (signal.SIGTERM, signal.SIGKILL):
         with suppress(ProcessLookupError, OSError):
             os.killpg(process.pid, sig)
-        with suppress(TimeoutError):
-            await asyncio.wait_for(process.wait(), timeout=_TERM_KILL_GRACE_SECONDS)
+        # The shell may exit before its children, so wait on the whole group.
+        if await _wait_group_gone(process.pid, _TERM_KILL_GRACE_SECONDS):
+            break
+    with suppress(TimeoutError):
+        await asyncio.wait_for(process.wait(), timeout=1)
     return not _group_has_live_process(process.pid)
+
+
+async def _wait_group_gone(pgid: int, timeout: float) -> bool:
+    """Poll until no live process is left in the group, or the timeout passes."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while _group_has_live_process(pgid):
+        if loop.time() >= deadline:
+            return False
+        await asyncio.sleep(0.1)
+    return True
 
 
 def _group_has_live_process(pgid: int) -> bool:

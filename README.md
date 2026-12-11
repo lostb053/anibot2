@@ -87,7 +87,7 @@ Only the IDs in `OWNER_ID` can use these:
 - `/ban`, `/unban`: block or unblock a user from the bot, by reply or user ID.
 - `/dbcleanup`: remove groups the bot can no longer reach and stale linked accounts.
 - `/resetcache`: clear the in-memory caches; they refill on next use.
-- `/eval`, `/term`, `/termwait`: run Python or a shell command on the server.
+- `/eval`, `/term`, `/termwait`: run Python or a shell command on the server. The Docker image lets the bot user run `sudo` without a password, so `/termwait sudo apt-get update && sudo apt-get install -y htop` works (use `-y`, since there is no prompt to answer). Packages installed this way last until the container is removed; add them to the `Dockerfile` to keep them. Build with `--build-arg ALLOW_SUDO=false` to turn sudo off.
 - `/restart`, `/gitpull`, `/git`, `/generatesession`: see [Updating](#updating) and [User session](#user-session-generatesession).
 
 ### Built-in OAuth callback server

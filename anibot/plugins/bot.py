@@ -3,6 +3,7 @@
 import asyncio
 import html
 import io
+import os
 import re
 import sys
 import time
@@ -173,7 +174,7 @@ _HELP_INTRO_TEXT = (
 
 _OWNER_HELP_TEXT = (
     "Owners / Sudos can also use\n\n"
-    "- __/term__ `to run a cmd in terminal (60s timeout; /termwait for no timeout)`\n"
+    "- __/term__ `to run a cmd in terminal (60s timeout; /termwait for no timeout; sudo works, e.g. sudo apt-get install -y htop)`\n"
     "- __/eval__ `to run a python code like `__/eval print('UwU')__` `\n"
     "- __/stats__ `to get stats on bot like no. of users, grps and authorised users`\n"
     "- __/dbcleanup__ `to remove obsolete/useless entries in database`\n"
@@ -1059,6 +1060,8 @@ async def terminal(client: Client, message: Message):
     try:
         process = await asyncio.create_subprocess_shell(
             command_str,
+            # No terminal to answer prompts: apt/dpkg must not ask, and sudo keeps this var.
+            env={**os.environ, "DEBIAN_FRONTEND": "noninteractive"},
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,

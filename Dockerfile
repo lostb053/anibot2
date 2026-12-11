@@ -8,9 +8,20 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ffmpeg \
     git \
+    sudo \
     && rm -rf /var/lib/apt/lists/*
 
+# Lets the owner run `sudo apt-get ...` (or any root command) from /term without a password.
+# /term is owner-only. Build with --build-arg ALLOW_SUDO=false to leave root out of reach.
+ARG ALLOW_SUDO=true
+
 RUN useradd -u 10001 -m appuser \
+    && if [ "$ALLOW_SUDO" = "true" ]; then \
+        printf '%s\n' 'Defaults env_keep += "DEBIAN_FRONTEND"' 'appuser ALL=(root) NOPASSWD: ALL' \
+            > /etc/sudoers.d/appuser \
+        && chmod 0440 /etc/sudoers.d/appuser \
+        && visudo -cf /etc/sudoers.d/appuser; \
+    fi \
     && python -m venv /opt/venv \
     && chown -R 10001:10001 /opt/venv
 

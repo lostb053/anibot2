@@ -174,7 +174,7 @@ _HELP_INTRO_TEXT = (
 
 _OWNER_HELP_TEXT = (
     "Owners / Sudos can also use\n\n"
-    "- __/term__ `to run a cmd in terminal (60s timeout; /termwait for no timeout; sudo works, e.g. sudo apt-get install -y htop)`\n"
+    "- __/term__ `to run a cmd in terminal (60s timeout; /termwait for no timeout; sudo works when ALLOW_SUDO=true, e.g. sudo apt-get install -y htop)`\n"
     "- __/eval__ `to run a python code like `__/eval print('UwU')__` `\n"
     "- __/stats__ `to get stats on bot like no. of users, grps and authorised users`\n"
     "- __/dbcleanup__ `to remove obsolete/useless entries in database`\n"
@@ -1042,6 +1042,12 @@ async def aexec(code: str, client: Client, message: Message):
 
 
 _TERM_TIMEOUT_SECONDS = 60
+_SUDO_WORD = re.compile(r"(?<![\w./-])sudo(?![\w-])")
+
+
+def _sudo_allowed() -> bool:
+    """sudo in /term is opt-in; the Docker image sets ALLOW_SUDO=true."""
+    return os.environ.get("ALLOW_SUDO", "").strip().lower() in ("1", "true", "yes", "on")
 
 
 @on_command("term", "termwait", only=OWNER_ONLY)
@@ -1057,6 +1063,9 @@ async def terminal(client: Client, message: Message):
         return
 
     command_str = parts[1].strip()
+    if _SUDO_WORD.search(command_str) and not _sudo_allowed():
+        await message.reply_text("sudo is off. Set `ALLOW_SUDO=true` in `.env` and restart to allow it.")
+        return
     try:
         process = await asyncio.create_subprocess_shell(
             command_str,

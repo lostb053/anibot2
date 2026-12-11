@@ -13,7 +13,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 # Lets the owner run `sudo apt-get ...` (or any root command) from /term without a password.
 # /term is owner-only. Build with --build-arg ALLOW_SUDO=false to leave root out of reach.
+# Outside this image /term refuses sudo unless ALLOW_SUDO=true is set (opt-in).
 ARG ALLOW_SUDO=true
+ENV ALLOW_SUDO=$ALLOW_SUDO
 
 RUN useradd -u 10001 -m appuser \
     && if [ "$ALLOW_SUDO" = "true" ]; then \

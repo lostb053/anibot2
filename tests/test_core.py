@@ -700,7 +700,8 @@ class TestHelperUtilities(unittest.TestCase):
         spawn = mock.AsyncMock(return_value=proc)
         message = types.SimpleNamespace(
             text="/termwait sudo apt-get install -y htop", caption=None, reply_text=mock.AsyncMock())
-        with mock.patch.object(bot.asyncio, "create_subprocess_shell", spawn):
+        with mock.patch.dict(os.environ, {"ALLOW_SUDO": "true"}), \
+                mock.patch.object(bot.asyncio, "create_subprocess_shell", spawn):
             await bot.terminal.__wrapped__(mock.MagicMock(), message)
         self.assertEqual(spawn.await_args.args, ("sudo apt-get install -y htop",))
         kwargs = spawn.await_args.kwargs
@@ -708,6 +709,27 @@ class TestHelperUtilities(unittest.TestCase):
         self.assertEqual(kwargs["env"]["PATH"], os.environ["PATH"])
         self.assertIs(kwargs["stdin"], bot.asyncio.subprocess.DEVNULL)
         self.assertIn("ok", message.reply_text.await_args.args[0])
+
+    @async_test
+    async def test_term_sudo_is_opt_in(self):
+        from anibot.plugins import bot
+
+        spawn = mock.AsyncMock(return_value=mock.MagicMock(
+            communicate=mock.AsyncMock(return_value=(b"ok", b""))))
+        for allow, cmd, runs in (
+            ("", "sudo apt-get update", False),
+            ("false", "ls && sudo id", False),
+            ("true", "sudo apt-get update", True),
+            ("", "apt-cache search sudo-ish; ls /usr/bin/sudo", True),
+        ):
+            spawn.reset_mock()
+            message = types.SimpleNamespace(text=f"/termwait {cmd}", caption=None, reply_text=mock.AsyncMock())
+            with mock.patch.dict(os.environ, {"ALLOW_SUDO": allow}), \
+                    mock.patch.object(bot.asyncio, "create_subprocess_shell", spawn):
+                await bot.terminal.__wrapped__(mock.MagicMock(), message)
+            self.assertEqual(spawn.await_count, int(runs), cmd)
+            if not runs:
+                self.assertIn("ALLOW_SUDO=true", message.reply_text.await_args.args[0])
 
     def test_extract_user_id_fallbacks(self):
         from anibot.utils.helper import extract_user_id

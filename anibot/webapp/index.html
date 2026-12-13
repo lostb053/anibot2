@@ -6,16 +6,26 @@
 <title>AniList</title>
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
 <style>
+  /* AniList's own palette, so the app stands out from the chat behind it. */
   :root {
-    --bg: var(--tg-theme-bg-color, #0f1419);
-    --bg2: var(--tg-theme-secondary-bg-color, #1a2129);
-    --text: var(--tg-theme-text-color, #e8edf2);
-    --hint: var(--tg-theme-hint-color, #8a96a3);
-    --link: var(--tg-theme-link-color, #5eb5f7);
-    --accent: var(--tg-theme-button-color, #3db4f2);
-    --accent-text: var(--tg-theme-button-text-color, #ffffff);
-    --danger: var(--tg-theme-destructive-text-color, #e5534b);
+    --bg: #0b1622;
+    --bg2: #151f2e;
+    --text: #d3e1ee;
+    --hint: #8ba0b2;
+    --link: #3db4f2;
+    --accent: #3db4f2;
+    --accent-text: #ffffff;
+    --danger: #e85d75;
     --radius: 12px;
+    color-scheme: dark;
+  }
+  :root.light {
+    --bg: #edf1f5;
+    --bg2: #fafafa;
+    --text: #3c4b5a;
+    --hint: #7a8b9b;
+    --link: #3577ff;
+    color-scheme: light;
   }
   * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
   html, body { margin: 0; background: var(--bg); color: var(--text);
@@ -47,11 +57,19 @@
   .chip.exc { background: color-mix(in srgb, var(--danger) 22%, var(--bg2)); color: var(--danger);
     text-decoration: line-through; }
   .chips { display: flex; flex-wrap: wrap; gap: 6px; }
+  .chip.site { display: inline-flex; align-items: center; gap: 7px; padding: 5px 11px 5px 5px; }
+  .chip.site .ico { width: 22px; height: 22px; border-radius: 6px; display: grid; place-items: center;
+    background: var(--site, var(--accent)); flex: none; }
+  .chip.site .ico img { width: 14px; height: 14px; display: block; }
+  .chip.site .ico b { font-size: 11px; color: #fff; }
   .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(104px, 1fr)); gap: 12px; }
   .card { text-align: left; display: block; align-self: start; width: 100%; padding: 0; }
   .cover { position: relative; width: 100%; aspect-ratio: 2/3; border-radius: 10px; overflow: hidden;
     background: var(--bg2); }
   .cover img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .cover.nsfw img { filter: blur(18px); transform: scale(1.15); }
+  .cover.nsfw::after { content: "18+"; position: absolute; inset: 0; display: grid; place-items: center;
+    color: #fff; font-weight: 700; font-size: 13px; text-shadow: 0 1px 4px rgba(0,0,0,.8); }
   .badge { position: absolute; top: 6px; right: 6px; background: rgba(0,0,0,.72); color: #fff;
     font-size: 11px; font-weight: 600; padding: 2px 6px; border-radius: 6px; }
   .card .t { font-size: 13px; margin-top: 6px; display: -webkit-box; -webkit-line-clamp: 2;
@@ -147,6 +165,22 @@
 "use strict";
 const tg = window.Telegram && window.Telegram.WebApp;
 if (tg) { tg.ready(); tg.expand(); }
+// AniList's palette, light or dark to match the chat. Never reload on themeChanged:
+// some clients fire it after setHeaderColor/setBackgroundColor, which looped.
+let appliedScheme = null;
+function applyTheme() {
+  const scheme = tg && tg.colorScheme === "light" ? "light" : "dark";
+  if (scheme === appliedScheme) return;
+  appliedScheme = scheme;
+  document.documentElement.classList.toggle("light", scheme === "light");
+  const bg = scheme === "light" ? "#edf1f5" : "#0b1622";
+  try {
+    if (tg && tg.isVersionAtLeast && tg.isVersionAtLeast("6.1")) { tg.setHeaderColor(bg); tg.setBackgroundColor(bg); }
+    if (tg && tg.isVersionAtLeast && tg.isVersionAtLeast("7.10")) tg.setBottomBarColor(bg);
+  } catch (e) {}
+}
+applyTheme();
+if (tg && tg.onEvent) tg.onEvent("themeChanged", applyTheme);
 
 // ---------- tiny helpers ----------
 function h(tag, attrs, ...kids) {
@@ -175,6 +209,19 @@ function cleanText(raw) {
     .replace(/~!([\s\S]*?)!~/g, "[spoiler hidden]")
     .replace(/__(.*?)__/g, "$1").replace(/\n{3,}/g, "\n\n")
     .replace(/&quot;/g, '"').replace(/&#039;/g, "'").replace(/&amp;/g, "&").trim();
+}
+function siteChip(l) {
+  // Where-to-watch chip: AniList's site icon on the site's brand colour, or its initial.
+  const colour = /^#[0-9a-f]{3,8}$/i.test(l.color || "") ? l.color : null;
+  const ico = h("span", { class: "ico", style: colour ? `--site:${colour}` : null });
+  const initial = () => h("b", {}, (l.site || "?").trim().charAt(0).toUpperCase());
+  if (/^https:\/\//.test(l.icon || "")) {
+    const img = h("img", { src: l.icon, alt: "", loading: "lazy", referrerpolicy: "no-referrer" });
+    img.addEventListener("error", () => img.replaceWith(initial()));
+    ico.append(img);
+  } else ico.append(initial());
+  return h("button", { class: "chip site", onclick: () => openLink(l.url) },
+    ico, l.site + (l.language ? ` (${l.language})` : ""));
 }
 function openLink(url) {
   if (!/^https:\/\//.test(url)) return;
@@ -260,7 +307,7 @@ function mediaCard(m) {
   const score = m.averageScore ? m.averageScore + "%" : null;
   const sub = [pretty(m.format), m.seasonYear || (m.startDate && m.startDate.year)].filter(Boolean).join(" · ");
   return h("button", { class: "card", onclick: () => openMedia(m.id) },
-    h("div", { class: "cover" }, h("img", { src: m.coverImage && m.coverImage.large, loading: "lazy", alt: "" }),
+    h("div", { class: m.isAdult ? "cover nsfw" : "cover" }, h("img", { src: m.coverImage && m.coverImage.large, loading: "lazy", alt: "" }),
       score && h("span", { class: "badge" }, "★ " + score),
       m.isAdult && h("span", { class: "badge adult" }, "18+")),
     h("div", { class: "t" }, title(m.title)),
@@ -452,7 +499,7 @@ async function renderMedia(view, id) {
     pretty(m.status), m.season && m.seasonYear ? pretty(m.season) + " " + m.seasonYear : m.startDate && m.startDate.year]
     .filter(Boolean).join(" · ");
   page.append(h("div", { class: "hero" },
-    h("div", { class: "cover" }, h("img", { src: m.coverImage && m.coverImage.large, alt: "" })),
+    h("div", { class: m.isAdult ? "cover nsfw" : "cover", onclick: (e) => e.currentTarget.classList.remove("nsfw") }, h("img", { src: m.coverImage && m.coverImage.large, alt: "" })),
     h("div", { class: "grow" }, h("div", { class: "title" }, title(m.title)),
       m.title.native && h("div", { class: "hint" }, m.title.native),
       h("div", { class: "hint", style: "margin-top:4px" }, meta))));
@@ -485,7 +532,7 @@ async function renderMedia(view, id) {
   const streams = (m.externalLinks || []).filter((l) => l.type === "STREAMING" && !l.isDisabled);
   if (streams.length) {
     page.append(h("div", { class: "h2" }, "Where to watch"), h("div", { class: "chips" }, streams.map((l) =>
-      h("button", { class: "chip", onclick: () => openLink(l.url) }, l.site + (l.language ? ` (${l.language})` : "")))));
+      siteChip(l))));
   }
   const chars = ((m.characters || {}).edges || []);
   if (chars.length) {
@@ -659,7 +706,7 @@ async function renderCharacter(view, id) {
     page.append(h("div", { class: "h2" }, "Appears in"), h("div", { class: "grid" }, c.media.map((e) => {
       const va = (e.voiceActors || [])[0];
       return h("button", { class: "card", onclick: () => openMedia(e.node.id) },
-        h("div", { class: "cover" }, h("img", { src: e.node.coverImage && e.node.coverImage.large, loading: "lazy", alt: "" })),
+        h("div", { class: e.node.isAdult ? "cover nsfw" : "cover" }, h("img", { src: e.node.coverImage && e.node.coverImage.large, loading: "lazy", alt: "" })),
         h("div", { class: "t" }, title(e.node.title)),
         h("div", { class: "s" }, [pretty(e.characterRole), va && "CV " + va.name.full].filter(Boolean).join(" · ")));
     })));

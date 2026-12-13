@@ -1,4 +1,4 @@
-"""Airing schedule, Chiaki watch order and AnimeFillerList parsing."""
+"""Airing schedule and AnimeFillerList parsing."""
 
 from __future__ import annotations
 
@@ -9,20 +9,18 @@ from typing import Any
 
 from bs4 import BeautifulSoup
 
-from ..helper import truncate_text
 from ._core import (
     _FILLER_CACHE_TTL_SECONDS,
     _FILLER_SHOWS_CACHE,
     _LOG,
     _SCHEDULE_CACHE,
     _SCHEDULE_CACHE_TTL_SECONDS,
+    _SCHEDULE_RICH,
     _bot_username,
     _extract_error_message,
-    _fetch_json,
     _fetch_text,
     _pick_title,
     _query_anilist,
-    _safe_int,
 )
 from .queries import AIRING_SCHEDULE_QUERY
 
@@ -70,6 +68,53 @@ def _schedule_line(entry: Any, bot_username: str | None) -> str | None:
     )
 
 
+def _schedule_rich_html(day: Any, schedules: list[Any], bot_username: str | None, note: str) -> str:
+    """The day's schedule as a rich message: heading, Time / Anime / Ep table, UTC footer."""
+    rows: list[tuple[str, str, str]] = []
+    for entry in schedules:
+        media = entry.get("media") if isinstance(entry, dict) else None
+        if not isinstance(media, dict) or media.get("isAdult") or not media.get("id"):
+            continue
+        title = _pick_title(media.get("title"), prefer_english=True)
+        url = (
+            f"https://t.me/{bot_username}?start=anime_{media['id']}"
+            if bot_username
+            else f"https://anilist.co/anime/{media['id']}"
+        )
+        aired = datetime.fromtimestamp(int(entry.get("airingAt") or 0), UTC)
+        rows.append(
+            (
+                f"<code>{aired:%H:%M}</code>",
+                f'<a href="{html.escape(url, quote=True)}">{html.escape(title)}</a>',
+                html.escape(str(entry.get("episode") or "–")),
+            )
+        )
+    heading = f"<h3>📅 Airing on {day:%A, %d %b}</h3>"
+    if not rows:
+        body = f"<p>{html.escape(note) if note else 'No episodes scheduled.'}</p>"
+        return heading + body
+    table = (
+        "<table bordered striped compact><tr><th>Time</th><th>Anime</th><th align=\"center\">Ep</th></tr>"
+        + "".join(
+            f"<tr><td>{time_}</td><td>{title}</td><td align=\"center\">{ep}</td></tr>"
+            for time_, title, ep in rows
+        )
+        + "</table>"
+    )
+    footer = f"{len(rows)} episodes · times in UTC"
+    if note:
+        footer += f" · {html.escape(note)}"
+    return heading + table + f"<footer>{footer}</footer>"
+
+
+async def get_scheduled_rich(day_index: int = 9) -> tuple[str | None, str, int]:
+    """`get_scheduled`, plus the same day as a rich-message table (None if it isn't available)."""
+    text, weekday_idx = await get_scheduled(day_index)
+    today = datetime.now(UTC).date()
+    day = today + timedelta(days=(weekday_idx - today.weekday()) % 7)
+    return _SCHEDULE_RICH.get(day.toordinal()), text, weekday_idx
+
+
 def _fit_schedule_lines(lines: list[str], budget: int) -> list[str]:
     """Cut whole lines (never mid-tag) so the HTML stays valid under Telegram's 4096 limit."""
     kept: list[str] = []
@@ -108,6 +153,16 @@ async def get_scheduled(day_index: int = 9) -> tuple[str, int]:
         line for line in (_schedule_line(entry, bot_username) for entry in schedules) if line
     ]
 
+    if error:
+        rich_note = "AniList stopped responding, so this list may be incomplete."
+        if not lines:
+            rich_note = f"Couldn't load the schedule: {error[:200]}"
+    elif more_pages:
+        rich_note = "first entries only, more on AniList"
+    else:
+        rich_note = ""
+    _SCHEDULE_RICH[day.toordinal()] = _schedule_rich_html(day, schedules, bot_username, rich_note)
+
     if not lines:
         if error:
             return f"{heading}Couldn't load the schedule: {html.escape(error[:200])}\n", weekday_idx
@@ -124,40 +179,14 @@ async def get_scheduled(day_index: int = 9) -> tuple[str, int]:
         # by one entry per day for as long as the bot runs.
         for stale_day in [key for key in _SCHEDULE_CACHE if key < today.toordinal()]:
             del _SCHEDULE_CACHE[stale_day]
+        for stale_day in [key for key in _SCHEDULE_RICH if key < today.toordinal()]:
+            del _SCHEDULE_RICH[stale_day]
         _SCHEDULE_CACHE[day.toordinal()] = (
             result_text,
             now + _SCHEDULE_CACHE_TTL_SECONDS,
             _query_anilist,
         )
     return result_text, weekday_idx
-
-
-async def search_watch_order(query: str) -> list[list[Any]]:
-    """Search Chiaki watch-order groups matching query string."""
-    data = await _fetch_json("https://chiaki.vercel.app/search2", params={"query": query})
-    if not isinstance(data, dict):
-        return []
-    return [[group_id, title] for title, group_id in data.items()]
-
-
-async def get_watch_order(group_id: int | str, page: int | str) -> tuple[str, int]:
-    """Fetch paginated watch order entries for a Chiaki group_id."""
-    page_idx = max(0, _safe_int(page, 0) or 0)
-    data = await _fetch_json("https://chiaki.vercel.app/get2", params={"group_id": group_id})
-    if not isinstance(data, list):
-        return "Failed to fetch watch order from Chiaki.", 0
-
-    lines = [
-        f"{item.get('index', idx)}. `{item.get('name', 'Unknown')}`\n"
-        for idx, item in enumerate(data, start=1)
-        if isinstance(item, dict)
-    ]
-    total = len(lines)
-    page_slice = lines[50 * page_idx : 50 * (page_idx + 1)]
-    if not page_slice:
-        return "No watch order entries on this page.", total
-    body = "".join(page_slice)
-    return truncate_text("Watch order for the given query is:\n\n" + body), total
 
 
 async def _get_filler_directory() -> dict[str, str]:

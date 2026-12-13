@@ -5,10 +5,13 @@ from __future__ import annotations
 from typing import Any
 
 from ..helper import country_to_flag, format_countdown, ordinal_suffix
+from ..tg import has_next_value
 from ._core import (
     _FALLBACK_IMAGE_URL,
     _NOT_FOUND,
     ANIME_DB,
+    CARD_BULLET,
+    CARD_LABELS,
     MANGA_DB,
     _bot_username,
     _clean_description,
@@ -18,8 +21,7 @@ from ._core import (
     _query_anilist,
     _resolve_cached_query,
     _translate_if_configured,
-    get_group_ui_settings,
-    get_ui_text,
+    store_card_extras,
 )
 from .queries import (
     ANIME_QUERY,
@@ -202,7 +204,6 @@ def _format_airing_status(
 
 async def _format_anime_card(
     media_data: dict[str, Any],
-    chat_id: int | None,
     auth: bool,
     compact_name: bool = False,
 ):
@@ -217,8 +218,7 @@ async def _format_anime_card(
     site_url = media_data.get("siteUrl") or f"https://anilist.co/anime/{media_id}"
     score = media_data.get("averageScore")
 
-    bullet, case_style = await get_group_ui_settings(chat_id)
-    ui_labels = await get_ui_text(case_style)
+    bullet, ui_labels = CARD_BULLET, CARD_LABELS
 
     score_line = f"\n{bullet}**{ui_labels['score']}:** `{score}%` 🌟" if score is not None else ""
     tag_names = [
@@ -287,6 +287,7 @@ async def _format_anime_card(
         return None, f"{missing_key}", None, None, None
 
     meta = [media_id, in_list, list_entry_id, is_fav, str(is_adult)]
+    store_card_extras(media_data, "anime")
     return banner_url, caption, meta, prequel_id, sequel_id
 
 
@@ -294,7 +295,6 @@ async def get_anime(
     vars_: dict[str, Any],
     auth: bool = False,
     user: int | None = None,
-    cid: int | None = None,
 ):
     """Fetch a single anime entry by search term or AniList/MAL ID."""
     response = await _query_anilist(ANIME_QUERY, vars_, auth=auth, user=user)
@@ -307,7 +307,7 @@ async def get_anime(
         return list(_NOT_FOUND)
 
     banner_url, caption, meta, prequel_id, sequel_id = await _format_anime_card(
-        media_data, cid, auth, compact_name=False
+        media_data, auth, compact_name=False
     )
     if banner_url is None:
         return [caption]
@@ -319,7 +319,6 @@ async def get_anilist(
     page: int | str,
     auth: bool = False,
     user: int | None = None,
-    cid: int | None = None,
 ):
     """Fetch paginated anime search results using a cached query key."""
     search_term = await _resolve_cached_query(ANIME_DB, qdb, "anime")
@@ -338,11 +337,11 @@ async def get_anilist(
         return list(_NOT_FOUND)
 
     banner_url, caption, meta, _, _ = await _format_anime_card(
-        media_list[0], cid, auth, compact_name=True
+        media_list[0], auth, compact_name=True
     )
     if banner_url is None:
         return [caption]
-    has_next = bool((page_data.get("pageInfo") or {}).get("hasNextPage"))
+    has_next = has_next_value(page_data.get("pageInfo"))
     return banner_url, [caption, has_next], meta
 
 
@@ -351,7 +350,6 @@ async def get_manga(
     page: int | str,
     auth: bool = False,
     user: int | None = None,
-    cid: int | None = None,
 ):
     """Fetch paginated manga search results with sanitized description and user list metadata."""
     search_term = await _resolve_cached_query(MANGA_DB, qdb, "manga")
@@ -398,8 +396,7 @@ async def get_manga(
         if translated:
             description = translated.replace("`", "'")
 
-    bullet, case_style = await get_group_ui_settings(cid)
-    ui_labels = await get_ui_text(case_style)
+    bullet, ui_labels = CARD_BULLET, CARD_LABELS
 
     fav_suffix = ", ❤️" if is_fav else ""
     in_list, list_entry_id, user_data_line = _format_user_entry(
@@ -422,8 +419,9 @@ async def get_manga(
     )
 
     banner_url = f"https://img.anili.st/media/{media_id}"
-    has_next = bool((page_data.get("pageInfo") or {}).get("hasNextPage"))
+    has_next = has_next_value(page_data.get("pageInfo"))
     meta = [media_id, in_list, list_entry_id, is_fav, str(is_adult)]
+    store_card_extras(manga, "manga")
     return banner_url, [caption, has_next, site_url], meta
 
 

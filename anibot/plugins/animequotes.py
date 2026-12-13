@@ -11,13 +11,13 @@ from pyrogram.types import (
 )
 
 from .. import get_session
+from ..utils import rich
 from ..utils.helper import (
     extract_user_id,
     on_button,
     on_command,
     truncate_text,
 )
-from ..utils.tg import edit_text_safe
 
 ANIMECHAN_URL = "https://api.animechan.io/v1/quotes/random"
 
@@ -67,6 +67,14 @@ def _format_quote(quote_data: dict) -> str:
     return truncate_text(text)
 
 
+def _quote_rich_html(quote_data: dict) -> str:
+    """The quote as a centered pull quote, credited to its character and anime."""
+    credit = (
+        f"<b>{rich.esc(quote_data['character'])}</b> · <i>{rich.esc(quote_data['anime'])}</i>"
+    )
+    return rich.pull_quote(rich.esc(quote_data["quote"]), credit)
+
+
 @on_command("quote")
 async def quote(client: Client, message: Message):
     """Send a random anime quote with a Refresh button."""
@@ -80,7 +88,9 @@ async def quote(client: Client, message: Message):
     markup = InlineKeyboardMarkup(
         [[InlineKeyboardButton("Refresh", callback_data=f"quoteref_{user_id}")]]
     )
-    await message.reply_text(_format_quote(quote_data), reply_markup=markup)
+    await rich.reply_rich(
+        message, _quote_rich_html(quote_data), _format_quote(quote_data), reply_markup=markup
+    )
 
 
 @on_button(r"^quoteref_(.*)")
@@ -96,5 +106,7 @@ async def quote_btn(client: Client, cq: CallbackQuery):
     markup = InlineKeyboardMarkup(
         [[InlineKeyboardButton("Refresh", callback_data=f"quoteref_{user_id}")]]
     )
-    await edit_text_safe(cq, _format_quote(quote_data), reply_markup=markup)
+    await rich.edit_rich(
+        cq, _quote_rich_html(quote_data), _format_quote(quote_data), reply_markup=markup
+    )
     await cq.answer()

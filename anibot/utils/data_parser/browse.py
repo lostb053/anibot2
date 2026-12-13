@@ -11,12 +11,14 @@ from ..helper import (
     is_sfw_chat,
     ordinal_suffix,
 )
+from ..tg import has_next_value
 from ._core import (
     _FALLBACK_IMAGE_URL,
     _NOT_FOUND,
     AIRING_DB,
     _bot_username,
     _extract_error_message,
+    _linked_title_md,
     _pick_title,
     _query_anilist,
     _resolve_cached_query,
@@ -120,7 +122,7 @@ async def get_browse(
 
     allowed_formats = {"TV", "MOVIE", "ONA"}
     anime_lines = [
-        f"• `{_pick_title(item.get('title'))}`"
+        f"• {_linked_title_md(item)}"
         for item in media_items
         if isinstance(item, dict) and item.get("format") in allowed_formats
     ]
@@ -191,7 +193,7 @@ async def get_airing(
         caption += f"Airing Episode `{episode}{ordinal}` in `{countdown}`"
 
     site_url = anime.get("siteUrl") or f"https://anilist.co/anime/{media_id}"
-    has_next = bool((page_data.get("pageInfo") or {}).get("hasNextPage"))
+    has_next = has_next_value(page_data.get("pageInfo"))
     meta = [media_id, in_list, list_entry_id, is_fav, str(is_adult)]
     return [cover_img, caption], [site_url, has_next], meta
 

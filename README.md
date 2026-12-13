@@ -9,7 +9,7 @@
 
 **AniList, inside Telegram.** Search anything, read everything, and manage your own list without ever leaving the chat.
 
-Anibot2 aims to be a near-complete AniList client for Telegram: anime, manga, characters, staff, studios, seasons, rankings, airing times and user profiles on one side, and your own AniList account (list status, progress, scores, favourites, stats, activity) on the other. On top of that it does reverse scene search, artwork source lookup, watch orders, filler guides, and anime news feeds for groups.
+Anibot2 aims to be a near-complete AniList client for Telegram: anime, manga, characters, staff, studios, seasons, rankings, airing times and user profiles on one side, and your own AniList account (list status, progress, scores, favourites, stats, activity) on the other. On top of that it does reverse scene search, artwork source lookup, filler guides, and anime news feeds for groups.
 
 Built on **Python 3.15+**, **Kurigram** (MTProto), **MongoDB** (`motor`), and **aiohttp** (with a built-in AniList OAuth callback server).
 
@@ -20,12 +20,13 @@ Live bot: [@klein_anibot](https://t.me/klein_anibot)
 - **Everything is one tap away.** Every card links onward: anime to its characters, relations, recommendations, synopsis and streaming sites; characters to their appearances and voice actors; staff to their credits and roles. You can explore AniList's graph without typing another command.
 - **Your list, right where you talk about anime.** Link your AniList account once and every search result gets buttons to favourite, set list status, update progress, and score it.
 - **Works everywhere.** Private chat, groups, forum topics, channels and inline mode (`@klein_anibot anime <query>` in any chat).
-- **Group-friendly.** Per-group 18+ filter, per-command disabling, forum-topic binding for alerts, and a choice of title styles.
+- **Group-friendly.** Per-group 18+ filter and 18+ spoilers, per-command disabling, and forum-topic binding for alerts.
+- **Rich cards.** Results use Telegram's rich messages: the cover on top, tables, collapsible sections and tap-to-reveal spoilers, with the buttons inside the card. The selected tab is highlighted in blue, and « » jump to the first or last page of any list. Older clients that can't show rich messages get the classic photo card instead.
 
 ## Features
 
 ### Search and browse AniList
-- `/anime <name or id>`: full anime card with score, status, genres, tags, trailer, relations (prequel/sequel buttons), recommendations, and a **Where to watch** link that lists the official streaming sites AniList records.
+- `/anime <name or id>`: full anime card with score, status, genres, tags, trailer, relations (prequel/sequel buttons) and recommendations. A collapsible **External links** section ends the card: **Where to watch** buttons for the official streaming sites AniList records, and a table of other links (AniList, MyAnimeList, official site, socials).
 - `/anilist <name>`: browse several matches for a query.
 - `/manga`, `/character`, `/staff <name or id>`, `/studio <name>`: detailed cards. Staff cards show credits and voiced characters; character cards show appearances and voice actors.
 - `/archive [season] [year]`: everything from a season (e.g. `/archive spring 2020`).
@@ -38,7 +39,7 @@ Live bot: [@klein_anibot](https://t.me/klein_anibot)
 ### Your AniList account
 - `/auth` links your account through AniList OAuth (with a confirm step), and `/logout` unlinks it.
 - `/connect` links channels or groups to your account, so posts sent as that chat (or by its anonymous admins) use your account. Give it one or more chat IDs (up to 10 at once), or send it without an ID inside a group to connect that group. `/connected` lists every link with its chat title, and `/disconnect <id>` removes one (or the current chat, without an ID). The person who made a link, the chat's owner or a bot owner can remove it.
-- Linked accounts get **Favourite**, **List status**, **Progress** and **Score** buttons on search results. Character, staff and studio cards show "❤️ In your favourites" when you have favourited them, and staff cards get an Add/Remove from Favs button.
+- Linked accounts get **Favourite**, **List status**, **Progress** and **Score** buttons on search results. The list, progress and score pickers open inside the card itself and swap back when you're done, without reloading the card from AniList. Character, staff and studio cards show "❤️ In your favourites" when you have favourited them, and staff cards get an Add/Remove from Favs button.
 - `/progress <anime|manga> <id> <num>`: set episodes watched or chapters read.
 - `/score <anime|manga> <id> <0-10>`: set your score (works with any AniList score format; `0` clears it).
 - `/flex`: your AniList stats card. `/me` or `/activity`: recent activity. `/favourites`: your favourite anime, manga, characters, staff and studios.
@@ -49,20 +50,20 @@ A Telegram Mini App for browsing without typing commands:
 - **Details**: synopsis, tags, where to watch, characters, related titles and recommendations, with an inline editor for your list status, progress and score. Tap the episode or chapter count to type a number instead of stepping with - and +, and use **Delete from list** to remove the title from your list.
 - **Schedule**: the next 7 days of episodes, shown in your own timezone.
 - **My List**: your AniList profile card (the same one `/flex` shows) and your anime or manga list. **All** (the default) shows every entry, most recently updated first, with its status; the status chips narrow it down. Each row has a one-tap **+1** button for progress.
-- **Settings** (your picture, top right): opt in to 18+ titles, genres and tags. It's off by default and saved per Telegram user.
+- **Settings** (your picture, top right): opt in to 18+ titles, genres and tags. It's off by default and saved per Telegram user. 18+ covers stay blurred until you tap them.
 
 The app is served by the built-in web server at `/app`. Its API checks Telegram's signed `initData` on every call, so only the fixed operations the app needs are available and your AniList token never leaves the server. Set `WEBAPP_URL` to its public HTTPS address, or leave it empty to use the host of your own `ANILIST_REDIRECT_URL`. With the AniList PIN default there is no host to use, so set `WEBAPP_URL` yourself. To pin it to the chat's menu button, use BotFather's `/setmenubutton`.
 
 ### Inline mode
-Type `@klein_anibot anime|manga|character|staff|flex|user <query>` in any chat to search and share cards without adding the bot.
+Type `@klein_anibot anime|manga|character|staff|flex|user <query>` in any chat to search and share cards without adding the bot. Results are sent as rich cards with their buttons inside.
 
 ### Reverse search
-- `/reverse`: reply to a screenshot, GIF, sticker or video to find the anime and episode via trace.moe. Videos are sampled at several frames, and the result links straight to the bot's anime card.
-- `/sauce`: reply to an image to find artwork or manga sources via SauceNAO.
+- `/reverse`: reply to a screenshot, GIF, sticker or video to find the anime and episode via trace.moe. The match shows its preview clip, a details table and a collapsible view of the frame that was searched. Videos are sampled at several frames (Prev/Next Frame), and the result links straight to the bot's anime card.
+- `/sauce`: reply to an image, GIF, sticker or video to find artwork or manga sources via SauceNAO, with the same collapsible searched frame and frame switching for videos.
+- An 18+ match's clip or thumbnail is sent behind a spoiler (see **Spoiler NSFW** below). The frame you searched with is never spoilered.
 
 ### Watching guides
 - `/schedule`: episodes airing each weekday, with times (UTC) and links to each anime card.
-- `/watch <anime>`: watch order for a franchise.
 - `/fillers <anime>`: canon and filler episode lists.
 - `/quote`: a random anime quote.
 
@@ -74,7 +75,7 @@ Turn these on from `/settings` in a group:
 `/settopic` sends alerts to a specific forum topic (`/settopic clear` resets it).
 
 ### Group controls
-- `/settings`: 18+ filter, feed toggles, and title style.
+- `/settings`: **Filter NSFW** (hide 18+ results), **Spoiler NSFW** (blur 18+ pictures and clips until tapped; on by default), airing notifications and Headlines. Switches read ON or OFF and are blue while on. Private chats and inline results always blur 18+ media.
 - `/disable <cmd...>`, `/enable <cmd...>`, `/disabled`: manage commands per group.
 
 ### Help and support
@@ -190,6 +191,8 @@ python -m anibot
 | `ALLOW_SUDO` | Optional | Set to `true` to let `/term` run `sudo` (default: `false`; the Docker image sets `true`) |
 | `WEBAPP_URL` | Optional | Public HTTPS URL of the Mini App (default: the host of your own `ANILIST_REDIRECT_URL` + `/app`). With the PIN default there is no host to derive, so set it to your server's `https://…/app` to enable `/app` |
 | `PORT` | Optional | Built-in OAuth HTTP server port (default: `5000`) |
+| `RICH_MESSAGES` | Optional | Set to `false` to send classic photo and text messages instead of rich cards (default: `true`) |
+| `RICH_BUTTONS` | Optional | Set to `false` to keep buttons under rich cards instead of inside them (default: `true`) |
 
 ## Testing
 
@@ -202,9 +205,9 @@ python -W error -m unittest discover -s tests -v
 
 - **[lostb053](https://github.com/lostb053)** — Author and maintainer ([anibot](https://github.com/lostb053/anibot))
 - **Antigravity (Google Deepmind)** — Python 3.15 / Kurigram modernization, refactoring, and built-in OAuth server
-- **Claude (Anthropic)** — Stability and reliability review, readability refactor, OAuth hardening, where-to-watch, `/birthdays`, `/score`, and the AniList-based `/schedule`
+- **Claude (Anthropic)** — Stability and reliability review, readability refactor, OAuth hardening, where-to-watch, `/birthdays`, `/score`, the AniList-based `/schedule`, and rich message cards
 - **Userge-X / @deleteduser420 & Phyco-Ninja** — Original plugin inspirations
-- **APIs & Libraries** — [Kurigram](https://github.com/KurimuzonAkuma/kurigram), [AniList](https://anilist.co), [trace.moe](https://trace.moe), [SauceNAO](https://saucenao.com), [Chiaki](https://chiaki.vercel.app), [AnimeChan](https://animechan.io), [AnimeFillerList](https://www.animefillerlist.com)
+- **APIs & Libraries** — [Kurigram](https://github.com/KurimuzonAkuma/kurigram), [AniList](https://anilist.co), [trace.moe](https://trace.moe), [SauceNAO](https://saucenao.com), [AnimeChan](https://animechan.io), [AnimeFillerList](https://www.animefillerlist.com)
 
 ## Privacy
 

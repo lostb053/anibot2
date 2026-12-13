@@ -47,14 +47,15 @@ from .. import (
     anibot,
     get_session,
 )
+from ..utils import rich
 from ..utils.data_parser import (
-    GROUP_UI_COLL,
+    card_extras_for,
     clear_reference_caches,
     get_additional_info,
     get_anime,
     get_recommendations,
     get_watch_links,
-    invalidate_group_ui_cache,
+    is_adult_card_image,
 )
 from ..utils.db import get_collection
 from ..utils.helper import (
@@ -64,6 +65,7 @@ from ..utils.helper import (
     GROUPS,
     IGNORE,
     NOT_PRIVATE,
+    NSFW_UNSPOILED_GROUPS,
     OWNER_ONLY,
     PRIVATE_ONLY,
     SFW_GROUPS,
@@ -76,10 +78,12 @@ from ..utils.helper import (
     invalidate_disabled_cmds_cache,
     invalidate_ignored_user_cache,
     invalidate_sfw_cache,
+    invalidate_spoiler_cache,
+    nsfw_spoiler,
     on_button,
     on_command,
 )
-from ..utils.tg import edit_text_safe, reply_chunks, reply_temp, send_photo_or_fallback
+from ..utils.tg import reply_chunks, reply_temp, send_photo_or_fallback
 from ..webapp import clear_taxonomy_cache
 from .anilist import auth_link_cmd, code_cmd, logout_cmd
 from .livechartme import (
@@ -101,7 +105,7 @@ GROUP_MIGRATIONS = get_collection("GROUP_MIGRATIONS")
 _GROUP_KEYED_COLLECTIONS = (
     GROUPS,
     SFW_GROUPS,
-    GROUP_UI_COLL,
+    NSFW_UNSPOILED_GROUPS,
     DISABLED_CMDS,
     AIRING_GROUPS,
     CRUNCHY_GROUPS,
@@ -143,7 +147,6 @@ CMD = [
     "top",
     "reverse",
     "sauce",
-    "watch",
     "start",
     "ping",
     "flex",
@@ -322,8 +325,8 @@ async def db_cleanup(client: Client, message: Message):
                 removed_groups.append(str(group_doc))
                 await GROUPS.delete_one({"_id": group_id})
                 await SFW_GROUPS.delete_one({"_id": int(group_id)})
-                await GROUP_UI_COLL.delete_one({"_id": int(group_id)})
-                invalidate_group_ui_cache(group_id)
+                await NSFW_UNSPOILED_GROUPS.delete_one({"_id": int(group_id)})
+                invalidate_spoiler_cache(group_id)
                 await DISABLED_CMDS.delete_one({"_id": group_id})
                 invalidate_disabled_cmds_cache(group_id)
                 await AIRING_GROUPS.delete_one({"_id": group_id})
@@ -403,17 +406,45 @@ async def db_cleanup(client: Client, message: Message):
 
 
 
-async def _send_info_result(client: Client, user_id: int, info_result, empty_text: str) -> None:
-    """Send an extra-info picture (if any) followed by its spoiler-free text."""
+def _has_pic(pic: str | None) -> bool:
+    return bool(pic) and str(pic).strip() not in ("", "None")
+
+
+async def _reply_rich_card(
+    message: Message, text: str, pic: str | None = None, reply_markup=None, *, with_extras=False
+) -> bool:
+    """Reply with `text` as a rich card (picture on top when given); False if refused.
+
+    `with_extras` adds the anime card's External links section.
+    """
+    extras = card_extras_for(pic) if with_extras else None
+    layouts = await rich.card_layouts(
+        pic if _has_pic(pic) else None,
+        text,
+        extra_html=extras,
+        drop_links_to="start=watchlinks_" if extras else None,
+        spoiler=await nsfw_spoiler(message, is_adult_card_image(pic)),
+    )
+    if not layouts:
+        return False
+    return await rich.try_reply_rich(message, layouts, reply_markup=reply_markup) is not None
+
+
+async def _send_info_result(
+    client: Client, message: Message, user_id: int, info_result, empty_text: str
+) -> None:
+    """Send an extra-info picture (if any) with its text: one rich card, else photo then text."""
     pic = info_result[0] if info_result else None
     result_text = info_result[1] if info_result and len(info_result) > 1 else None
-    if pic and pic != "None":
+    raw_text = result_text.strip() if isinstance(result_text, str) else ""
+    if raw_text:
+        # Rich cards keep AniList's spoilers hidden behind a tap.
+        spoilered = re.sub(r"~!(.*?)!~", r"||\1||", raw_text, flags=re.DOTALL)
+        if await _reply_rich_card(message, spoilered[:20000], pic):
+            return
+    if _has_pic(pic):
         await send_photo_or_fallback(client, user_id, pic)
-    cleaned = (
-        result_text.replace("~!", "").replace("!~", "").strip()
-        if isinstance(result_text, str)
-        else ""
-    )
+    cleaned = raw_text.replace("~!", "").replace("!~", "").strip()
     await client.send_message(user_id, cleaned[:4096] or empty_text)
 
 
@@ -437,38 +468,49 @@ async def _start_code_link(message: Message, user_id: int, link_token: str) -> N
     await code_cmd(auth_doc["code"], message)
 
 
-async def _start_anime(client: Client, user_id: int, media_id: str) -> None:
+async def _start_anime(client: Client, message: Message, user_id: int, media_id: str) -> None:
     is_auth = bool(await AUTH_USERS.find_one({"id": user_id}))
     result = await get_anime({"id": int(media_id)}, user=user_id, auth=is_auth)
     if len(result) == 1:
         await client.send_message(user_id, result[0])
         return
     buttons = get_btns("ANIME", result=result, user=user_id, auth=is_auth)
+    if await _reply_rich_card(
+        message, result[1], result[0], reply_markup=buttons, with_extras=True
+    ):
+        return
     await send_photo_or_fallback(
-        client, user_id, result[0], caption=result[1], reply_markup=buttons
+        client,
+        user_id,
+        result[0],
+        caption=result[1],
+        reply_markup=buttons,
+        has_spoiler=await nsfw_spoiler(message, is_adult_card_image(result[0])),
     )
 
 
-async def _start_char(client: Client, user_id: int, char_id: str) -> None:
+async def _start_char(client: Client, message: Message, user_id: int, char_id: str) -> None:
     info_result = await get_additional_info(char_id, "CHAR")
-    await _send_info_result(client, user_id, info_result, "No character description found.")
-
-
-async def _start_watchlinks(client: Client, user_id: int, media_id: str) -> None:
-    await client.send_message(
-        user_id,
-        await get_watch_links(media_id),
-        link_preview_options=LinkPreviewOptions(is_disabled=True),
+    await _send_info_result(
+        client, message, user_id, info_result, "No character description found."
     )
 
 
-async def _start_anirec(client: Client, user_id: int, media_id: str) -> None:
-    recommendations = await get_recommendations(media_id)
+async def _send_text_card(client: Client, message: Message, user_id: int, text: str) -> None:
+    """A bot listing as a rich card, else as plain text without link previews."""
+    if await _reply_rich_card(message, text):
+        return
     await client.send_message(
-        user_id,
-        recommendations[:4096],
-        link_preview_options=LinkPreviewOptions(is_disabled=True),
+        user_id, text[:4096], link_preview_options=LinkPreviewOptions(is_disabled=True)
     )
+
+
+async def _start_watchlinks(client: Client, message: Message, user_id: int, media_id: str) -> None:
+    await _send_text_card(client, message, user_id, await get_watch_links(media_id))
+
+
+async def _start_anirec(client: Client, message: Message, user_id: int, media_id: str) -> None:
+    await _send_text_card(client, message, user_id, await get_recommendations(media_id))
 
 
 # Deep links of the form "<prefix>_<numeric id>".
@@ -502,12 +544,14 @@ async def _handle_start_deeplink(
     if parts[0] == "des" and len(parts) >= 3:
         req_mode = parts[3] if len(parts) > 3 else "desc"
         info_result = await get_additional_info(parts[2], parts[1], req_mode)
-        await _send_info_result(client, user_id, info_result, "No description available!!!")
+        await _send_info_result(
+            client, message, user_id, info_result, "No description available!!!"
+        )
         return True
 
     handler = _START_ID_HANDLERS.get(parts[0])
     if handler and len(parts) >= 2 and parts[1].isdigit():
-        await handler(client, user_id, parts[1])
+        await handler(client, message, user_id, parts[1])
         return True
     return False
 
@@ -551,8 +595,8 @@ async def start_(client: Client, message: Message):
         await message.reply_text(
             f"Kon'nichiwa!!!\n"
             f"I'm {bot_me.first_name} bot and I can help you get info on "
-            f"Animes, Mangas, Characters, Airings, Schedules, Watch "
-            f"Orders of Animes, etc.\n\n"
+            f"Animes, Mangas, Characters, Airings, Schedules, "
+            f"Fillers, etc.\n\n"
             f"For more info send /help in here. "
             f"If you wish to use me in a group start me by "
             f"/start{BOT_NAME} command after adding me in the group."
@@ -571,6 +615,89 @@ async def start_(client: Client, message: Message):
                 "NEW_GROUP",
             )
         await message.reply_text("Bot seems online!!!")
+
+
+_HELP_CMD_LINE = re.compile(r"^(?P<cmd>/\S.*?) - (?P<desc>.+)$")
+_HELP_TABLE_HEADER = ("Command", "What it does")
+
+
+def _help_rich_html(help_text: str) -> str:
+    """Render a Markdown help topic as a heading plus a Command / What it does table.
+
+    Lines shaped `/cmd args - description` become table rows; other lines stay
+    paragraphs, so a topic's notes keep their place above or below its commands.
+    """
+    blocks: list[str] = []
+    rows: list[tuple[str, str]] = []
+
+    def flush_rows() -> None:
+        if rows:
+            blocks.append(rich.table(list(rows), header=_HELP_TABLE_HEADER))
+            rows.clear()
+
+    for idx, line in enumerate(help_text.strip().split("\n")):
+        line = line.strip()
+        if not line:
+            continue
+        title = re.fullmatch(r"\*\*(.+?)\*\*(.*)", line)
+        if idx == 0 and title:
+            blocks.append(rich.heading(rich.md_to_html(title.group(1)), 3))
+            if title.group(2).strip():
+                blocks.append(rich.paragraph(f"<i>{rich.md_to_html(title.group(2).strip())}</i>"))
+            continue
+        command = _HELP_CMD_LINE.match(line)
+        if command:
+            rows.append((rich.md_to_html(command["cmd"]), rich.md_to_html(command["desc"])))
+            continue
+        flush_rows()
+        blocks.append(rich.paragraph(rich.md_to_html(line)))
+    flush_rows()
+    return rich.join(*blocks)
+
+
+def _help_intro_rich_html() -> str:
+    """The /help landing page: what the bot does, two always-useful commands, and a hint."""
+    return rich.join(
+        rich.heading("How to use me", 2),
+        rich.paragraph(
+            "I look up anime, manga, characters, staff, and studios on AniList, "
+            "and can update your own AniList list."
+        ),
+        rich.paragraph(
+            "Commands start with "
+            + " or ".join(rich.code(trigger) for trigger in TRIGGERS)
+            + " and work in groups too."
+        ),
+        rich.table(
+            [
+                ("/ping", "Check that I'm online."),
+                ("/feedback", "Message the bot owner (in my PM)."),
+            ],
+            header=_HELP_TABLE_HEADER,
+        ),
+        rich.footer("Pick a topic below for its commands."),
+    )
+
+
+def _owner_help_rich_html() -> str:
+    rows = [
+        (
+            "/term",
+            (
+                "Run a shell command (60s timeout; /termwait has none). sudo works when "
+                "<code>ALLOW_SUDO=true</code>, e.g. <code>sudo apt-get install -y htop</code>"
+            ),
+        ),
+        ("/eval", "Run Python code, e.g. <code>/eval print('UwU')</code>"),
+        ("/stats", "Users, groups and authorised users, repo stats and ping"),
+        ("/dbcleanup", "Remove obsolete entries from the database"),
+        ("/resetcache", "Clear in-memory caches so they are rebuilt from fresh data"),
+    ]
+    return rich.join(
+        rich.heading("Owner commands", 3),
+        rich.table(rows, header=_HELP_TABLE_HEADER),
+        rich.footer("On top of everyone's commands."),
+    )
 
 
 async def _send_help(client: Client, message: Message) -> None:
@@ -592,10 +719,10 @@ async def _send_help(client: Client, message: Message) -> None:
     user_id = user_info["id"]
     buttons = help_btns(user_id)
     if user_id in OWNER:
-        await message.reply_text(_HELP_INTRO_TEXT, reply_markup=buttons)
-        await message.reply_text(_OWNER_HELP_TEXT)
+        await rich.reply_rich(message, _help_intro_rich_html(), _HELP_INTRO_TEXT, reply_markup=buttons)
+        await rich.reply_rich(message, _owner_help_rich_html(), _OWNER_HELP_TEXT)
     elif message.chat.type == ChatType.PRIVATE or chat_id == user_id:
-        await message.reply_text(_HELP_INTRO_TEXT, reply_markup=buttons)
+        await rich.reply_rich(message, _help_intro_rich_html(), _HELP_INTRO_TEXT, reply_markup=buttons)
     else:
         await message.reply_text(
             "Help opens in my PM. Tap below.",
@@ -767,6 +894,19 @@ async def connected_cmd(client: Client, message: Message):
             "You have no connected chats yet.\n\n" + CONNECT_HELP_TEXT
         )
         return
+    connected_html = rich.join(
+        rich.heading(f"Your connected chats ({len(docs)})", 3),
+        rich.table(
+            [
+                (rich.esc(doc.get("title") or "Unknown chat"), rich.code(doc["_id"]))
+                for doc in docs
+            ],
+            header=("Chat", "ID"),
+        ),
+        rich.footer("Remove one with /disconnect <code>id</code>."),
+    )
+    if await rich.try_reply_rich(message, connected_html):
+        return
     entries = [
         f"• {html.escape(doc.get('title') or 'Unknown chat')} "
         f"<code>{html.escape(str(doc['_id']))}</code>"
@@ -795,7 +935,7 @@ async def help_dicc_parser(client: Client, cq: CallbackQuery):
     back_markup = InlineKeyboardMarkup(
         [[InlineKeyboardButton("Back", callback_data=f"hlplist_{user_id}")]]
     )
-    await edit_text_safe(cq, help_text, reply_markup=back_markup)
+    await rich.edit_rich(cq, _help_rich_html(help_text), help_text, reply_markup=back_markup)
 
 
 @on_button(r"^hlplist_(.*)")
@@ -804,7 +944,7 @@ async def help_list_parser(client: Client, cq: CallbackQuery):
     await cq.answer()
     user_id = (cq.data or "").split("_")[-1]
     buttons = help_btns(user_id)
-    await edit_text_safe(cq, _HELP_INTRO_TEXT, reply_markup=buttons)
+    await rich.edit_rich(cq, _help_intro_rich_html(), _HELP_INTRO_TEXT, reply_markup=buttons)
 
 
 def help_btns(user_id: int | str) -> InlineKeyboardMarkup:
@@ -875,24 +1015,67 @@ async def stats_(client: Client, message: Message):
     stars = repo_data.get("stargazers_count", "N/A")
     forks = repo_data.get("forks", "N/A")
 
-    with suppress(MessageNotModified):
-        await status_msg.edit_text(
-            "Stats:-\n\n"
-            f"**Users:** {users_count}\n"
-            f"**Authorised Users:** {auth_users_count}\n"
-            f"**Groups:** {groups_count}\n"
-            f"**Airing Groups:** {airing_count}\n"
-            f"**Crunchyroll Groups:** {crunchyroll_count}\n"
-            f"**LC Headline Groups:** {lc_headlines_count}\n"
-            f"**MAL Headline Groups:** {mal_headlines_count}\n"
-            f"**SFW Groups:** {sfw_groups_count}\n"
-            f"**Feed Topic Groups:** {topic_groups_count}\n"
-            f"**Connected Channels:** {channels_count}\n"
-            f"**Banned Users:** {banned_count}\n"
-            f"**Stargazers:** {stars}\n"
-            f"**Forks:** {forks}\n"
-            f"**Ping:** `{ping_ms:.2f} ms`"
+    plain_stats = (
+        "Stats:-\n\n"
+        f"**Users:** {users_count}\n"
+        f"**Authorised Users:** {auth_users_count}\n"
+        f"**Groups:** {groups_count}\n"
+        f"**Airing Groups:** {airing_count}\n"
+        f"**Crunchyroll Groups:** {crunchyroll_count}\n"
+        f"**LC Headline Groups:** {lc_headlines_count}\n"
+        f"**MAL Headline Groups:** {mal_headlines_count}\n"
+        f"**SFW Groups:** {sfw_groups_count}\n"
+        f"**Feed Topic Groups:** {topic_groups_count}\n"
+        f"**Connected Channels:** {channels_count}\n"
+        f"**Banned Users:** {banned_count}\n"
+        f"**Stargazers:** {stars}\n"
+        f"**Forks:** {forks}\n"
+        f"**Ping:** `{ping_ms:.2f} ms`"
+    )
+
+    def _count(value: object) -> str:
+        return f"{value:,}" if isinstance(value, int) else rich.esc(value)
+
+    def _counts_table(title: str, rows: list[tuple[str, object]]) -> str:
+        return rich.table(
+            [(label, _count(value)) for label, value in rows],
+            header=(title, "Count"),
+            align=(None, "right"),
         )
+
+    stats_html = rich.join(
+        rich.heading("Bot stats", 2),
+        _counts_table(
+            "People",
+            [
+                ("Users", users_count),
+                ("Authorised users", auth_users_count),
+                ("Banned users", banned_count),
+            ],
+        ),
+        _counts_table(
+            "Chats",
+            [
+                ("Groups", groups_count),
+                ("18+ filter on", sfw_groups_count),
+                ("Airing alerts", airing_count),
+                ("Crunchyroll feed", crunchyroll_count),
+                ("LiveChart headlines", lc_headlines_count),
+                ("MAL headlines", mal_headlines_count),
+                ("Feed topics", topic_groups_count),
+                ("Connected channels", channels_count),
+            ],
+        ),
+        rich.kv_table(
+            [
+                ("Repo", rich.link(f"https://github.com/{_STATS_REPO}", rich.esc(_STATS_REPO))),
+                ("Stars", _count(stars)),
+                ("Forks", _count(forks)),
+                ("Ping", rich.code(f"{ping_ms:.2f} ms")),
+            ]
+        ),
+    )
+    await rich.edit_rich(status_msg, stats_html, plain_stats)
 
 
 @on_command("settopic", only=NOT_PRIVATE)
@@ -1279,7 +1462,7 @@ async def migrate_group_settings(old_id: int, new_id: int) -> int:
     finally:
         for chat_id in (old_id, new_id):
             invalidate_sfw_cache(chat_id)
-            invalidate_group_ui_cache(chat_id)
+            invalidate_spoiler_cache(chat_id)
             invalidate_disabled_cmds_cache(chat_id)
     return moved
 

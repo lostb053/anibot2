@@ -43,7 +43,7 @@ from .. import (
     get_session,
 )
 from ..utils.db import get_collection
-from .tg import flood_wait_seconds, nav_row, page_nav_row
+from .tg import flood_wait_seconds, nav_row, page_nav_row, search_last_page
 
 logger = logging.getLogger(__name__)
 
@@ -56,6 +56,8 @@ CONNECTED_CHANNELS = get_collection("CONNECTED_CHANNELS")
 QUERY_CACHE = get_collection("QUERY_CACHE")
 OAUTH_STATES = get_collection("OAUTH_STATES")
 SFW_GROUPS = get_collection("SFW_GROUPS")
+# Groups that turned "Spoiler NSFW" off in /settings (it is on by default).
+NSFW_UNSPOILED_GROUPS = get_collection("NSFW_UNSPOILED_GROUPS")
 
 OAUTH_STATE_TTL_SECONDS = 600
 
@@ -266,11 +268,62 @@ def invalidate_sfw_cache(chat_id: Any = None) -> None:
         _SFW_TTL_CACHE.pop(group_id, None)
 
 
+_SPOILER_TTL_CACHE: BoundedDict = BoundedDict(maxsize=2000)
+
+
+async def spoiler_nsfw_chat(chat_id: Any) -> bool:
+    """True when 18+ media in this chat goes behind a spoiler ("Spoiler NSFW" in
+    /settings). On by default, and always on outside groups. Cached like `is_sfw_chat`.
+    """
+    group_id = _chat_id_or_none(chat_id)
+    if group_id is None or group_id > 0:
+        return True
+    now = monotonic()
+    cached = _SPOILER_TTL_CACHE.get(group_id)
+    if cached is not None and now < cached[1]:
+        return cached[0]
+    spoiler = (await NSFW_UNSPOILED_GROUPS.find_one({"_id": group_id})) is None
+    _SPOILER_TTL_CACHE[group_id] = (spoiler, now + _GUARD_CACHE_TTL)
+    return spoiler
+
+
+def remember_spoiler_state(chat_id: Any, spoiler: bool) -> None:
+    """Store a group's new "Spoiler NSFW" state right after /settings changes it."""
+    group_id = _chat_id_or_none(chat_id)
+    if group_id is not None:
+        _SPOILER_TTL_CACHE[group_id] = (spoiler, monotonic() + _GUARD_CACHE_TTL)
+
+
+def invalidate_spoiler_cache(chat_id: Any = None) -> None:
+    """Forget the cached "Spoiler NSFW" state for one chat (or all chats if None)."""
+    group_id = _chat_id_or_none(chat_id)
+    if group_id is None:
+        _SPOILER_TTL_CACHE.clear()
+    else:
+        _SPOILER_TTL_CACHE.pop(group_id, None)
+
+
+def _update_chat_id(update: Any) -> int | None:
+    """Chat id of a Message or of a CallbackQuery's message (None for inline ones)."""
+    chat = getattr(update, "chat", None) or getattr(getattr(update, "message", None), "chat", None)
+    return getattr(chat, "id", None)
+
+
+async def nsfw_spoiler(update_or_chat: Any, adult: bool) -> bool:
+    """Whether 18+ media sent in reply to `update_or_chat` (a Message, CallbackQuery
+    or chat id) goes behind a spoiler: only when `adult` and the chat wants it."""
+    if not adult:
+        return False
+    chat_id = update_or_chat if isinstance(update_or_chat, int) else _update_chat_id(update_or_chat)
+    return await spoiler_nsfw_chat(chat_id)
+
+
 def clear_guard_caches() -> None:
-    """Forget every cached ban, disabled-command, 18+ filter and known-group answer."""
+    """Forget every cached ban, disabled-command, 18+ filter/spoiler and known-group answer."""
     invalidate_ignored_user_cache(None)
     invalidate_disabled_cmds_cache(None)
     invalidate_sfw_cache(None)
+    invalidate_spoiler_cache(None)
     _KNOWN_GROUPS.clear()
 
 
@@ -1088,14 +1141,22 @@ def _relation_buttons(result: list, auth: bool, user: int) -> list:
 
 
 def _pagination_buttons(
-    media: str, query_suffix: str, list_page: int, has_next: bool, auth: bool, user: int
+    media: str, query_suffix: str, list_page: int, has_next: bool | int, auth: bool, user: int
 ) -> list:
-    """Prev/Next buttons for a paginated search result (`page_` callbacks)."""
+    """«/Prev/Next/» buttons for a paginated search result (`page_` callbacks).
+
+    `has_next` is the parser's `has_next_value`: an int carries AniList's lastPage.
+    """
+    last_page = search_last_page(has_next)
     row = page_nav_row(
         list_page,
-        has_next,
+        bool(has_next),
         _checked_cb(f"page_{media}{query_suffix}_{list_page - 1}_{auth}_{user}"),
         _checked_cb(f"page_{media}{query_suffix}_{list_page + 1}_{auth}_{user}"),
+        _checked_cb(f"page_{media}{query_suffix}_1_{auth}_{user}"),
+        _checked_cb(f"page_{media}{query_suffix}_{last_page}_{auth}_{user}")
+        if last_page is not None
+        else None,
     )
     return [row] if row else []
 
@@ -1127,9 +1188,9 @@ def get_btns(
     an 18+ card is being hidden in a filtered group; it then drops the buttons
     that would reveal the content.
 
-    Other keyboards (archive, staff, trace.moe, SauceNAO, watch order, browse...)
+    Other keyboards (archive, staff, trace.moe, SauceNAO, browse...)
     have their own builders next to their handlers; they share the row pieces
-    in `utils/tg.py` (`nav_row`, `page_nav_row`, `tab_label`) instead of being
+    in `utils/tg.py` (`nav_row`, `page_nav_row`, `tab_button`) instead of being
     folded into this function.
     """
     buttons = []
@@ -1188,7 +1249,7 @@ def get_btns(
     if list_query is not None and list_page is not None and len(result) > 1:
         buttons.extend(
             _pagination_buttons(
-                media, query_suffix, int(list_page), bool(result[1][1]), auth, user
+                media, query_suffix, int(list_page), result[1][1], auth, user
             )
         )
     return InlineKeyboardMarkup(buttons)

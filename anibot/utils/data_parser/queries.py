@@ -12,8 +12,8 @@ ANIME_TEMPLATE = """{name}
 🎬 {trailer_link}
 📖 <a href="{synopsis_url}">Synopsis</a>
 📺 <a href="https://t.me/{bot_username}?start=watchlinks_{media_id}">Where to watch</a>
-📖 <a href="{site_url}">Official Site</a>
-<a href="https://t.me/{bot_username}?start=anirec_{media_id}">Recommendations</a>
+🌐 <a href="{site_url}">Official Site</a>
+✨ <a href="https://t.me/{bot_username}?start=anirec_{media_id}">Recommendations</a>
 
 {relation_lines}"""
 
@@ -69,6 +69,7 @@ query ($id: Int, $idMal:Int, $search: String) {
             id
         }
         siteUrl
+        externalLinks { site url type language isDisabled }
     }
 }
 """
@@ -85,6 +86,7 @@ BROWSE_QUERY = """
 query ($s: MediaSeason, $y: Int, $sort: [MediaSort], $isAdult: Boolean) {
     Page {
         media (season: $s, seasonYear: $y, sort: $sort, isAdult: $isAdult) {
+            id
             title {
                 romaji
             }
@@ -100,6 +102,7 @@ query ($search: String, $page: Int) {
         pageInfo {
             total
             hasNextPage
+            lastPage
         }
         media (search: $search, type: ANIME) {
             id
@@ -186,6 +189,7 @@ query ($search: String, $page: Int) {
         pageInfo {
             total
             hasNextPage
+            lastPage
         }
         media (search: $search, type: ANIME) {
             id
@@ -235,6 +239,7 @@ query ($search: String, $page: Int) {
                 id
             }
             siteUrl
+            externalLinks { site url type language isDisabled }
         }
     }
 }
@@ -246,6 +251,7 @@ query ($search: String, $page: Int) {
         pageInfo {
             total
             hasNextPage
+            lastPage
         }
         media (search: $search, type: MANGA) {
             id
@@ -269,6 +275,7 @@ query ($search: String, $page: Int) {
             volumes
             averageScore
             siteUrl
+            externalLinks { site url type language isDisabled }
             isAdult
         }
     }

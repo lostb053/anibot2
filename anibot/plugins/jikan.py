@@ -8,7 +8,8 @@ from pyrogram.enums import ParseMode
 from pyrogram.errors import MessageNotModified
 from pyrogram.types import CallbackQuery, LinkPreviewOptions, Message
 
-from ..utils.data_parser import get_scheduled
+from ..utils import rich
+from ..utils.data_parser import get_scheduled_rich
 from ..utils.helper import (
     extract_user_id,
     get_btns,
@@ -25,7 +26,7 @@ async def get_scheduled_cmd(client: Client, message: Message):
     status_msg = await message.reply_text("<code>Fetching Scheduled Animes</code>")
     user_id = extract_user_id(message)
     try:
-        schedule_text, weekday_idx = await get_scheduled()
+        schedule_rich, schedule_text, weekday_idx = await get_scheduled_rich()
     except (TimeoutError, aiohttp.ClientError):
         with suppress(MessageNotModified):
             await status_msg.edit_text(
@@ -34,6 +35,8 @@ async def get_scheduled_cmd(client: Client, message: Message):
         return
 
     buttons = get_btns("SCHEDULED", result=[weekday_idx], user=user_id)
+    if schedule_rich and await rich.try_edit_rich(status_msg, schedule_rich, reply_markup=buttons):
+        return
     with suppress(MessageNotModified):
         await status_msg.edit_text(
             truncate_text(schedule_text),
@@ -60,13 +63,15 @@ async def schedule_cb(client: Client, cq: CallbackQuery):
         return await cq.answer("Weekday out of range.", show_alert=True)
 
     try:
-        schedule_text, _ = await get_scheduled(day_idx)
+        schedule_rich, schedule_text, _ = await get_scheduled_rich(day_idx)
     except (TimeoutError, aiohttp.ClientError):
         return await cq.answer(
             "Could not fetch airing schedule right now.", show_alert=True
         )
 
     buttons = get_btns("SCHEDULED", result=[day_idx], user=user_id)
+    if schedule_rich and await rich.try_edit_rich(cq, schedule_rich, reply_markup=buttons):
+        return await cq.answer()
     await edit_text_safe(
         cq,
         truncate_text(schedule_text),

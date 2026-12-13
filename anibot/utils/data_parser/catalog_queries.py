@@ -8,6 +8,7 @@ query ($id: Int, $search: String, $page: Int) {
         pageInfo {
             total
             hasNextPage
+            lastPage
         }
         characters (id: $id, search: $search) {
             id
@@ -50,6 +51,7 @@ query ($gnr: String, $page: Int, $isAdult: Boolean) {
             hasNextPage
         }
         media (genre: $gnr, sort: SCORE_DESC, type: ANIME, isAdult: $isAdult) {
+            id
             title {
                 romaji
             }
@@ -67,6 +69,7 @@ query ($gnr: String, $page: Int, $isAdult: Boolean) {
             hasNextPage
         }
         media (tag: $gnr, sort: SCORE_DESC, type: ANIME, isAdult: $isAdult) {
+            id
             title {
                 romaji
             }
@@ -84,6 +87,7 @@ query ($page: Int, $isAdult: Boolean) {
             hasNextPage
         }
         media (sort: SCORE_DESC, type: ANIME, isAdult: $isAdult) {
+            id
             title {
                 romaji
             }
@@ -140,6 +144,7 @@ query ($search: String, $page: Int) {
         pageInfo {
             total
             hasNextPage
+            lastPage
         }
         studios (search: $search) {
             id
@@ -163,6 +168,7 @@ query ($id: Int, $page: Int) {
             }
             edges {
                 node {
+                    id
                     title {
                         romaji
                     }

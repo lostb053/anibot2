@@ -7,7 +7,7 @@ from typing import Any
 
 from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
-from ..tg import page_nav_row
+from ..tg import last_page_cb, page_nav_row
 from ._core import (
     _extract_error_message,
     _pick_title,
@@ -157,6 +157,11 @@ async def get_user_favourites(
         has_next,
         f"myfavqry_{req}_{anilist_user_id}_{page_num - 1}_{show_back}_{target_user}",
         f"myfavqry_{req}_{anilist_user_id}_{page_num + 1}_{show_back}_{target_user}",
+        f"myfavqry_{req}_{anilist_user_id}_1_{show_back}_{target_user}",
+        last_page_cb(
+            fav_data.get("pageInfo"),
+            lambda n: f"myfavqry_{req}_{anilist_user_id}_{n}_{show_back}_{target_user}",
+        ),
     )
     if nav_row:
         button_rows.append(nav_row)

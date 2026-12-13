@@ -12,7 +12,7 @@ import asyncio
 from contextlib import suppress
 from typing import Any
 
-from pyrogram.enums import ParseMode
+from pyrogram.enums import ButtonStyle, ParseMode
 from pyrogram.errors import (
     FloodWait,
     MediaEmpty,
@@ -160,26 +160,82 @@ def nav_row(
     next_cb: str | None,
     prev_label: str = "Prev",
     next_label: str = "Next",
+    *,
+    first_cb: str | None = None,
+    last_cb: str | None = None,
 ) -> list[InlineKeyboardButton]:
-    """A [Prev, Next] button row. A side whose callback is None is left out.
+    """A [«, Prev, Next, »] button row. A side whose callback is None is left out.
 
+    « (jump to the first page) shows only next to a Prev that doesn't already go
+    there, and » (jump to the last page) likewise next to Next.
     Returns [] when both are None, so callers can skip empty rows with `if row:`.
     """
     row: list[InlineKeyboardButton] = []
     if prev_cb is not None:
+        if first_cb is not None and first_cb != prev_cb:
+            row.append(InlineKeyboardButton("«", callback_data=first_cb))
         row.append(InlineKeyboardButton(prev_label, callback_data=prev_cb))
     if next_cb is not None:
         row.append(InlineKeyboardButton(next_label, callback_data=next_cb))
+        if last_cb is not None and last_cb != next_cb:
+            row.append(InlineKeyboardButton("»", callback_data=last_cb))
     return row
 
 
 def page_nav_row(
-    page: int, has_next: bool, prev_cb: str, next_cb: str
+    page: int,
+    has_next: bool,
+    prev_cb: str,
+    next_cb: str,
+    first_cb: str | None = None,
+    last_cb: str | None = None,
 ) -> list[InlineKeyboardButton]:
-    """[Prev, Next] for 1-based pages: Prev from page 2 on, Next while `has_next`."""
-    return nav_row(prev_cb if page > 1 else None, next_cb if has_next else None)
+    """[«, Prev, Next, »] for 1-based pages: Prev from page 2 on, Next while `has_next`."""
+    return nav_row(
+        prev_cb if page > 1 else None,
+        next_cb if has_next else None,
+        first_cb=first_cb,
+        last_cb=last_cb if has_next else None,
+    )
 
 
-def tab_label(label: str, active: bool) -> str:
-    """Mark the selected tab of a switcher row as `• Label •`."""
-    return f"• {label} •" if active else label
+def last_page_of(page_info: dict | None) -> int | None:
+    """AniList pageInfo.lastPage as an int, or None when missing or nonsensical."""
+    try:
+        value = int((page_info or {}).get("lastPage") or 0)
+    except (TypeError, ValueError):
+        return None
+    return value if value >= 1 else None
+
+
+def has_next_value(page_info: dict | None) -> bool | int:
+    """Search-result "has next": AniList's lastPage (an int, truthy) when there is a
+    next page and it is known, True when only hasNextPage is, else False.
+
+    The search keyboards read it back with `search_last_page` to add a » button.
+    """
+    if not (page_info or {}).get("hasNextPage"):
+        return False
+    return last_page_of(page_info) or True
+
+
+def search_last_page(has_next: bool | int) -> int | None:
+    """The lastPage stored by `has_next_value`, or None for a plain bool."""
+    if isinstance(has_next, bool) or not isinstance(has_next, int):
+        return None
+    return has_next
+
+
+def last_page_cb(page_info: dict | None, make_cb) -> str | None:
+    """`make_cb(lastPage)` for the » button, or None when AniList gave no lastPage."""
+    last = last_page_of(page_info)
+    return make_cb(last) if last is not None else None
+
+
+def tab_button(label: str, active: bool, callback_data: str) -> InlineKeyboardButton:
+    """A switcher-row button; the selected one is drawn in the accent colour (primary style)."""
+    return InlineKeyboardButton(
+        label,
+        callback_data=callback_data,
+        style=ButtonStyle.PRIMARY if active else ButtonStyle.DEFAULT,
+    )

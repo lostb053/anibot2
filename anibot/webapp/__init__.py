@@ -183,7 +183,7 @@ query ($id: Int) {
     studios(isMain: true) { nodes { id name } }
     tags { name rank isMediaSpoiler isAdult }
     trailer { id site }
-    externalLinks { site url type language isDisabled }
+    externalLinks { site url type language isDisabled icon color }
     relations { edges { relationType node { id type format isAdult title { romaji english } coverImage { large } } } }
     characters(sort: [ROLE, FAVOURITES_DESC], perPage: 12) {
       edges { role node { id name { full } image { large } } }
@@ -625,4 +625,7 @@ def register_routes(
 
     app.router.add_get("/app", index)
     app.router.add_get("/app/", index)
+    # Some clients reload the page with POST; answer with the page, not a 405.
+    app.router.add_post("/app", index)
+    app.router.add_post("/app/", index)
     app.router.add_post("/app/api/{op}", api)

@@ -7,13 +7,13 @@ import logging
 import os
 import re
 import time
+from html import escape as html_escape
 from typing import Any
 
 import aiohttp
 from bs4 import BeautifulSoup
 
 from ... import BOT_NAME, get_session
-from ..db import get_collection
 from ..google_trans_new import google_new_transError, google_translator
 from ..helper import BoundedDict, cache_get, query_anilist_graphql
 from .catalog_queries import GET_TAGS
@@ -26,9 +26,6 @@ STUDIO_DB: BoundedDict = BoundedDict(maxsize=500)
 AIRING_DB: BoundedDict = BoundedDict(maxsize=500)
 STAFF_DB: BoundedDict = BoundedDict(maxsize=500)
 ARCHIVE_DB: BoundedDict = BoundedDict(maxsize=500)
-GROUP_UI_COLL = get_collection("GROUP_UI")
-_DEFAULT_BULLET = "➤ "
-_DEFAULT_CASE = "UPPER"
 _FALLBACK_IMAGE_URL = "https://telegra.ph/file/09733b49f3a9d5b147d21.png"
 _NOT_FOUND = ["No results Found"]
 _TAG_CACHE_TTL_SECONDS = 8 * 3600.0
@@ -50,6 +47,12 @@ _FILLER_SHOWS_CACHE: dict[str, Any] = {
 }
 
 _SCHEDULE_CACHE: dict[int, tuple[str, float, Any]] = {}  # keyed by UTC date ordinal
+# Rich-message table for the same day, built alongside each `_SCHEDULE_CACHE` text.
+_SCHEDULE_RICH: dict[int, str] = {}
+# Rich-only extras for anime/manga cards (the External links section), by AniList media id.
+CARD_EXTRAS: BoundedDict = BoundedDict(maxsize=500)
+# AniList media ids whose card shows 18+ material, so its picture is sent as a spoiler.
+ADULT_MEDIA: BoundedDict = BoundedDict(maxsize=1000)
 
 
 def clear_reference_caches() -> None:
@@ -60,10 +63,13 @@ def clear_reference_caches() -> None:
     _TAG_CACHE.update(raw=None, sfw=[], nsfw=[], nsfw_lower=set(), expires_at=0.0)
     _FILLER_SHOWS_CACHE.update(index={}, expires_at=0.0, fetcher=None)
     _SCHEDULE_CACHE.clear()
-    invalidate_group_ui_cache(None)
+    _SCHEDULE_RICH.clear()
+    CARD_EXTRAS.clear()
+    ADULT_MEDIA.clear()
 
-# Field labels used in media cards; groups can switch them to UPPER case via /settings.
-_UI_LABELS = {
+# Field labels and bullet used in anime/manga cards.
+CARD_BULLET = "➤ "
+_CARD_LABEL_NAMES = {
     "source": "Source",
     "type": "Type",
     "score": "Score",
@@ -80,6 +86,7 @@ _UI_LABELS = {
     "volumes": "Volumes",
     "chapters": "Chapters",
 }
+CARD_LABELS = {key: label.upper() for key, label in _CARD_LABEL_NAMES.items()}
 
 _BR_TAG_RE = re.compile(r"<br\s*/?>", flags=re.IGNORECASE)
 _CLOSE_P_RE = re.compile(r"</p\s*>", flags=re.IGNORECASE)
@@ -98,48 +105,6 @@ def _safe_int(value: Any, default: int | None = None) -> int | None:
         return int(value)
     except (TypeError, ValueError):
         return default
-
-
-# Card style per group, read on every anime/manga card. Cached for 60s like the guard
-# checks; the /settings style menu and /dbcleanup invalidate an entry when they write.
-_GROUP_UI_CACHE_TTL_SECONDS = 60.0
-_GROUP_UI_CACHE: BoundedDict = BoundedDict(maxsize=2000)
-
-
-def invalidate_group_ui_cache(chat_id: int | str | None = None) -> None:
-    """Forget one group's cached card style (or every group's when None)."""
-    group_id = _safe_int(chat_id)
-    if group_id is None:
-        _GROUP_UI_CACHE.clear()
-    else:
-        _GROUP_UI_CACHE.pop(group_id, None)
-
-
-async def get_group_ui_settings(chat_id: int | str | None) -> tuple[str, str]:
-    """Fetch group bullet and label-case settings by integer _id, skipping DB when None."""
-    group_id = _safe_int(chat_id)
-    if group_id is None:
-        return _DEFAULT_BULLET, _DEFAULT_CASE
-    now = time.monotonic()
-    cached = _GROUP_UI_CACHE.get(group_id)
-    if cached is not None and now < cached[1]:
-        return cached[0]
-    doc = await GROUP_UI_COLL.find_one({"_id": group_id})
-    settings = (_DEFAULT_BULLET, _DEFAULT_CASE)
-    if doc is not None:
-        raw_bullet = doc.get("bl", "➤")
-        bullet = "" if raw_bullet in (None, "None", "") else f"{raw_bullet} "
-        case_style = doc.get("cs") or _DEFAULT_CASE
-        settings = (bullet, str(case_style))
-    _GROUP_UI_CACHE[group_id] = (settings, now + _GROUP_UI_CACHE_TTL_SECONDS)
-    return settings
-
-
-async def get_ui_text(case: str) -> dict[str, str]:
-    """Return UI field labels by key (see `_UI_LABELS`), in UPPER or Title case."""
-    if case == "UPPER":
-        return {key: label.upper() for key, label in _UI_LABELS.items()}
-    return dict(_UI_LABELS)
 
 
 def _bot_username() -> str:
@@ -441,3 +406,96 @@ def _bot_or_anilist_url(bot_username: str, start_param: str, entity_id: Any, fal
     if bot_username and entity_id:
         return f"https://t.me/{bot_username}?start={start_param}_{entity_id}"
     return fallback_url
+
+
+def _linked_title_md(item: dict[str, Any]) -> str:
+    """Markdown `[Title](bot deep link)` for an anime, AniList when the bot name is unknown."""
+    title = _pick_title(item.get("title")).replace("[", "(").replace("]", ")")
+    url = _bot_or_anilist_url(
+        _bot_username(), "anime", item.get("id"), f"https://anilist.co/anime/{item.get('id')}"
+    )
+    return f"[{title}]({url})" if item.get("id") else f"`{title}`"
+
+
+_CARD_BANNER_RE = re.compile(r"^https://img\.anili\.st/media/(\d+)")
+
+
+def is_adult_card_image(photo_url: str | None) -> bool:
+    """True when `photo_url` is the banner of an anime/manga card marked 18+."""
+    match = _CARD_BANNER_RE.match(str(photo_url or ""))
+    return bool(match and ADULT_MEDIA.get(match[1]))
+
+
+def card_extras_for(photo_url: str | None) -> str | None:
+    """Rich extras stored for the anime/manga card whose banner is `photo_url`."""
+    match = _CARD_BANNER_RE.match(str(photo_url or ""))
+    return CARD_EXTRAS.get(match[1]) if match else None
+
+
+def _link_cell(url: str, label: str) -> str:
+    return f'<a href="{html_escape(url, quote=True)}">{html_escape(label)}</a>'
+
+
+def store_card_extras(media_data: dict[str, Any], kind: str) -> None:
+    """Remember the External links section for this card's rich layout."""
+    media_id = media_data.get("id")
+    if not media_id:
+        return
+    if media_data.get("isAdult"):
+        ADULT_MEDIA[str(media_id)] = True
+    else:
+        ADULT_MEDIA.pop(str(media_id), None)
+    extras = _external_links_rich(media_data, kind)
+    if extras:
+        CARD_EXTRAS[str(media_id)] = extras
+    else:
+        CARD_EXTRAS.pop(str(media_id), None)
+
+
+def _external_links_rich(media_data: dict[str, Any], kind: str = "anime") -> str | None:
+    """Collapsible External links: Where to watch as link buttons, then an Other links table."""
+    streaming: list[str] = []
+    others: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    media_id, mal_id = media_data.get("id"), media_data.get("idMal")
+    if media_id:
+        anilist_url = media_data.get("siteUrl") or f"https://anilist.co/{kind}/{media_id}"
+        others.append((_link_cell(anilist_url, "AniList"), "Info"))
+    if mal_id:
+        others.append((_link_cell(f"https://myanimelist.net/{kind}/{mal_id}", "MyAnimeList"), "Info"))
+    for link in media_data.get("externalLinks") or []:
+        if not isinstance(link, dict) or link.get("isDisabled"):
+            continue
+        url = str(link.get("url") or "")
+        if not url.startswith(("http://", "https://")) or url in seen:
+            continue
+        seen.add(url)
+        site_name = str(link.get("site") or "Link")
+        if link.get("type") == "STREAMING":
+            label = site_name + (f" · {link['language']}" if link.get("language") else "")
+            streaming.append(
+                f'<tg-button type="url" url="{html_escape(url, quote=True)}">{html_escape(label)}</tg-button>'
+            )
+        else:
+            type_label = html_escape(str(link.get("type") or "").title() or "–")
+            others.append((_link_cell(url, site_name), type_label))
+    if not seen:  # only the AniList/MAL pair: not worth a section
+        return None
+
+    def _table(header: tuple[str, str], rows: list[tuple[str, str]]) -> str:
+        cells = "".join(f"<tr><td>{a}</td><td>{b}</td></tr>" for a, b in rows)
+        head = f"<tr><th>{header[0]}</th><th>{header[1]}</th></tr>"
+        return f"<table bordered striped compact>{head}{cells}</table>"
+
+    body = ""
+    if streaming:
+        # Rows of three chip-like link buttons.
+        rows = "".join(
+            '<tg-button-row align="left">' + "".join(streaming[i : i + 3]) + "</tg-button-row>"
+            for i in range(0, len(streaming), 3)
+        )
+        body += "<h4>📺 Where to watch</h4>" + rows
+    if others:
+        body += "<h4>🌐 Other links</h4>" + _table(("Site", "Type"), others)
+    count = len(streaming) + len(others)
+    return f"<details><summary><b>🔗 External links</b> · {count}</summary>{body}</details>"

@@ -2726,21 +2726,27 @@ async def _open_card_picker(
     return True
 
 
-async def _close_card_picker(cq: CallbackQuery) -> bool:
-    """Put the card's own buttons back; False if no picker is open on it."""
+async def _restore_card_picker(cq: CallbackQuery) -> bool | None:
+    """Put the card's own buttons back: True if done, False if the restore failed (the
+    picker stays, so Close can be tapped again), None if no picker is open on it."""
     key = _picker_key(cq)
     if key is None:
-        return False
+        return None
     async with _picker_lock(key):
         state = await _card_picker_state(cq)
         if not state:
-            return False
+            return None
         # Forget the picker only once the card's buttons are back, so a failed
         # restore can be retried.
         if await rich.swap_buttons(cq, raw_rows=state["rows"]) is None:
             return False
         await _forget_card_picker(key)
     return True
+
+
+async def _close_card_picker(cq: CallbackQuery) -> bool:
+    """Put the card's own buttons back; False if no picker is open or the restore failed."""
+    return await _restore_card_picker(cq) is True
 
 
 async def _forget_card_picker(key: tuple[int, int]) -> None:
@@ -2950,7 +2956,10 @@ async def _close_progress_picker(cq: CallbackQuery, done_text: str) -> None:
     A rich message is a card, never a picker of its own, so it is never deleted: if its
     own buttons can't be restored (picker state expired), only the picker is removed.
     """
-    if await _close_card_picker(cq):
+    restored = await _restore_card_picker(cq)
+    if restored is not None:
+        # Done, or the restore failed: then the picker (and its Close) stays, so the
+        # user can tap Close again rather than losing the card's buttons.
         return
     if rich.is_rich(cq.message):
         key = _picker_key(cq)

@@ -4504,12 +4504,30 @@ class TestRichMessages(unittest.TestCase):
         unspoiled = tm._trace_rich_layouts(entry, **kwargs)[0]
         self.assertNotIn(" tg-spoiler", unspoiled)
 
+    def test_close_keeps_the_picker_when_restoring_the_cards_buttons_fails(self):
+        from anibot.plugins import anilist
+
+        cq = SimpleNamespace(message=SimpleNamespace(chat=SimpleNamespace(id=-100), id=7))
+        rows = ["card rows"]
+        swap = mock.AsyncMock(side_effect=[None, ["picker rows"]])
+        with mock.patch.object(anilist, "_card_picker_state", mock.AsyncMock(return_value={"rows": rows})), \
+                mock.patch.object(anilist, "_forget_card_picker", mock.AsyncMock()) as forget, \
+                mock.patch.object(anilist.rich, "swap_buttons", swap), \
+                mock.patch.object(anilist, "edit_markup_safe", mock.AsyncMock()) as edit_markup:
+            _drive(anilist._close_progress_picker(cq, "Closed."))  # restore fails: nothing removed
+            forget.assert_not_awaited()
+            edit_markup.assert_not_awaited()
+            self.assertEqual(swap.await_count, 1)
+            _drive(anilist._close_progress_picker(cq, "Closed."))  # the retry restores the card
+        forget.assert_awaited_once()
+        swap.assert_awaited_with(cq, raw_rows=rows)
+
     def test_close_never_deletes_a_rich_card_when_picker_state_is_gone(self):
         from anibot.plugins import anilist
 
         message = SimpleNamespace(delete=mock.AsyncMock(), chat=SimpleNamespace(id=-100), id=7)
         cq = SimpleNamespace(message=message)
-        with mock.patch.object(anilist, "_close_card_picker", mock.AsyncMock(return_value=False)), \
+        with mock.patch.object(anilist, "_restore_card_picker", mock.AsyncMock(return_value=None)), \
                 mock.patch.object(anilist.rich, "is_rich", return_value=True), \
                 mock.patch.object(anilist.rich, "swap_buttons", mock.AsyncMock(return_value=None)) as swap, \
                 mock.patch.object(anilist, "edit_markup_safe", mock.AsyncMock()) as edit_markup:

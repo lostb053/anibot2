@@ -494,6 +494,87 @@ async def _execute_with_retry(
 _SECRET_HANDLERS = {"man_code_cmd": "code", "git_cmd": "git"}
 
 
+async def _register_group(message: Message) -> None:
+    """Record a group the first time a command arrives from it (logged as NEW_GROUP)."""
+    chat_id, chat_type = message.chat.id, message.chat.type
+    if chat_type not in (ChatType.SUPERGROUP, ChatType.GROUP):
+        return
+    if chat_id not in _KNOWN_GROUPS and not await GROUPS.find_one({"_id": chat_id}):
+        chat_title = getattr(message.chat, "username", None) or getattr(
+            message.chat, "title", None
+        )
+        upsert_res = await GROUPS.update_one(
+            {"_id": chat_id},
+            {"$setOnInsert": {"grp": chat_title}},
+            upsert=True,
+        )
+        if upsert_res.upserted_id is not None:
+            await clog(
+                "ANIBOT",
+                f"Bot added to a new group\n\n{chat_title}\nID: `{chat_id}`",
+                "NEW_GROUP",
+            )
+    _KNOWN_GROUPS[chat_id] = True
+
+
+async def _spam_blocked(message: Message, user_id: int) -> bool:
+    """Count this action toward the spam limit; warn, or ban and return True."""
+    if user_id in OWNER:
+        return False
+    spam_state = await _record_spam_and_check_ban(user_id)
+    if spam_state == "warn":
+        try:
+            await message.reply_text(
+                "Stop spamming bot!!!\nElse you will be blacklisted"
+            )
+        except RPCError as exc:
+            logger.debug("Failed to send spam warning: %s", exc)
+    elif spam_state == "ban":
+        try:
+            await message.reply_text(
+                "You have been exempted from using this bot "
+                "now due to spamming (10+ actions in 10s)!!!"
+                f"\nTo remove restriction plead to {html.escape(SUPPORT_CHAT)}",
+                parse_mode=ParseMode.HTML,  # keeps "__" in invite links literal
+            )
+        except RPCError as exc:
+            logger.debug("Failed to send ban notice: %s", exc)
+        return True
+    return False
+
+
+def _refresh_caches_after(raw_cmd: str, chat_id: int) -> None:
+    """Drop the guard caches a settings-changing command just made stale."""
+    if raw_cmd in ("disable", "enable"):
+        invalidate_disabled_cmds_cache(chat_id)
+    elif raw_cmd == "dbcleanup":
+        invalidate_disabled_cmds_cache(None)
+        invalidate_sfw_cache(None)
+        invalidate_spoiler_cache(None)
+        _KNOWN_GROUPS.clear()
+    elif raw_cmd in ("mute", "unmute"):
+        invalidate_ignored_user_cache(None)
+
+
+async def _command_disabled_here(message: Message, raw_cmd: str) -> bool:
+    """True when a group disabled this command (/connected and /disconnect follow /connect)."""
+    if message.chat.type == ChatType.PRIVATE:
+        return False
+    matched_cmd = matched_command(message) or raw_cmd
+    check_cmd = "connect" if matched_cmd in ("disconnect", "connected") else matched_cmd
+    return bool(check_cmd) and await is_cmd_disabled(message.chat.id, check_cmd)
+
+
+def _secret_command_name(func, raw_cmd: str) -> str:
+    """The command name to show redacted in error reports, or "" for a normal command.
+
+    /code carries an AniList authorization code: keep it out of error reports.
+    Classify by the dispatched handler too, since overlapping prefixes can
+    make the parsed command name differ from the one the filter matched.
+    """
+    return _SECRET_HANDLERS.get(func.__name__) or (raw_cmd if raw_cmd in ("code", "git") else "")
+
+
 def control_user(func):
     """Enforce group registration, ban/disable gates, spam limits, and FloodWait retries."""
     @wraps(func)
@@ -501,68 +582,20 @@ def control_user(func):
         if getattr(message, "chat", None) is None:
             return
         chat_id = message.chat.id
-        chat_type = message.chat.type
-        if (
-            chat_type in (ChatType.SUPERGROUP, ChatType.GROUP)
-            and chat_id not in _KNOWN_GROUPS
-            and not await GROUPS.find_one({"_id": chat_id})
-        ):
-            chat_title = getattr(message.chat, "username", None) or getattr(
-                message.chat, "title", None
-            )
-            upsert_res = await GROUPS.update_one(
-                {"_id": chat_id},
-                {"$setOnInsert": {"grp": chat_title}},
-                upsert=True,
-            )
-            if upsert_res.upserted_id is not None:
-                await clog(
-                    "ANIBOT",
-                    f"Bot added to a new group\n\n{chat_title}\nID: `{chat_id}`",
-                    "NEW_GROUP",
-                )
-        if chat_type in (ChatType.SUPERGROUP, ChatType.GROUP):
-            _KNOWN_GROUPS[chat_id] = True
+        await _register_group(message)
         user_id = extract_user_id(message)
         if await is_user_ignored(user_id):
             return
         msg_text = message.text or message.caption or ""
         raw_cmd = _extract_raw_cmd(msg_text)
-        matched_cmd = matched_command(message) or raw_cmd
-        check_cmd = "connect" if matched_cmd in ("disconnect", "connected") else matched_cmd
-        if (
-            check_cmd
-            and chat_type != ChatType.PRIVATE
-            and await is_cmd_disabled(chat_id, check_cmd)
-        ):
+        if await _command_disabled_here(message, raw_cmd):
             return
-        if user_id not in OWNER:
-            spam_state = await _record_spam_and_check_ban(user_id)
-            if spam_state == "warn":
-                try:
-                    await message.reply_text(
-                        "Stop spamming bot!!!\nElse you will be blacklisted"
-                    )
-                except RPCError as exc:
-                    logger.debug("Failed to send spam warning: %s", exc)
-            elif spam_state == "ban":
-                try:
-                    await message.reply_text(
-                        "You have been exempted from using this bot "
-                        "now due to spamming (10+ actions in 10s)!!!"
-                        f"\nTo remove restriction plead to {html.escape(SUPPORT_CHAT)}",
-                        parse_mode=ParseMode.HTML,  # keeps "__" in invite links literal
-                    )
-                except RPCError as exc:
-                    logger.debug("Failed to send ban notice: %s", exc)
-                return
+        if await _spam_blocked(message, user_id):
+            return
         reply_msg = (
             message.reply_to_message if func.__name__ == "reverse_search_cmd" else None
         )
-        # /code carries an AniList authorization code: keep it out of error reports.
-        # Classify by the dispatched handler too, since overlapping prefixes can
-        # make the parsed command name differ from the one the filter matched.
-        secret_name = _SECRET_HANDLERS.get(func.__name__) or (raw_cmd if raw_cmd in ("code", "git") else "")
+        secret_name = _secret_command_name(func, raw_cmd)
         secret_cmd = bool(secret_name)
         await _execute_with_retry(
             lambda: func(client, message),
@@ -571,14 +604,7 @@ def control_user(func):
             msg=None if secret_cmd else message,
             replied=reply_msg,
         )
-        if raw_cmd in ("disable", "enable"):
-            invalidate_disabled_cmds_cache(chat_id)
-        elif raw_cmd == "dbcleanup":
-            invalidate_disabled_cmds_cache(None)
-            invalidate_sfw_cache(None)
-            _KNOWN_GROUPS.clear()
-        elif raw_cmd in ("mute", "unmute"):
-            invalidate_ignored_user_cache(None)
+        _refresh_caches_after(raw_cmd, chat_id)
 
     return wrapper
 

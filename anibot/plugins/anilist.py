@@ -1411,7 +1411,7 @@ async def score_btn_cb(client: Client, cq: CallbackQuery):
     if not info:
         await cq.answer("Failed to update the score.", show_alert=True)
         return
-    if await _close_card_picker(cq):
+    if await _redraw_saved_card(cq, media_type, media_id, user_id) or await _close_card_picker(cq):
         await cq.answer(_format_score_result(info).replace("**", "").replace("`", ""), show_alert=True)
         return
     await edit_text_safe(cq, _format_score_result(info))
@@ -2836,6 +2836,42 @@ async def _step_card_progress(
     return True
 
 
+async def _fetch_card_by_id(
+    media_type: str, media_id: int, auth_user_id: int, search_card: bool
+) -> tuple[str, str] | None:
+    """(banner, caption) of one anime/manga card fetched fresh by ID, or None."""
+    if media_type == "ANIME" and not search_card:
+        result = await get_anime({"id": media_id}, auth=True, user=auth_user_id)
+        return (result[0], result[1]) if len(result) > 1 else None
+    fetch = get_anilist if media_type == "ANIME" else get_manga
+    result = await fetch("", 1, auth=True, user=auth_user_id, media_id=media_id)
+    return (result[0], result[1][0]) if len(result) > 1 else None
+
+
+async def _redraw_saved_card(
+    cq: CallbackQuery, media_type: str, media_id: int, display_user_id: int
+) -> bool:
+    """After Save in an in-card picker: refetch the card once, so its User Data line shows
+    the new value, and redraw it with its own buttons back. False if it can't."""
+    state = await _card_picker_state(cq)
+    markup = rich.raw_rows_to_markup(state["rows"]) if state else None
+    if markup is None or media_type not in ("ANIME", "MANGA"):
+        return False
+    # A card opened from search results has a compact title line (and `page_` buttons).
+    search_card = any(
+        (button.callback_data or "").startswith("page_")
+        for row in markup.inline_keyboard
+        for button in row
+    )
+    auth_user_id = await _resolve_auth_user(display_user_id, cq.from_user.id)
+    card = await _fetch_card_by_id(media_type, media_id, auth_user_id, search_card)
+    if card is None:
+        return False
+    # Redrawing clears the picker state too (see `_edit_media_safe`).
+    await _edit_media_safe(cq, card[0], card[1], reply_markup=markup)
+    return True
+
+
 async def _close_progress_picker(cq: CallbackQuery, done_text: str) -> None:
     """Close the picker: swap a card's own buttons back, else delete the picker message
     (or, for an inline message, replace its text with `done_text`).
@@ -2875,7 +2911,8 @@ async def progress_btn_cb(client: Client, cq: CallbackQuery):
             await cq.answer("Failed to update progress.", show_alert=True)
             return
         saved = f"Saved: {progress_info['progress']}"
-        await _close_progress_picker(cq, saved)
+        if not await _redraw_saved_card(cq, media_type, int(media_id_str), int(user_str)):
+            await _close_progress_picker(cq, saved)
         await cq.answer(saved)
         return
 

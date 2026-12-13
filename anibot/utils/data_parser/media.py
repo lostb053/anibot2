@@ -322,15 +322,21 @@ async def get_anilist(
     page: int | str,
     auth: bool = False,
     user: int | None = None,
+    *,
+    media_id: int | None = None,
 ):
     """Fetch paginated anime search results using a cached query key."""
-    search_term = await _resolve_cached_query(ANIME_DB, qdb, "anime")
-    if not search_term:
-        return list(_NOT_FOUND)
+    if media_id is not None:  # one title by ID (a card redrawn after a list change)
+        variables: dict[str, Any] = {"id": int(media_id), "page": 1}
+    else:
+        search_term = await _resolve_cached_query(ANIME_DB, qdb, "anime")
+        if not search_term:
+            return list(_NOT_FOUND)
+        variables = {"search": search_term, "page": max(1, int(page))}
 
     response = await _query_anilist(
         PAGE_QUERY,
-        {"search": search_term, "page": max(1, int(page))},
+        variables,
         auth=auth,
         user=user,
     )
@@ -353,15 +359,21 @@ async def get_manga(
     page: int | str,
     auth: bool = False,
     user: int | None = None,
+    *,
+    media_id: int | None = None,
 ):
     """Fetch paginated manga search results with sanitized description and user list metadata."""
-    search_term = await _resolve_cached_query(MANGA_DB, qdb, "manga")
-    if not search_term:
-        return list(_NOT_FOUND)
+    if media_id is not None:  # one title by ID (a card redrawn after a list change)
+        variables: dict[str, Any] = {"id": int(media_id), "page": 1}
+    else:
+        search_term = await _resolve_cached_query(MANGA_DB, qdb, "manga")
+        if not search_term:
+            return list(_NOT_FOUND)
+        variables = {"search": search_term, "page": max(1, int(page))}
 
     response = await _query_anilist(
         MANGA_QUERY,
-        {"search": search_term, "page": max(1, int(page))},
+        variables,
         auth=auth,
         user=user,
     )

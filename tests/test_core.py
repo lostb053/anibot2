@@ -4518,6 +4518,43 @@ class TestRichMessages(unittest.TestCase):
         _core.remember_adult_media(777001, False)
         self.assertFalse(_core.is_adult_card_image("https://img.anili.st/media/777001"))
 
+    def test_raw_rows_round_trip_back_to_a_keyboard(self):
+        from pyrogram.enums import ButtonStyle
+        from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+
+        markup = InlineKeyboardMarkup([
+            [InlineKeyboardButton("Fav", callback_data="fav_1", style=ButtonStyle.PRIMARY),
+             InlineKeyboardButton("Site", url="https://anilist.co/anime/1")],
+            [InlineKeyboardButton("Next", callback_data="page_ANIME_k_2_True_5")],
+        ])
+        back = self.rich.raw_rows_to_markup(self.rich.markup_to_raw_rows(markup))
+        rows = [[(b.text, b.callback_data, b.url) for b in row] for row in back.inline_keyboard]
+        self.assertEqual(rows, [[("Fav", "fav_1", None), ("Site", None, "https://anilist.co/anime/1")],
+                                [("Next", "page_ANIME_k_2_True_5", None)]])
+        self.assertEqual(back.inline_keyboard[0][0].style, ButtonStyle.PRIMARY)
+
+    def test_save_in_a_picker_refetches_once_and_keeps_the_cards_buttons(self):
+        from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+
+        from anibot.plugins import anilist
+
+        rows = self.rich.markup_to_raw_rows(
+            InlineKeyboardMarkup([[InlineKeyboardButton("Next", callback_data="page_MANGA_k_2_True_5")]])
+        )
+        cq = SimpleNamespace(from_user=SimpleNamespace(id=5))
+        manga = mock.AsyncMock(return_value=("https://img.anili.st/media/9", ["fresh caption", False], []))
+        with mock.patch.object(anilist, "_card_picker_state", mock.AsyncMock(return_value={"rows": rows})), \
+                mock.patch.object(anilist, "_resolve_auth_user", mock.AsyncMock(return_value=5)), \
+                mock.patch.object(anilist, "get_manga", manga), \
+                mock.patch.object(anilist, "_edit_media_safe", mock.AsyncMock()) as edit:
+            self.assertTrue(_drive(anilist._redraw_saved_card(cq, "MANGA", 9, 5)))
+        manga.assert_awaited_once_with("", 1, auth=True, user=5, media_id=9)
+        args, kwargs = edit.await_args
+        self.assertEqual(args[1:], ("https://img.anili.st/media/9", "fresh caption"))
+        self.assertEqual(kwargs["reply_markup"].inline_keyboard[0][0].callback_data, "page_MANGA_k_2_True_5")
+        with mock.patch.object(anilist, "_card_picker_state", mock.AsyncMock(return_value=None)):
+            self.assertFalse(_drive(anilist._redraw_saved_card(cq, "MANGA", 9, 5)))
+
     def test_md_to_html_converts_bot_markdown_and_escapes_the_rest(self):
         html_out = self.rich.md_to_html("**Bold** __it__ `a<b` [x & y](https://e.com/?a=1&b=2) <tag>")
         self.assertEqual(

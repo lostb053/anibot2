@@ -184,14 +184,14 @@ query ($id: Int) {
 """
 
 PAGE_QUERY = """
-query ($search: String, $page: Int) {
+query ($id: Int, $search: String, $page: Int) {
     Page (perPage: 1, page: $page) {
         pageInfo {
             total
             hasNextPage
             lastPage
         }
-        media (search: $search, type: ANIME) {
+        media (id: $id, search: $search, type: ANIME) {
             id
             idMal
             title {
@@ -246,14 +246,14 @@ query ($search: String, $page: Int) {
 """
 
 MANGA_QUERY = """
-query ($search: String, $page: Int) {
+query ($id: Int, $search: String, $page: Int) {
     Page (perPage: 1, page: $page) {
         pageInfo {
             total
             hasNextPage
             lastPage
         }
-        media (search: $search, type: MANGA) {
+        media (id: $id, search: $search, type: MANGA) {
             id
             title {
                 romaji

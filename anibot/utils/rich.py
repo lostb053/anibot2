@@ -477,7 +477,25 @@ _TAG = re.compile(r"<[^>]+>")
 _KV_LINE = re.compile(
     r"^(?:[^\w<\s]{1,3}\s*)?<b>(?P<key>[^<]{1,40}?)(?::\s*</b>|\s*</b>\s*:)\s*(?P<val>.*)$"
 )
-_LINK_LINE = re.compile(r"^(?:[^\w<]{0,4}\s*)?(?:<a\s[^>]*>.*?</a>\s*)+$")
+_LINK_LEAD = re.compile(r"[^\w<]{0,4}\s*")
+_ONE_LINK = re.compile(r"<a\s[^>]*>[^<]*(?:<(?!/a>)[^<]*)*</a>\s*")
+
+
+def _is_link_line(line: str) -> bool:
+    """True for a line made only of links, after an optional short bullet.
+
+    Matched one link at a time: a single regex with a repeated group of links can
+    backtrack exponentially on a long line that almost matches.
+    """
+    pos = _LINK_LEAD.match(line).end()
+    if pos == len(line):
+        return False
+    while pos < len(line):
+        match = _ONE_LINK.match(line, pos)
+        if match is None:
+            return False
+        pos = match.end()
+    return True
 
 
 async def caption_to_html(caption: str, parse_mode: ParseMode | None = None) -> str:
@@ -529,7 +547,7 @@ def _classify_line(line: str) -> tuple[str, Any]:
     listed = _LIST_LINE.match(line)
     if listed:
         return "list", listed["item"]
-    if _LINK_LINE.match(line):
+    if _is_link_line(line):
         return "link", line
     return "text", line
 

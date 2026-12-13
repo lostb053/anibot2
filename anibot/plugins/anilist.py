@@ -441,9 +441,6 @@ async def _edit_media_safe(
     resolved_photo = _sanitize_photo_url(photo_url)
     if rich.is_rich(callback_query.message):
         key = _picker_key(callback_query)
-        if key is not None and _CARD_PICKERS.pop(key, None) is not None:
-            # A full redraw brings the card's own buttons back.
-            await cache_set(_picker_cache_key(key), None)
         layouts = await rich.card_layouts(
             resolved_photo if _has_photo(photo_url) else None,
             caption,
@@ -451,14 +448,20 @@ async def _edit_media_safe(
             fallback_photo=failed_pic if _has_photo(photo_url) else None,
             **await _card_extras_kwargs(callback_query, photo_url, with_extras=with_extras),
         )
-        await rich.edit_rich(
-            callback_query,
-            layouts,
-            caption[:4096],
-            reply_markup=markup,
-            fallback_parse_mode=parse_mode,
-            disable_preview=True,
-        )
+        # Under the card's picker lock, so a picker swap that read the old card can't
+        # write it back over this redraw (e.g. over the 18+ notice).
+        async with _picker_lock(key) if key is not None else contextlib.nullcontext():
+            if key is not None and _CARD_PICKERS.pop(key, None) is not None:
+                # A full redraw brings the card's own buttons back.
+                await cache_set(_picker_cache_key(key), None)
+            await rich.edit_rich(
+                callback_query,
+                layouts,
+                caption[:4096],
+                reply_markup=markup,
+                fallback_parse_mode=parse_mode,
+                disable_preview=True,
+            )
         if track_cache:
             _track_pic_url(resolved_photo)
         return
@@ -2949,8 +2952,10 @@ async def _close_progress_picker(cq: CallbackQuery, done_text: str) -> None:
     if await _close_card_picker(cq):
         return
     if rich.is_rich(cq.message):
-        if await rich.swap_buttons(cq) is None:
-            await edit_markup_safe(cq, None)
+        key = _picker_key(cq)
+        async with _picker_lock(key) if key is not None else contextlib.nullcontext():
+            if await rich.swap_buttons(cq) is None:
+                await edit_markup_safe(cq, None)
         return
     if cq.message:
         with contextlib.suppress(RPCError):

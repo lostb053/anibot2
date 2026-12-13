@@ -505,8 +505,14 @@ async function renderMedia(view, id) {
     .filter(Boolean).join(" · ");
   page.append(h("div", { class: "hero" },
     m.isAdult
-      ? h("button", { type: "button", class: "cover nsfw", "aria-label": "Show 18+ images",
-          onclick: (e) => { e.currentTarget.classList.remove("nsfw"); e.currentTarget.removeAttribute("aria-label"); banner.classList.remove("nsfw"); } },
+      ? h("button", { type: "button", class: "cover nsfw", "aria-label": "Show 18+ images", "aria-pressed": "false",
+          onclick: (e) => {
+            // A show/hide toggle for the cover and banner.
+            const shown = !e.currentTarget.classList.toggle("nsfw");
+            banner.classList.toggle("nsfw", !shown);
+            e.currentTarget.setAttribute("aria-pressed", String(shown));
+            e.currentTarget.setAttribute("aria-label", shown ? "Hide 18+ images" : "Show 18+ images");
+          } },
           h("img", { src: m.coverImage && m.coverImage.large, alt: "" }))
       : h("div", { class: "cover" }, h("img", { src: m.coverImage && m.coverImage.large, alt: "" })),
     h("div", { class: "grow" }, h("div", { class: "title" }, title(m.title)),

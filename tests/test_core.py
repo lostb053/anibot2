@@ -4507,7 +4507,7 @@ class TestRichMessages(unittest.TestCase):
     def test_close_never_deletes_a_rich_card_when_picker_state_is_gone(self):
         from anibot.plugins import anilist
 
-        message = SimpleNamespace(delete=mock.AsyncMock())
+        message = SimpleNamespace(delete=mock.AsyncMock(), chat=SimpleNamespace(id=-100), id=7)
         cq = SimpleNamespace(message=message)
         with mock.patch.object(anilist, "_close_card_picker", mock.AsyncMock(return_value=False)), \
                 mock.patch.object(anilist.rich, "is_rich", return_value=True), \

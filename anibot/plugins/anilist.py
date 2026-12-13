@@ -451,9 +451,6 @@ async def _edit_media_safe(
         # Under the card's picker lock, so a picker swap that read the old card can't
         # write it back over this redraw (e.g. over the 18+ notice).
         async with _picker_lock(key) if key is not None else contextlib.nullcontext():
-            if key is not None and _CARD_PICKERS.pop(key, None) is not None:
-                # A full redraw brings the card's own buttons back.
-                await cache_set(_picker_cache_key(key), None)
             await rich.edit_rich(
                 callback_query,
                 layouts,
@@ -462,6 +459,10 @@ async def _edit_media_safe(
                 fallback_parse_mode=parse_mode,
                 disable_preview=True,
             )
+            if key is not None:
+                # The redraw brought the card's own buttons back: forget any picker,
+                # in memory and in the cache (it may be there only, after a restart).
+                await _forget_card_picker(key)
         if track_cache:
             _track_pic_url(resolved_photo)
         return

@@ -2835,21 +2835,24 @@ async def _step_card_progress(
     return True
 
 
+async def _close_progress_picker(cq: CallbackQuery, done_text: str) -> None:
+    """Close the picker: swap a card's own buttons back, else delete the picker message
+    (or, for an inline message, replace its text with `done_text`)."""
+    if await _close_card_picker(cq):
+        return
+    if cq.message:
+        with contextlib.suppress(RPCError):
+            await cq.message.delete()
+    else:
+        await edit_text_safe(cq, done_text)
+
+
 @on_button(r"^prog(apply|close)?_(.*)")
 async def progress_btn_cb(client: Client, cq: CallbackQuery):
     """Adjust pending progress locally, apply a single AniList mutation, or close."""
     data = (cq.data or "")
     if data.startswith("progclose_"):
-        if await _close_card_picker(cq):
-            await cq.answer()
-            return
-        if cq.message:
-            try:
-                await cq.message.delete()
-            except RPCError:
-                pass
-        else:
-            await edit_text_safe(cq, "Closed.")
+        await _close_progress_picker(cq, "Closed.")
         await cq.answer()
         return
 
@@ -2862,17 +2865,9 @@ async def progress_btn_cb(client: Client, cq: CallbackQuery):
         if not progress_info:
             await cq.answer("Failed to update progress.", show_alert=True)
             return
-        if await _close_card_picker(cq):
-            await cq.answer(f"Saved: {progress_info['progress']}")
-            return
-        if cq.message:
-            try:
-                await cq.message.delete()
-            except RPCError:
-                pass
-        else:
-            await edit_text_safe(cq, f"Saved: {progress_info['progress']}")
-        await cq.answer(f"Saved: {progress_info['progress']}")
+        saved = f"Saved: {progress_info['progress']}"
+        await _close_progress_picker(cq, saved)
+        await cq.answer(saved)
         return
 
     _, media_type, media_id_str, new_prog_str, user_str = data.split("_")
@@ -3313,6 +3308,26 @@ def _featured_sfw_titles(char_item: dict) -> list[str]:
     return [title for title in titles if title][:3]
 
 
+def _inline_progress_rows(item: dict, media_type: str) -> list[tuple[str, str]]:
+    """Duration and next episode (or episode count) for anime; chapters and volumes for manga."""
+    if media_type != "ANIME":
+        return [
+            ("Chapters", rich.esc(item.get("chapters") or "?")),
+            ("Volumes", rich.esc(item.get("volumes") or "?")),
+        ]
+    rows = []
+    if item.get("duration"):
+        rows.append(("Duration", rich.esc(f"{item['duration']} min/ep")))
+    next_air = item.get("nextAiringEpisode")
+    if next_air and next_air.get("timeUntilAiring") is not None:
+        countdown = format_countdown(next_air["timeUntilAiring"]) or "Airing now"
+        ep_no = next_air.get("episode", "?")
+        rows.append(("Next episode", rich.esc(f"{ep_no}{ordinal_suffix(ep_no)} in {countdown}")))
+    elif item.get("episodes"):
+        rows.append(("Episodes", rich.esc(item["episodes"])))
+    return rows
+
+
 def _media_inline_article(item: dict, media_type: str, bot_handle: str) -> InlineQueryResultArticle:
     """Build one inline result card for an anime or manga search hit."""
     media_id = item.get("id")
@@ -3342,19 +3357,7 @@ def _media_inline_article(item: dict, media_type: str, bot_handle: str) -> Inlin
     if media_type == "ANIME" and item.get("idMal"):
         rows.append(("MAL ID", rich.code(item["idMal"])))
     rows += [("Type", rich.esc(fmt)), ("Score", rich.esc(score)), ("Status", rich.esc(status))]
-    if media_type == "ANIME":
-        if item.get("duration"):
-            rows.append(("Duration", rich.esc(f"{item['duration']} min/ep")))
-        next_air = item.get("nextAiringEpisode")
-        if next_air and next_air.get("timeUntilAiring") is not None:
-            countdown = format_countdown(next_air["timeUntilAiring"]) or "Airing now"
-            ep_no = next_air.get("episode", "?")
-            rows.append(("Next episode", rich.esc(f"{ep_no}{ordinal_suffix(ep_no)} in {countdown}")))
-        elif item.get("episodes"):
-            rows.append(("Episodes", rich.esc(item["episodes"])))
-    else:
-        rows.append(("Chapters", rich.esc(item.get("chapters") or "?")))
-        rows.append(("Volumes", rich.esc(item.get("volumes") or "?")))
+    rows += _inline_progress_rows(item, media_type)
     if genres:
         rows.append(("Genres", rich.esc(genres)))
     rich_html = _inline_rich_card(
@@ -3478,6 +3481,21 @@ def _staff_credits_and_roles(person: dict) -> tuple[list[str], list[str]]:
     return credit_lines, voiced
 
 
+def _staff_inline_fields(
+    person: dict, occupations: list[str], credit_lines: list[str], voiced: list[str]
+) -> list[tuple[str, str]]:
+    """The (label, plain value) rows an inline staff card shows, in order."""
+    candidates = (
+        ("Occupations", ", ".join(occupations[:4])),
+        ("Age", person.get("age")),
+        ("Gender", person.get("gender")),
+        ("Hometown", person.get("homeTown")),
+        ("Credits", ", ".join(credit_lines[:3])),
+        ("Roles", ", ".join(voiced[:4])),
+    )
+    return [(label, str(value)) for label, value in candidates if value]
+
+
 def _staff_inline_article(person: dict) -> InlineQueryResultArticle:
     """Build one inline result card for a staff / voice actor search hit."""
     staff_id = person.get("id")
@@ -3489,36 +3507,17 @@ def _staff_inline_article(person: dict) -> InlineQueryResultArticle:
     bio = _clean_inline_text(person.get("description"), max_length=320)
     credit_lines, voiced = _staff_credits_and_roles(person)
 
+    fields = _staff_inline_fields(person, occupations, credit_lines, voiced)
     lines = [_inline_heading(image_url, full_name)]
     if native_name:
         lines.append(f"<code>{html.escape(native_name)}</code>")
     lines.append(f"<b>ID:</b> <code>{staff_id}</code>")
-    if occupations:
-        lines.append(f"<b>Occupations:</b> <code>{html.escape(', '.join(occupations[:4]))}</code>")
-    if person.get("age"):
-        lines.append(f"<b>Age:</b> <code>{person['age']}</code>")
-    for label, field in (("Gender", "gender"), ("Hometown", "homeTown")):
-        if person.get(field):
-            lines.append(f"<b>{label}:</b> <code>{html.escape(str(person[field]))}</code>")
-    if credit_lines:
-        lines.append(f"<b>Credits:</b> <code>{html.escape(', '.join(credit_lines[:3]))}</code>")
-    if voiced:
-        lines.append(f"<b>Roles:</b> <code>{html.escape(', '.join(voiced[:4]))}</code>")
+    lines += [f"<b>{label}:</b> <code>{html.escape(value)}</code>" for label, value in fields]
     if bio:
         lines.append(f"\n<i>{bio}</i>")
 
     staff_rows = [("ID", rich.code(staff_id))]
-    if occupations:
-        staff_rows.append(("Occupations", rich.esc(", ".join(occupations[:4]))))
-    if person.get("age"):
-        staff_rows.append(("Age", rich.esc(person["age"])))
-    for label, field in (("Gender", "gender"), ("Hometown", "homeTown")):
-        if person.get(field):
-            staff_rows.append((label, rich.esc(person[field])))
-    if credit_lines:
-        staff_rows.append(("Credits", rich.esc(", ".join(credit_lines[:3]))))
-    if voiced:
-        staff_rows.append(("Roles", rich.esc(", ".join(voiced[:4]))))
+    staff_rows += [(label, rich.esc(value)) for label, value in fields]
     rich_html = _inline_rich_card(
         image_url, rich.esc(full_name), [rich.esc(native_name) if native_name else None],
         staff_rows, bio, "About",
@@ -3638,37 +3637,8 @@ async def inline_cmd(client: Client, inline_query: InlineQuery):
 
     mode, search_arg = _parse_inline_query(inline_query.query or "")
     is_personal = mode == "flex"
-    cache_time = 0 if is_personal else 15
-
     try:
-        if mode == "empty":
-            articles = _inline_usage_articles()
-            cache_time = 5
-        elif mode in ("anime", "manga", "character", "staff", "user") and not search_arg:
-            example_map = {
-                "anime": "anime Frieren",
-                "manga": "manga Berserk",
-                "character": "character Nezuko",
-                "staff": "staff Kenjiro Tsuda",
-                "user": "user Lostb053",
-            }
-            articles = _inline_notice_article(
-                f"usage_{mode}",
-                f"Type a query after '{mode}'",
-                f"Example: {example_map[mode]}",
-                f"Usage: <code>{html.escape(example_map[mode])}</code>",
-            )
-            cache_time = 5
-        elif mode == "anime":
-            articles = await _inline_search_media(search_arg, "ANIME")
-        elif mode == "manga":
-            articles = await _inline_search_media(search_arg, "MANGA")
-        elif mode == "character":
-            articles = await _inline_search_character(search_arg)
-        elif mode == "staff":
-            articles = await _inline_search_staff(search_arg)
-        else:
-            articles = await _inline_user_card(mode, search_arg, caller_id)
+        articles, cache_time = await _inline_articles(mode, search_arg, caller_id)
     except (TimeoutError, aiohttp.ClientError, ValueError, KeyError, TypeError):
         articles = _inline_notice_article(
             "inline_error",
@@ -3677,7 +3647,45 @@ async def inline_cmd(client: Client, inline_query: InlineQuery):
             "AniList API is temporarily unreachable. Please retry in a moment.",
         )
         cache_time = 2
+    await _answer_inline(inline_query, articles, cache_time, is_personal)
 
+
+_INLINE_EXAMPLES = {
+    "anime": "anime Frieren",
+    "manga": "manga Berserk",
+    "character": "character Nezuko",
+    "staff": "staff Kenjiro Tsuda",
+    "user": "user Lostb053",
+}
+
+
+async def _inline_articles(mode: str, search_arg: str, caller_id: int) -> tuple[list, int]:
+    """Inline results for a parsed query, and how long Telegram may cache them."""
+    if mode == "empty":
+        return _inline_usage_articles(), 5
+    if mode in _INLINE_EXAMPLES and not search_arg:
+        example = _INLINE_EXAMPLES[mode]
+        return _inline_notice_article(
+            f"usage_{mode}",
+            f"Type a query after '{mode}'",
+            f"Example: {example}",
+            f"Usage: <code>{html.escape(example)}</code>",
+        ), 5
+    if mode in ("anime", "manga"):
+        articles = await _inline_search_media(search_arg, mode.upper())
+    elif mode == "character":
+        articles = await _inline_search_character(search_arg)
+    elif mode == "staff":
+        articles = await _inline_search_staff(search_arg)
+    else:
+        articles = await _inline_user_card(mode, search_arg, caller_id)
+    return articles, 0 if mode == "flex" else 15
+
+
+async def _answer_inline(
+    inline_query: InlineQuery, articles: list, cache_time: int, is_personal: bool
+) -> None:
+    """Answer with the rich results, or with their plain versions if Telegram refuses them."""
     try:
         await inline_query.answer(
             results=articles,

@@ -21,6 +21,7 @@ from ._core import (
     _query_anilist,
     _resolve_cached_query,
     _translate_if_configured,
+    remember_adult_media,
     store_card_extras,
 )
 from .queries import (
@@ -105,6 +106,8 @@ async def get_additional_info(
     if sfw and is_media and entity_data.get("isAdult") is not False:
         return None
     media_pic = f"https://img.anili.st/media/{entity_id}"
+    if is_media and "isAdult" in entity_data:
+        remember_adult_media(entity_id, entity_data["isAdult"])
 
     if section == "desc":
         cleaned_desc, _ = _clean_description(entity_data.get("description"))

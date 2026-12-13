@@ -2838,14 +2838,17 @@ class TestFavouritesCoverage(unittest.TestCase):
 
         page_info = {"hasNextPage": True, "lastPage": 12}
         markup = anilist._staff_buttons(
-            "abcdef", "info", 5, page_info, "https://anilist.co/staff/1", CHANNEL_ID, fav=(9999999, True)
+            "abcdef", "info", 3, page_info, "https://anilist.co/staff/1", CHANNEL_ID, fav=(9999999, True)
         )
         # Tabs, then Favs/More Info, then the page row at the bottom.
         fav_btn = markup.inline_keyboard[1][0]
         self.assertEqual(fav_btn.text, "Remove from Favs")
-        self.assertEqual(fav_btn.callback_data, f"fav_STAFF_9999999_abcdef_5_{CHANNEL_ID}")
+        self.assertEqual(fav_btn.callback_data, f"fav_STAFF_9999999_abcdef_3_{CHANNEL_ID}")
         self.assertEqual([b.text for b in markup.inline_keyboard[-1]], ["«", "Prev", "Next", "»"])
-        self.assertEqual(markup.inline_keyboard[-1][-1].callback_data, f"stf_info_abcdef_12_{CHANNEL_ID}")
+        # /staff fetches at most 5 pages, so » stops there; page 5 has no Next.
+        self.assertEqual(markup.inline_keyboard[-1][-1].callback_data, f"stf_info_abcdef_5_{CHANNEL_ID}")
+        last = anilist._staff_buttons("abcdef", "info", 5, page_info, None, CHANNEL_ID)
+        self.assertEqual([b.text for b in last.inline_keyboard[-1]], ["«", "Prev"])
         no_fav = anilist._staff_buttons("abcdef", "info", 1, {"hasNextPage": False}, None, CHANNEL_ID)
         self.assertFalse(any("fav_" in (b.callback_data or "") for r in no_fav.inline_keyboard for b in r))
 
@@ -4476,11 +4479,44 @@ class TestRichMessages(unittest.TestCase):
 
         entry = {"anilist": {"id": 1, "title": {"romaji": "X"}, "isAdult": True}, "video": "https://e.com/v.mp4"}
         kwargs = {"is_nsfw_blocked": False, "page_idx": 0, "total_results": 1, "frame_idx": 0, "total_frames": 1, "has_frame": True}
-        with_clip = tm._trace_rich_layouts(entry, **kwargs)[0]
+        with_clip = tm._trace_rich_layouts(entry, spoiler=True, **kwargs)[0]
         self.assertIn('<video src="https://e.com/v.mp4" tg-spoiler>', with_clip)
         self.assertRegex(with_clip, r'<img src="tg://photo\?id=[^"]+"/>')
-        unspoiled = tm._trace_rich_layouts(entry, spoil_adult=False, **kwargs)[0]
+        unspoiled = tm._trace_rich_layouts(entry, **kwargs)[0]
         self.assertNotIn(" tg-spoiler", unspoiled)
+
+    def test_close_never_deletes_a_rich_card_when_picker_state_is_gone(self):
+        from anibot.plugins import anilist
+
+        message = SimpleNamespace(delete=mock.AsyncMock())
+        cq = SimpleNamespace(message=message)
+        with mock.patch.object(anilist, "_close_card_picker", mock.AsyncMock(return_value=False)), \
+                mock.patch.object(anilist.rich, "is_rich", return_value=True), \
+                mock.patch.object(anilist.rich, "swap_buttons", mock.AsyncMock(return_value=None)) as swap, \
+                mock.patch.object(anilist, "edit_markup_safe", mock.AsyncMock()) as edit_markup:
+            _drive(anilist._close_progress_picker(cq, "Closed."))
+        message.delete.assert_not_awaited()
+        swap.assert_awaited_once_with(cq)
+        edit_markup.assert_awaited_once_with(cq, None)
+
+    def test_reverse_looks_up_adult_flag_by_id_when_trace_omits_it(self):
+        from anibot.plugins import tracemoepy as tm
+
+        lookup = mock.AsyncMock(return_value="True")
+        with mock.patch.object(tm, "check_if_adult", lookup):
+            self.assertTrue(_drive(tm._match_is_adult(21, None)))
+            self.assertFalse(_drive(tm._match_is_adult(21, False)))
+            self.assertFalse(_drive(tm._match_is_adult(None, None)))
+        lookup.assert_awaited_once_with(21)
+
+    def test_airing_and_section_banners_remember_adult_media(self):
+        from anibot.utils.data_parser import _core
+
+        _core.remember_adult_media(777001, True)
+        self.addCleanup(_core.ADULT_MEDIA.pop, "777001", None)
+        self.assertTrue(_core.is_adult_card_image("https://img.anili.st/media/777001"))
+        _core.remember_adult_media(777001, False)
+        self.assertFalse(_core.is_adult_card_image("https://img.anili.st/media/777001"))
 
     def test_md_to_html_converts_bot_markdown_and_escapes_the_rest(self):
         html_out = self.rich.md_to_html("**Bold** __it__ `a<b` [x & y](https://e.com/?a=1&b=2) <tag>")

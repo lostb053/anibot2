@@ -113,21 +113,36 @@ def _extract_entry_details(entry: dict) -> tuple[str, int | None, str | None, bo
     return caption, anilist_id, entry.get("video"), inline_adult
 
 
+async def _match_is_adult(anilist_id: int | None, inline_adult: bool | None) -> bool:
+    """Whether the matched anime is 18+: trace.moe's flag, else an AniList lookup by ID.
+
+    A failed lookup counts as 18+ (fail closed).
+    """
+    if inline_adult is not None:
+        return inline_adult is True
+    if anilist_id is None:
+        return False
+    try:
+        return await check_if_adult(int(anilist_id)) == "True"
+    except Exception as exc:
+        logger.warning("Failed 18+ check for anime %s, failing closed: %s", anilist_id, exc)
+        return True
+
+
 async def _is_blocked_nsfw(
     chat_id: int, anilist_id: int | None, inline_adult: bool | None
 ) -> bool:
     """Return True if the chat enforces SFW mode and the matched anime is 18+."""
     if not await is_sfw_chat(chat_id):
         return False
-    if inline_adult is not None:
-        return inline_adult
-    if anilist_id is None:
-        return False
-    try:
-        return await check_if_adult(int(anilist_id)) == "True"
-    except Exception as exc:
-        logger.warning("Failed SFW check for anime %s, failing closed: %s", anilist_id, exc)
-        return True
+    return await _match_is_adult(anilist_id, inline_adult)
+
+
+async def _match_spoiler(
+    update: Message | CallbackQuery, anilist_id: int | None, inline_adult: bool | None
+) -> bool:
+    """Spoiler this match's clip: it is 18+ and the chat keeps "Spoiler NSFW" on."""
+    return await nsfw_spoiler(update, await _match_is_adult(anilist_id, inline_adult))
 
 
 def _build_trace_buttons(
@@ -279,7 +294,7 @@ def _trace_rich_layouts(
     frame_idx: int,
     total_frames: int,
     has_frame: bool,
-    spoil_adult: bool = True,
+    spoiler: bool = False,
 ) -> list[str]:
     """Rich HTML for one match: with the preview clip first, then without it as a fallback."""
     if is_nsfw_blocked:
@@ -291,11 +306,8 @@ def _trace_rich_layouts(
 
     anilist_info = entry.get("anilist")
     anilist_id: int | None = None
-    # An 18+ match (allowed in this chat) keeps its clip behind a spoiler, unless the
-    # chat turned "Spoiler NSFW" off. The searched frame is the user's own and never is.
-    spoiler = (
-        spoil_adult and isinstance(anilist_info, dict) and anilist_info.get("isAdult") is True
-    )
+    # `spoiler` (an 18+ match, "Spoiler NSFW" on) blurs the clip. The searched frame is
+    # the user's own and never is.
     if isinstance(anilist_info, dict):
         anilist_id = anilist_info.get("id")
         titles = anilist_info.get("title") or {}
@@ -372,10 +384,10 @@ async def _send_trace_rich(
     total_frames: int,
     frame_ids: list | None,
     markup,
+    spoil: bool = False,
 ) -> bool:
     """Send the first match as a rich message; False if Telegram refused every layout."""
     media = None if is_nsfw_blocked else _frame_media(frame_ids, 0)
-    spoil = await nsfw_spoiler(message, True)
     layouts = _trace_rich_layouts(
         entry,
         is_nsfw_blocked=is_nsfw_blocked,
@@ -384,7 +396,7 @@ async def _send_trace_rich(
         frame_idx=0,
         total_frames=total_frames,
         has_frame=media is not None,
-        spoil_adult=spoil,
+        spoiler=spoil,
     )
     sent = await rich.try_reply_rich(message, layouts, reply_markup=markup, media=media)
     if sent is None and media is not None:
@@ -397,7 +409,7 @@ async def _send_trace_rich(
             frame_idx=0,
             total_frames=total_frames,
             has_frame=False,
-            spoil_adult=spoil,
+            spoiler=spoil,
         )
         sent = await rich.try_reply_rich(message, layouts, reply_markup=markup)
     return sent is not None
@@ -459,6 +471,7 @@ async def reverse_search_cmd(client: Client, message: Message):
     if len(frames_results) > 1:
         caption = f"**{_FRAME_ORDINALS[0]}**\n\n{caption}"
     is_nsfw_blocked = await _is_blocked_nsfw(chat_id, anilist_id, inline_adult)
+    spoil = not is_nsfw_blocked and await _match_spoiler(message, anilist_id, inline_adult)
 
     cache_key = rand_key()
     TRACE_MOE[cache_key] = frames_results
@@ -487,6 +500,7 @@ async def reverse_search_cmd(client: Client, message: Message):
             total_frames=len(frames_results),
             frame_ids=frame_ids,
             markup=markup,
+            spoil=spoil,
         )
         if not sent_rich:
             await _send_trace_result(
@@ -495,7 +509,7 @@ async def reverse_search_cmd(client: Client, message: Message):
                 preview_url,
                 is_nsfw_blocked,
                 markup,
-                spoiler=await nsfw_spoiler(message, inline_adult is True),
+                spoiler=spoil,
             )
     except Exception:
         await _report_trace_failure(status_msg, replied, "Failed to send result")
@@ -574,6 +588,7 @@ async def tracemoe_btn(client: Client, cq: CallbackQuery):
     caption, anilist_id, preview_url, inline_adult = _extract_entry_details(results[page_idx])
     chat_id = cq.message.chat.id if cq.message and cq.message.chat else 0
     is_nsfw_blocked = await _is_blocked_nsfw(chat_id, anilist_id, inline_adult)
+    spoil = not is_nsfw_blocked and await _match_spoiler(cq, anilist_id, inline_adult)
     caption = (
         _NSFW_NOTICE if is_nsfw_blocked else _frame_caption(caption, frame_idx, len(frames_results))
     )
@@ -598,14 +613,14 @@ async def tracemoe_btn(client: Client, cq: CallbackQuery):
             frame_idx=frame_idx,
             total_frames=len(frames_results),
             has_frame=media is not None,
-            spoil_adult=await nsfw_spoiler(cq, True),
+            spoiler=spoil,
         )
         if not await rich.try_edit_rich(cq, layouts, reply_markup=markup, media=media):
             await rich.edit_rich(cq, [], caption, reply_markup=markup)
         return await cq.answer()
 
     media_item = _trace_media_item(
-        is_nsfw_blocked, preview_url, caption, spoiler=await nsfw_spoiler(cq, inline_adult is True)
+        is_nsfw_blocked, preview_url, caption, spoiler=spoil
     )
 
     try:

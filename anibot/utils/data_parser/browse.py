@@ -23,6 +23,7 @@ from ._core import (
     _query_anilist,
     _resolve_cached_query,
     _safe_int,
+    remember_adult_media,
 )
 from .queries import AIR_QUERY, ARCHIVE_QUERY, BROWSE_QUERY, RECOMMENDATIONS_QUERY
 from .user_queries import LS_INFO_QUERY
@@ -164,6 +165,7 @@ async def get_airing(
     status = anime.get("status") or "N/A"
     country_flag = country_to_flag(anime.get("countryOfOrigin"))
     cover_img = f"https://img.anili.st/media/{media_id}"
+    remember_adult_media(media_id, anime.get("isAdult"))
     is_fav = bool(anime.get("isFavourite"))
     is_adult = bool(anime.get("isAdult"))
 

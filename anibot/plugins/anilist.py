@@ -119,6 +119,7 @@ from ..utils.data_parser import (
     update_anilist,
     update_media_progress,
 )
+from ..utils.data_parser.catalog import MAX_LIST_PAGE
 from ..utils.db import get_collection
 from ..utils.helper import (
     AUTH_USERS,
@@ -2461,11 +2462,11 @@ def _staff_buttons(
         rows.append(links_row)
     pages_row = page_nav_row(
         page,
-        bool((page_info or {}).get("hasNextPage")),
+        bool((page_info or {}).get("hasNextPage")) and page < MAX_LIST_PAGE,
         f"stf_info_{query_key}_{page - 1}_{user_id}",
         f"stf_info_{query_key}_{page + 1}_{user_id}",
         f"stf_info_{query_key}_1_{user_id}",
-        last_page_cb(page_info, lambda n: f"stf_info_{query_key}_{n}_{user_id}"),
+        last_page_cb(page_info, lambda n: f"stf_info_{query_key}_{n}_{user_id}", MAX_LIST_PAGE),
     )
     if pages_row:
         rows.append(pages_row)
@@ -2837,8 +2838,16 @@ async def _step_card_progress(
 
 async def _close_progress_picker(cq: CallbackQuery, done_text: str) -> None:
     """Close the picker: swap a card's own buttons back, else delete the picker message
-    (or, for an inline message, replace its text with `done_text`)."""
+    (or, for an inline message, replace its text with `done_text`).
+
+    A rich message is a card, never a picker of its own, so it is never deleted: if its
+    own buttons can't be restored (picker state expired), only the picker is removed.
+    """
     if await _close_card_picker(cq):
+        return
+    if rich.is_rich(cq.message):
+        if await rich.swap_buttons(cq) is None:
+            await edit_markup_safe(cq, None)
         return
     if cq.message:
         with contextlib.suppress(RPCError):

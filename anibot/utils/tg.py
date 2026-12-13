@@ -226,10 +226,15 @@ def search_last_page(has_next: bool | int) -> int | None:
     return has_next
 
 
-def last_page_cb(page_info: dict | None, make_cb) -> str | None:
-    """`make_cb(lastPage)` for the » button, or None when AniList gave no lastPage."""
+def last_page_cb(page_info: dict | None, make_cb, cap: int | None = None) -> str | None:
+    """`make_cb(lastPage)` for the » button, or None when AniList gave no lastPage.
+
+    `cap` is the furthest page the handler will fetch; » then stops there.
+    """
     last = last_page_of(page_info)
-    return make_cb(last) if last is not None else None
+    if last is None:
+        return None
+    return make_cb(min(last, cap) if cap is not None else last)
 
 
 def tab_button(label: str, active: bool, callback_data: str) -> InlineKeyboardButton:

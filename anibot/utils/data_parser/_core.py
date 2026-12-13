@@ -436,15 +436,23 @@ def _link_cell(url: str, label: str) -> str:
     return f'<a href="{html_escape(url, quote=True)}">{html_escape(label)}</a>'
 
 
-def store_card_extras(media_data: dict[str, Any], kind: str) -> None:
-    """Remember the External links section for this card's rich layout."""
-    media_id = media_data.get("id")
+def remember_adult_media(media_id: Any, is_adult: Any) -> None:
+    """Note whether the card whose banner is `img.anili.st/media/<id>` is 18+ (see
+    `is_adult_card_image`). Every parser that hands out such a banner calls this."""
     if not media_id:
         return
-    if media_data.get("isAdult"):
+    if is_adult:
         ADULT_MEDIA[str(media_id)] = True
     else:
         ADULT_MEDIA.pop(str(media_id), None)
+
+
+def store_card_extras(media_data: dict[str, Any], kind: str) -> None:
+    """Remember the External links section (and 18+ flag) for this card's rich layout."""
+    media_id = media_data.get("id")
+    if not media_id:
+        return
+    remember_adult_media(media_id, media_data.get("isAdult"))
     extras = _external_links_rich(media_data, kind)
     if extras:
         CARD_EXTRAS[str(media_id)] = extras

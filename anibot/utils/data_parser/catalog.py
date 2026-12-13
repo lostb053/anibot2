@@ -41,6 +41,9 @@ from .catalog_queries import (
 )
 from .queries import WATCH_LINKS_QUERY
 
+# Studios, studio anime, /top and /staff page through at most this many pages.
+MAX_LIST_PAGE = 5
+
 # Shown on character, staff and studio cards the requester has favourited.
 FAV_LINE = "❤️ In your favourites"
 
@@ -53,7 +56,7 @@ async def get_studios(
     auth: bool = False,
 ):
     """Search AniList studios with pagination and optional favourite toggle button."""
-    page_num = max(1, min(5, int(page)))
+    page_num = max(1, min(MAX_LIST_PAGE, int(page)))
     search_term = await _resolve_cached_query(STUDIO_DB, query, "studio")
     if not search_term:
         return ["Not Found"]
@@ -101,7 +104,7 @@ async def get_studios(
             ]
         )
 
-    has_next = has_next_value(page_data.get("pageInfo"))
+    has_next = has_next_value(page_data.get("pageInfo")) and page_num < MAX_LIST_PAGE
     nav_row = page_nav_row(
         page_num,
         has_next,
@@ -111,6 +114,7 @@ async def get_studios(
         last_page_cb(
             page_data.get("pageInfo"),
             lambda n: f"pgstudio_{n}_{query}_{auth}_{target_user}",
+            MAX_LIST_PAGE,
         ),
     )
     if nav_row:
@@ -130,7 +134,7 @@ async def get_studio_animes(
 ):
     """Fetch paginated anime list produced by a specific AniList studio."""
     studio_id = int(studio_id_arg)
-    page_num = max(1, min(5, int(page)))
+    page_num = max(1, min(MAX_LIST_PAGE, int(page)))
     response = await _query_anilist(
         STUDIO_ANI_QUERY,
         {"id": studio_id, "page": page_num},
@@ -152,7 +156,7 @@ async def get_studio_animes(
         lines.append(f"⚬ {_linked_title_md(node)}{year_suffix}")
 
     target_user = display_user if display_user else user
-    has_next = bool((media_conn.get("pageInfo") or {}).get("hasNextPage"))
+    has_next = bool((media_conn.get("pageInfo") or {}).get("hasNextPage")) and page_num < MAX_LIST_PAGE
     button_rows: list[list[InlineKeyboardButton]] = []
     nav_row = page_nav_row(
         page_num,
@@ -163,6 +167,7 @@ async def get_studio_animes(
         last_page_cb(
             media_conn.get("pageInfo"),
             lambda n: f"stuani_{n}_{studio_id}_{studio_page}_{query}_{auth}_{target_user}",
+            MAX_LIST_PAGE,
         ),
     )
     if nav_row:
@@ -277,7 +282,7 @@ async def get_top_animes(
         success, where `is_nsfw` marks an 18+ genre/tag and `markup` holds the page
         buttons (None when there is only one page).
     """
-    page_num = max(1, min(5, _safe_int(page, 1) or 1))
+    page_num = max(1, min(MAX_LIST_PAGE, _safe_int(page, 1) or 1))
     genre_or_tag = (genre_or_tag_arg or "None").strip()
     effective_sfw = bool(sfw) or await is_sfw_chat(cid)
     is_nsfw = False
@@ -329,14 +334,14 @@ async def get_top_animes(
         f"{header}" + "\n".join(title_lines) + f"\n\nTotal available animes: `{total_count}`"
     )
 
-    has_next = bool(page_info.get("hasNextPage"))
+    has_next = bool(page_info.get("hasNextPage")) and page_num < MAX_LIST_PAGE
     nav_row = page_nav_row(
         page_num,
         has_next,
         f"topanimu_{genre_or_tag}_{page_num - 1}_{user}",
         f"topanimu_{genre_or_tag}_{page_num + 1}_{user}",
         f"topanimu_{genre_or_tag}_1_{user}",
-        last_page_cb(page_info, lambda n: f"topanimu_{genre_or_tag}_{n}_{user}"),
+        last_page_cb(page_info, lambda n: f"topanimu_{genre_or_tag}_{n}_{user}", MAX_LIST_PAGE),
     )
     markup = InlineKeyboardMarkup([nav_row]) if nav_row else None
     return [message_text, is_nsfw], markup
@@ -499,7 +504,7 @@ async def get_staff(
 
     With `auth`, the request runs as `user` so `is_fav` reflects their favourites.
     """
-    page_num = max(1, min(5, _safe_int(page, 1) or 1))
+    page_num = max(1, min(MAX_LIST_PAGE, _safe_int(page, 1) or 1))
     variables: dict[str, Any] = {"page": page_num}
     query_str = str(query).strip()
     if query_str.isdigit():

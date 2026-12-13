@@ -85,6 +85,8 @@
   .tabs button .i { display: block; font-size: 20px; line-height: 24px; }
   .tabs button.on { color: var(--accent); }
   .banner { height: 140px; background: var(--bg2) center/cover; margin: -12px -14px 0; }
+  .banner.nsfw { filter: blur(18px); }
+  .mini.nsfw img { filter: blur(14px); }
   .hero { display: flex; gap: 14px; margin-top: -48px; align-items: flex-end; }
   .hero .cover { width: 108px; flex: none; box-shadow: 0 6px 20px rgba(0,0,0,.35); }
   .title { font-size: 19px; font-weight: 700; line-height: 1.25; }
@@ -322,8 +324,9 @@ function progressCap(m, current) {
   const label = (p) => total ? `${p} / ${total}` : aired != null ? `${p} / ? (${aired} aired)` : String(p);
   return { total, aired, limit, label };
 }
-function miniCard(img, name, sub, onclick) {
-  return h("button", { class: "mini", onclick }, h("img", { src: img, loading: "lazy", alt: "" }),
+function miniCard(img, name, sub, onclick, adult) {
+  // 18+ covers stay blurred like the grid's; the card still opens the title on tap.
+  return h("button", { class: adult ? "mini nsfw" : "mini", onclick }, h("img", { src: img, loading: "lazy", alt: "" }),
     h("div", { class: "t" }, name), sub && h("div", { class: "s" }, sub));
 }
 
@@ -494,12 +497,13 @@ async function renderMedia(view, id) {
   catch (err) { if (nav === state.nav) view.replaceChildren(errorBox(err, () => render())); return; }
   if (nav !== state.nav) return;
   const page = h("div", { class: "page" });
-  page.append(h("div", { class: "banner", style: m.bannerImage ? `background-image:url("${encodeURI(m.bannerImage)}")` : null }));
+  const banner = h("div", { class: m.isAdult ? "banner nsfw" : "banner", style: m.bannerImage ? `background-image:url("${encodeURI(m.bannerImage)}")` : null });
+  page.append(banner);
   const meta = [pretty(m.format), m.episodes && m.episodes + " eps", m.chapters && m.chapters + " ch",
     pretty(m.status), m.season && m.seasonYear ? pretty(m.season) + " " + m.seasonYear : m.startDate && m.startDate.year]
     .filter(Boolean).join(" · ");
   page.append(h("div", { class: "hero" },
-    h("div", { class: m.isAdult ? "cover nsfw" : "cover", onclick: (e) => e.currentTarget.classList.remove("nsfw") }, h("img", { src: m.coverImage && m.coverImage.large, alt: "" })),
+    h("div", { class: m.isAdult ? "cover nsfw" : "cover", onclick: (e) => { e.currentTarget.classList.remove("nsfw"); banner.classList.remove("nsfw"); } }, h("img", { src: m.coverImage && m.coverImage.large, alt: "" })),
     h("div", { class: "grow" }, h("div", { class: "title" }, title(m.title)),
       m.title.native && h("div", { class: "hint" }, m.title.native),
       h("div", { class: "hint", style: "margin-top:4px" }, meta))));
@@ -542,11 +546,11 @@ async function renderMedia(view, id) {
   const rels = ((m.relations || {}).edges || []).filter((e) => e.node && ["ANIME", "MANGA"].includes(e.node.type));
   if (rels.length) {
     page.append(h("div", { class: "h2" }, "Related"), h("div", { class: "scroll-x" }, rels.map((e) =>
-      miniCard(e.node.coverImage && e.node.coverImage.large, title(e.node.title), pretty(e.relationType), () => openMedia(e.node.id)))));
+      miniCard(e.node.coverImage && e.node.coverImage.large, title(e.node.title), pretty(e.relationType), () => openMedia(e.node.id), e.node.isAdult))));
   }
   if ((m.recommendations || []).length) {
     page.append(h("div", { class: "h2" }, "If you liked this"), h("div", { class: "scroll-x" }, m.recommendations.map((r) =>
-      miniCard(r.coverImage && r.coverImage.large, title(r.title), pretty(r.type), () => openMedia(r.id)))));
+      miniCard(r.coverImage && r.coverImage.large, title(r.title), pretty(r.type), () => openMedia(r.id), r.isAdult))));
   }
   if (m.trailer && m.trailer.site === "youtube") {
     page.append(h("button", { class: "btn ghost", style: "width:100%;margin-top:18px", onclick: () => openLink("https://www.youtube.com/watch?v=" + encodeURIComponent(m.trailer.id)) }, "▶ Watch trailer"));

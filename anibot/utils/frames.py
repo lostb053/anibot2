@@ -83,8 +83,7 @@ async def extract_frames(
         replied, file_name=os.path.join(DOWN_PATH, f"{rand_key()}_{replied.id}")
     )
     if not downloaded or not os.path.exists(downloaded):
-        with suppress(RPCError):
-            await status_msg.edit_text("Failed to download media.")
+        await _show_failure(status_msg, "Failed to download media.")
         return []
 
     frames: list[str] = []
@@ -103,9 +102,18 @@ async def extract_frames(
     finally:
         _remove_file(downloaded)
     if not frames:
-        with suppress(RPCError):
-            await status_msg.edit_text("Failed to extract image frames from media.")
+        await _show_failure(status_msg, "Failed to extract image frames from media.")
     return frames
+
+
+async def _show_failure(status_msg, text: str) -> None:
+    """Put `text` on the status message, or delete it if Telegram refuses the edit,
+    so a stale "Searching..." never stays behind."""
+    try:
+        await status_msg.edit_text(text)
+    except RPCError:
+        with suppress(RPCError):
+            await status_msg.delete()
 
 
 def _remove_file(path: str) -> None:

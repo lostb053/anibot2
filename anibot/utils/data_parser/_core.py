@@ -46,9 +46,9 @@ _FILLER_SHOWS_CACHE: dict[str, Any] = {
     "fetcher": None,
 }
 
-_SCHEDULE_CACHE: dict[int, tuple[str, float, Any]] = {}  # keyed by UTC date ordinal
-# Rich-message table for the same day, built alongside each `_SCHEDULE_CACHE` text.
-_SCHEDULE_RICH: dict[int, str] = {}
+# (text, expiry, fetcher, rich table) keyed by UTC date ordinal. Only successful
+# fetches are cached; the rich table sits in the same entry so the two always match.
+_SCHEDULE_CACHE: dict[int, tuple[str, float, Any, str | None]] = {}
 # Rich-only extras for anime/manga cards (the External links section), by AniList media id.
 CARD_EXTRAS: BoundedDict = BoundedDict(maxsize=500)
 # AniList media ids whose card shows 18+ material, so its picture is sent as a spoiler.
@@ -63,7 +63,6 @@ def clear_reference_caches() -> None:
     _TAG_CACHE.update(raw=None, sfw=[], nsfw=[], nsfw_lower=set(), expires_at=0.0)
     _FILLER_SHOWS_CACHE.update(index={}, expires_at=0.0, fetcher=None)
     _SCHEDULE_CACHE.clear()
-    _SCHEDULE_RICH.clear()
     CARD_EXTRAS.clear()
     ADULT_MEDIA.clear()
 

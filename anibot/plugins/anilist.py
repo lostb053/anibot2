@@ -136,6 +136,7 @@ from ..utils.helper import (
     create_oauth_state,
     extract_user_id,
     format_countdown,
+    get_auth_btns,
     get_btns,
     get_current_season,
     get_progress_buttons,
@@ -1844,7 +1845,7 @@ async def list_update_anilist_btn(
         rows.append(
             [InlineKeyboardButton("Delete", callback_data=f"dlt_0_{tail}")]
         )
-    if rich.is_rich(cq.message):
+    if rich.is_rich(cq.message) and rich.RICH_BUTTONS:
         rows.append([InlineKeyboardButton("Close", callback_data=f"progclose_{tail.rsplit('_', 1)[-1]}")])
         picker = _with_header("Pick a list status", InlineKeyboardMarkup(rows))
         if not await _open_card_picker(cq, picker):
@@ -2005,6 +2006,14 @@ def _info_request_error(cq: CallbackQuery, action: str, category: str) -> str | 
     return None
 
 
+def _trim_outside_spoiler(text: str, limit: int) -> str:
+    """`text[:limit]`, cut before a `||spoiler||` the limit would split open."""
+    cut = text[:limit]
+    if cut.count("||") % 2:
+        cut = cut[: cut.rfind("||")]
+    return cut
+
+
 def _fit_info_text(
     result_text: str, category: str, media_id: str, action: str, *, rich_card: bool = False
 ) -> tuple[str, list[list[InlineKeyboardButton]]]:
@@ -2017,7 +2026,7 @@ def _fit_info_text(
     if rich_card:
         result_text = re.sub(r"~!(.*?)!~", r"||\1||", result_text, flags=re.DOTALL)
         if len(result_text) > 3500:
-            result_text = result_text[:3400] + "..."
+            result_text = _trim_outside_spoiler(result_text, 3400) + "..."
             buttons.append(
                 [
                     InlineKeyboardButton(
@@ -2656,6 +2665,16 @@ def _with_header(label: str, markup: InlineKeyboardMarkup) -> InlineKeyboardMark
     return InlineKeyboardMarkup([header, *markup.inline_keyboard])
 
 
+_PICKER_LOCKS: BoundedDict = BoundedDict(maxsize=500)
+
+
+def _picker_lock(key: tuple[int, int]) -> asyncio.Lock:
+    lock = _PICKER_LOCKS.get(key)
+    if lock is None:
+        lock = _PICKER_LOCKS[key] = asyncio.Lock()
+    return lock
+
+
 def _picker_cache_key(key: tuple[int, int]) -> str:
     return f"cardpicker:{key[0]}:{key[1]}"
 
@@ -2685,30 +2704,44 @@ async def _open_card_picker(
     key = _picker_key(cq)
     if key is None or not rich.is_rich(cq.message):
         return False
-    state = await _card_picker_state(cq)
-    old_rows = await rich.swap_buttons(cq, markup)
-    if old_rows is None:
-        return False
-    if state is None:  # keep the card's own buttons from the first open
-        state = _CARD_PICKERS[key] = {"rows": old_rows}
-    if info is not None:
-        state["info"] = info
-    await cache_set(
-        _picker_cache_key(key),
-        {"rows": rich.rows_to_bytes(state["rows"]), "info": state.get("info")},
-    )
+    # One open at a time per card, so a second picker never saves the first one's
+    # buttons as the card's own.
+    async with _picker_lock(key):
+        state = await _card_picker_state(cq)
+        old_rows = await rich.swap_buttons(cq, markup)
+        if old_rows is None:
+            return False
+        if state is None:  # keep the card's own buttons from the first open
+            state = _CARD_PICKERS[key] = {"rows": old_rows}
+        if info is not None:
+            state["info"] = info
+        await cache_set(
+            _picker_cache_key(key),
+            {"rows": rich.rows_to_bytes(state["rows"]), "info": state.get("info")},
+        )
     return True
 
 
 async def _close_card_picker(cq: CallbackQuery) -> bool:
     """Put the card's own buttons back; False if no picker is open on it."""
     key = _picker_key(cq)
-    state = await _card_picker_state(cq)
-    if key is None or not state:
+    if key is None:
         return False
+    async with _picker_lock(key):
+        state = await _card_picker_state(cq)
+        if not state:
+            return False
+        # Forget the picker only once the card's buttons are back, so a failed
+        # restore can be retried.
+        if await rich.swap_buttons(cq, raw_rows=state["rows"]) is None:
+            return False
+        await _forget_card_picker(key)
+    return True
+
+
+async def _forget_card_picker(key: tuple[int, int]) -> None:
     _CARD_PICKERS.pop(key, None)
     await cache_set(_picker_cache_key(key), None)
-    return await rich.swap_buttons(cq, raw_rows=state["rows"]) is not None
 
 
 def _progress_label(info: dict, pending: int) -> str:
@@ -2838,24 +2871,50 @@ async def _step_card_progress(
 
 async def _fetch_card_by_id(
     media_type: str, media_id: int, auth_user_id: int, search_card: bool
-) -> tuple[str, str] | None:
-    """(banner, caption) of one anime/manga card fetched fresh by ID, or None."""
+) -> tuple[str, str, list] | None:
+    """(banner, caption, meta) of one anime/manga card fetched fresh by ID, or None."""
     if media_type == "ANIME" and not search_card:
         result = await get_anime({"id": media_id}, auth=True, user=auth_user_id)
-        return (result[0], result[1]) if len(result) > 1 else None
+        return (result[0], result[1], result[2]) if len(result) > 2 else None
     fetch = get_anilist if media_type == "ANIME" else get_manga
     result = await fetch("", 1, auth=True, user=auth_user_id, media_id=media_id)
-    return (result[0], result[1][0]) if len(result) > 1 else None
+    return (result[0], result[1][0], result[2]) if len(result) > 2 else None
+
+
+def _card_list_key(markup: InlineKeyboardMarkup) -> tuple[str | None, int | None]:
+    """The search key and page a card's buttons carry (from its `fav_` button)."""
+    for row in markup.inline_keyboard:
+        for button in row:
+            parts = (button.callback_data or "").split("_")
+            if parts[0] == "fav" and len(parts) >= 6 and parts[-2].isdigit():
+                return "_".join(parts[3:-2]), int(parts[-2])
+    return None, None
+
+
+def _with_fresh_auth_row(
+    markup: InlineKeyboardMarkup, media_type: str, user: int, meta: list
+) -> InlineKeyboardMarkup:
+    """`markup` with its Favs/List/Progress row rebuilt from the card's fresh list entry."""
+    list_query, list_page = _card_list_key(markup)
+    fresh = get_auth_btns(media_type, user, meta, list_query=list_query, list_page=list_page)
+    rows = [
+        fresh
+        if any((b.callback_data or "").startswith("fav_") for b in row)
+        else row
+        for row in markup.inline_keyboard
+    ]
+    return InlineKeyboardMarkup(rows)
 
 
 async def _redraw_saved_card(
     cq: CallbackQuery, media_type: str, media_id: int, display_user_id: int
 ) -> bool:
-    """After Save in an in-card picker: refetch the card once, so its User Data line shows
-    the new value, and redraw it with its own buttons back. False if it can't."""
+    """After Save in an in-card picker: refetch the card once, so its User Data line and
+    list buttons show the new value, and redraw it with its own buttons back. False if
+    it can't."""
     state = await _card_picker_state(cq)
     markup = rich.raw_rows_to_markup(state["rows"]) if state else None
-    if markup is None or media_type not in ("ANIME", "MANGA"):
+    if markup is None or media_type not in ("ANIME", "MANGA") or not cq.message:
         return False
     # A card opened from search results has a compact title line (and `page_` buttons).
     search_card = any(
@@ -2867,8 +2926,16 @@ async def _redraw_saved_card(
     card = await _fetch_card_by_id(media_type, media_id, auth_user_id, search_card)
     if card is None:
         return False
+    banner, caption, meta = card
+    if str(meta[-1]) == "True" and await is_sfw_chat(cq.message.chat.id):
+        # Filter NSFW was turned on while the picker was open.
+        await _edit_media_safe(
+            cq, secrets.choice(no_pic), "This material is marked 18+ and not allowed in this group"
+        )
+        return True
+    markup = _with_fresh_auth_row(markup, media_type, display_user_id, meta)
     # Redrawing clears the picker state too (see `_edit_media_safe`).
-    await _edit_media_safe(cq, card[0], card[1], reply_markup=markup)
+    await _edit_media_safe(cq, banner, caption, reply_markup=markup)
     return True
 
 

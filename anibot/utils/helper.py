@@ -269,6 +269,8 @@ def invalidate_sfw_cache(chat_id: Any = None) -> None:
 
 
 _SPOILER_TTL_CACHE: BoundedDict = BoundedDict(maxsize=2000)
+# Bumped on every toggle or invalidation, so a slow DB read can't overwrite a newer state.
+_SPOILER_GENERATION = [0]
 
 
 async def spoiler_nsfw_chat(chat_id: Any) -> bool:
@@ -278,12 +280,13 @@ async def spoiler_nsfw_chat(chat_id: Any) -> bool:
     group_id = _chat_id_or_none(chat_id)
     if group_id is None or group_id > 0:
         return True
-    now = monotonic()
     cached = _SPOILER_TTL_CACHE.get(group_id)
-    if cached is not None and now < cached[1]:
+    if cached is not None and monotonic() < cached[1]:
         return cached[0]
+    generation = _SPOILER_GENERATION[0]
     spoiler = (await NSFW_UNSPOILED_GROUPS.find_one({"_id": group_id})) is None
-    _SPOILER_TTL_CACHE[group_id] = (spoiler, now + _GUARD_CACHE_TTL)
+    if _SPOILER_GENERATION[0] == generation:  # no toggle landed while we read
+        _SPOILER_TTL_CACHE[group_id] = (spoiler, monotonic() + _GUARD_CACHE_TTL)
     return spoiler
 
 
@@ -291,12 +294,14 @@ def remember_spoiler_state(chat_id: Any, spoiler: bool) -> None:
     """Store a group's new "Spoiler NSFW" state right after /settings changes it."""
     group_id = _chat_id_or_none(chat_id)
     if group_id is not None:
+        _SPOILER_GENERATION[0] += 1
         _SPOILER_TTL_CACHE[group_id] = (spoiler, monotonic() + _GUARD_CACHE_TTL)
 
 
 def invalidate_spoiler_cache(chat_id: Any = None) -> None:
     """Forget the cached "Spoiler NSFW" state for one chat (or all chats if None)."""
     group_id = _chat_id_or_none(chat_id)
+    _SPOILER_GENERATION[0] += 1
     if group_id is None:
         _SPOILER_TTL_CACHE.clear()
     else:

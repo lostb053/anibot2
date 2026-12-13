@@ -66,6 +66,7 @@
   .card { text-align: left; display: block; align-self: start; width: 100%; padding: 0; }
   .cover { position: relative; width: 100%; aspect-ratio: 2/3; border-radius: 10px; overflow: hidden;
     background: var(--bg2); }
+  button.cover { display: block; padding: 0; border: 0; font: inherit; color: inherit; cursor: pointer; }
   .cover img { width: 100%; height: 100%; object-fit: cover; display: block; }
   .cover.nsfw img { filter: blur(18px); transform: scale(1.15); }
   .cover.nsfw::after { content: "18+"; position: absolute; inset: 0; display: grid; place-items: center;
@@ -503,7 +504,11 @@ async function renderMedia(view, id) {
     pretty(m.status), m.season && m.seasonYear ? pretty(m.season) + " " + m.seasonYear : m.startDate && m.startDate.year]
     .filter(Boolean).join(" · ");
   page.append(h("div", { class: "hero" },
-    h("div", { class: m.isAdult ? "cover nsfw" : "cover", onclick: (e) => { e.currentTarget.classList.remove("nsfw"); banner.classList.remove("nsfw"); } }, h("img", { src: m.coverImage && m.coverImage.large, alt: "" })),
+    m.isAdult
+      ? h("button", { type: "button", class: "cover nsfw", "aria-label": "Show 18+ images",
+          onclick: (e) => { e.currentTarget.classList.remove("nsfw"); e.currentTarget.removeAttribute("aria-label"); banner.classList.remove("nsfw"); } },
+          h("img", { src: m.coverImage && m.coverImage.large, alt: "" }))
+      : h("div", { class: "cover" }, h("img", { src: m.coverImage && m.coverImage.large, alt: "" })),
     h("div", { class: "grow" }, h("div", { class: "title" }, title(m.title)),
       m.title.native && h("div", { class: "hint" }, m.title.native),
       h("div", { class: "hint", style: "margin-top:4px" }, meta))));

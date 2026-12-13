@@ -278,9 +278,7 @@ async def sauce_cmd(client: Client, message: Message):
     try:
         frame_paths = await extract_frames(client, message, status_msg, replied)
         if not frame_paths:
-            with suppress(RPCError):
-                await status_msg.delete()
-            return
+            return  # the status message now says what failed
         matched_paths: list[str] = []
         for frame_path in _pick_sauce_frames(frame_paths):
             last_payload = await _query_saucenao(frame_path)

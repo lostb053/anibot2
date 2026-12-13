@@ -15,7 +15,6 @@ from ._core import (
     _LOG,
     _SCHEDULE_CACHE,
     _SCHEDULE_CACHE_TTL_SECONDS,
-    _SCHEDULE_RICH,
     _bot_username,
     _extract_error_message,
     _fetch_text,
@@ -109,10 +108,7 @@ def _schedule_rich_html(day: Any, schedules: list[Any], bot_username: str | None
 
 async def get_scheduled_rich(day_index: int = 9) -> tuple[str | None, str, int]:
     """`get_scheduled`, plus the same day as a rich-message table (None if it isn't available)."""
-    text, weekday_idx = await get_scheduled(day_index)
-    today = datetime.now(UTC).date()
-    day = today + timedelta(days=(weekday_idx - today.weekday()) % 7)
-    return _SCHEDULE_RICH.get(day.toordinal()), text, weekday_idx
+    return await _scheduled_views(day_index)
 
 
 def _fit_schedule_lines(lines: list[str], budget: int) -> list[str]:
@@ -134,6 +130,20 @@ async def get_scheduled(day_index: int = 9) -> tuple[str, int]:
     The day is the next UTC calendar day with that weekday (today included), and times are UTC.
     Jikan's public API, which this used to call, shut down on 2026-10-01.
     """
+    _, text, weekday_idx = await _scheduled_views(day_index)
+    return text, weekday_idx
+
+
+def _schedule_rich_note(error: str | None, more_pages: bool, has_lines: bool) -> str:
+    if error:
+        if not has_lines:
+            return f"Couldn't load the schedule: {error[:200]}"
+        return "AniList stopped responding, so this list may be incomplete."
+    return "first entries only, more on AniList" if more_pages else ""
+
+
+async def _scheduled_views(day_index: int) -> tuple[str | None, str, int]:
+    """(rich table, text, weekday) for one day, from one fetch (or one cache entry)."""
     today = datetime.now(UTC).date()
     weekday_idx = today.weekday() if day_index == 9 else int(day_index) % 7
     day = today + timedelta(days=(weekday_idx - today.weekday()) % 7)
@@ -142,7 +152,7 @@ async def get_scheduled(day_index: int = 9) -> tuple[str, int]:
     # Entries also record which fetch function built them, so a cache filled
     # before `_query_anilist` was swapped (e.g. patched in tests) is not reused.
     if cached is not None and cached[1] > now and cached[2] is _query_anilist:
-        return cached[0], weekday_idx
+        return (cached[3] if len(cached) > 3 else None), cached[0], weekday_idx
 
     day_start = int(datetime(day.year, day.month, day.day, tzinfo=UTC).timestamp())
     schedules, error, more_pages = await _fetch_day_schedules(day_start)
@@ -152,21 +162,15 @@ async def get_scheduled(day_index: int = 9) -> tuple[str, int]:
     lines = [
         line for line in (_schedule_line(entry, bot_username) for entry in schedules) if line
     ]
-
-    if error:
-        rich_note = "AniList stopped responding, so this list may be incomplete."
-        if not lines:
-            rich_note = f"Couldn't load the schedule: {error[:200]}"
-    elif more_pages:
-        rich_note = "first entries only, more on AniList"
-    else:
-        rich_note = ""
-    _SCHEDULE_RICH[day.toordinal()] = _schedule_rich_html(day, schedules, bot_username, rich_note)
+    rich_html = _schedule_rich_html(
+        day, schedules, bot_username, _schedule_rich_note(error, more_pages, bool(lines))
+    )
 
     if not lines:
         if error:
-            return f"{heading}Couldn't load the schedule: {html.escape(error[:200])}\n", weekday_idx
-        return f"{heading}No episodes scheduled.\n", weekday_idx
+            text = f"{heading}Couldn't load the schedule: {html.escape(error[:200])}\n"
+            return rich_html, text, weekday_idx
+        return rich_html, f"{heading}No episodes scheduled.\n", weekday_idx
 
     kept = _fit_schedule_lines(lines, 3900 - len(heading))
     if error:
@@ -179,14 +183,13 @@ async def get_scheduled(day_index: int = 9) -> tuple[str, int]:
         # by one entry per day for as long as the bot runs.
         for stale_day in [key for key in _SCHEDULE_CACHE if key < today.toordinal()]:
             del _SCHEDULE_CACHE[stale_day]
-        for stale_day in [key for key in _SCHEDULE_RICH if key < today.toordinal()]:
-            del _SCHEDULE_RICH[stale_day]
         _SCHEDULE_CACHE[day.toordinal()] = (
             result_text,
             now + _SCHEDULE_CACHE_TTL_SECONDS,
             _query_anilist,
+            rich_html,
         )
-    return result_text, weekday_idx
+    return rich_html, result_text, weekday_idx
 
 
 async def _get_filler_directory() -> dict[str, str]:

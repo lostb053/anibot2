@@ -119,6 +119,22 @@ def _install_pyrogram_stub() -> None:
     _install_pyrogram_filters_and_enums()
     _install_pyrogram_errors()
     _install_pyrogram_types()
+    _install_pyrogram_raw()
+
+
+def _install_pyrogram_raw() -> None:
+    """Bare `pyrogram.raw` (TL types and functions) so rich_buttons imports offline."""
+    _register("pyrogram.raw", types.ModuleType("pyrogram.raw"))
+    for sub in ("types", "functions", "functions.messages"):
+        module = _register(f"pyrogram.raw.{sub}", types.ModuleType(f"pyrogram.raw.{sub}"))
+        cache: dict = {}
+
+        def _raw_getattr(attr: str, cache=cache):
+            if attr.startswith("__"):
+                raise AttributeError(attr)
+            return cache.setdefault(attr, type(attr, (), {"__init__": lambda self, **kw: self.__dict__.update(kw)}))
+
+        module.__getattr__ = _raw_getattr
 
 
 def _install_pyrogram_client() -> None:
@@ -164,6 +180,7 @@ def _install_pyrogram_filters_and_enums() -> None:
         "ChatMemberStatus", "OWNER ADMINISTRATOR MEMBER RESTRICTED LEFT BANNED"
     )
     enums_mod.ParseMode = enum.Enum("ParseMode", "DEFAULT MARKDOWN HTML DISABLED")
+    enums_mod.ButtonStyle = enum.Enum("ButtonStyle", "DEFAULT PRIMARY SUCCESS DANGER")
     _register("pyrogram.enums.parse_mode", types.ModuleType("pyrogram.enums.parse_mode"))
     sys.modules["pyrogram.enums.parse_mode"].ParseMode = enums_mod.ParseMode
 
@@ -201,6 +218,7 @@ def _install_pyrogram_types() -> None:
             self.text = text
             self.callback_data = callback_data
             self.url = url
+            self.style = kwargs.get("style")
 
     class InlineKeyboardMarkup:
         def __init__(self, inline_keyboard):
@@ -3349,7 +3367,7 @@ class TestBotPlugin(unittest.TestCase):
             )
         self.assertTrue(handled)
         fetch.assert_awaited_once_with("101", "ANI", "char")
-        self.client.send_photo.assert_awaited_once_with(555, info[0])
+        self.client.send_photo.assert_awaited_once_with(555, info[0], has_spoiler=False)
         self.client.send_message.assert_awaited_once_with(555, "• `Frieren` (MAIN)")
 
     @async_test
@@ -4449,6 +4467,7 @@ class TestUserSessionChoice(unittest.TestCase):
                 self.assertEqual(client is None, not expected)
 
 
+@unittest.skipUnless(_REAL_PYROGRAM, "needs kurigram's HTML parser and TL objects")
 class TestRichMessages(unittest.TestCase):
     """Rich message layouts (Bot API 10.1+) and their plain-text fallback."""
 
@@ -4539,21 +4558,59 @@ class TestRichMessages(unittest.TestCase):
         from anibot.plugins import anilist
 
         rows = self.rich.markup_to_raw_rows(
-            InlineKeyboardMarkup([[InlineKeyboardButton("Next", callback_data="page_MANGA_k_2_True_5")]])
+            InlineKeyboardMarkup([
+                [InlineKeyboardButton("Add to Favs", callback_data="fav_MANGA_9_k_2_5"),
+                 InlineKeyboardButton("Add to List", callback_data="lsadd_MANGA_9_k_2_5")],
+                [InlineKeyboardButton("Next", callback_data="page_MANGA_k_2_True_5")],
+            ])
         )
-        cq = SimpleNamespace(from_user=SimpleNamespace(id=5))
-        manga = mock.AsyncMock(return_value=("https://img.anili.st/media/9", ["fresh caption", False], []))
+        cq = SimpleNamespace(from_user=SimpleNamespace(id=5), message=SimpleNamespace(chat=SimpleNamespace(id=-100)))
+        meta = [9, True, 77, False, "False"]
+        manga = mock.AsyncMock(return_value=("https://img.anili.st/media/9", ["fresh caption", False], meta))
         with mock.patch.object(anilist, "_card_picker_state", mock.AsyncMock(return_value={"rows": rows})), \
                 mock.patch.object(anilist, "_resolve_auth_user", mock.AsyncMock(return_value=5)), \
+                mock.patch.object(anilist, "is_sfw_chat", mock.AsyncMock(return_value=False)), \
                 mock.patch.object(anilist, "get_manga", manga), \
                 mock.patch.object(anilist, "_edit_media_safe", mock.AsyncMock()) as edit:
             self.assertTrue(_drive(anilist._redraw_saved_card(cq, "MANGA", 9, 5)))
         manga.assert_awaited_once_with("", 1, auth=True, user=5, media_id=9)
         args, kwargs = edit.await_args
         self.assertEqual(args[1:], ("https://img.anili.st/media/9", "fresh caption"))
-        self.assertEqual(kwargs["reply_markup"].inline_keyboard[0][0].callback_data, "page_MANGA_k_2_True_5")
+        keyboard = kwargs["reply_markup"].inline_keyboard
+        # The list row follows the fresh entry (now listed: Update and Score), keeping key and page.
+        self.assertEqual(
+            [(b.text, b.callback_data) for b in keyboard[0]],
+            [("Add to Favs", "fav_MANGA_9_k_2_5"), ("Update in List", "lsupdt_MANGA_9_77_k_2_5"),
+             ("Progress", "progmenu_MANGA_9_5"), ("Score", "scoremenu_MANGA_9_5")],
+        )
+        self.assertEqual(keyboard[1][0].callback_data, "page_MANGA_k_2_True_5")
         with mock.patch.object(anilist, "_card_picker_state", mock.AsyncMock(return_value=None)):
             self.assertFalse(_drive(anilist._redraw_saved_card(cq, "MANGA", 9, 5)))
+
+    def test_save_in_a_picker_honours_filter_nsfw(self):
+        from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+
+        from anibot.plugins import anilist
+
+        rows = self.rich.markup_to_raw_rows(
+            InlineKeyboardMarkup([[InlineKeyboardButton("Add to Favs", callback_data="fav_MANGA_9_5")]])
+        )
+        cq = SimpleNamespace(from_user=SimpleNamespace(id=5), message=SimpleNamespace(chat=SimpleNamespace(id=-100)))
+        manga = mock.AsyncMock(return_value=("pic", ["adult caption", False], [9, True, 77, False, "True"]))
+        with mock.patch.object(anilist, "_card_picker_state", mock.AsyncMock(return_value={"rows": rows})), \
+                mock.patch.object(anilist, "_resolve_auth_user", mock.AsyncMock(return_value=5)), \
+                mock.patch.object(anilist, "is_sfw_chat", mock.AsyncMock(return_value=True)), \
+                mock.patch.object(anilist, "get_manga", manga), \
+                mock.patch.object(anilist, "_edit_media_safe", mock.AsyncMock()) as edit:
+            self.assertTrue(_drive(anilist._redraw_saved_card(cq, "MANGA", 9, 5)))
+        self.assertIn("18+", edit.await_args.args[2])
+        self.assertNotIn("reply_markup", edit.await_args.kwargs)
+
+    def test_rich_trim_never_splits_a_spoiler(self):
+        from anibot.plugins import anilist
+
+        text, _ = anilist._fit_info_text("A" * 3300 + "~!" + "S" * 400 + "!~", "ANI", "1", "desc", rich_card=True)
+        self.assertEqual(text, "A" * 3300 + "...")
 
     def test_md_to_html_converts_bot_markdown_and_escapes_the_rest(self):
         html_out = self.rich.md_to_html("**Bold** __it__ `a<b` [x & y](https://e.com/?a=1&b=2) <tag>")

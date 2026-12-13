@@ -323,7 +323,8 @@ async def db_cleanup(client: Client, message: Message):
             ):
                 removed_count += 1
                 removed_groups.append(str(group_doc))
-                await GROUPS.delete_one({"_id": group_id})
+                # Settings first and the registry entry last, so an interrupted
+                # cleanup still lists this group on the next run.
                 await SFW_GROUPS.delete_one({"_id": int(group_id)})
                 await NSFW_UNSPOILED_GROUPS.delete_one({"_id": int(group_id)})
                 invalidate_spoiler_cache(group_id)
@@ -334,6 +335,7 @@ async def db_cleanup(client: Client, message: Message):
                 await MAL_HEADLINES_GROUPS.delete_one({"_id": group_id})
                 await CRUNCHY_GROUPS.delete_one({"_id": group_id})
                 await TOPIC_GROUPS.delete_one({"_id": group_id})
+                await GROUPS.delete_one({"_id": group_id})
                 break
             except FloodWait as flood_err:
                 wait_seconds = getattr(flood_err, "value", 5) + 5
@@ -443,7 +445,9 @@ async def _send_info_result(
         if await _reply_rich_card(message, spoilered[:20000], pic):
             return
     if _has_pic(pic):
-        await send_photo_or_fallback(client, user_id, pic)
+        await send_photo_or_fallback(
+            client, user_id, pic, has_spoiler=await nsfw_spoiler(message, is_adult_card_image(pic))
+        )
     cleaned = raw_text.replace("~!", "").replace("!~", "").strip()
     await client.send_message(user_id, cleaned[:4096] or empty_text)
 

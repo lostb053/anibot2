@@ -236,6 +236,7 @@ query ($id: Int, $search: String, $page: Int) {
             mediaListEntry {
                 status
                 score
+                progress
                 id
             }
             siteUrl
@@ -261,6 +262,7 @@ query ($id: Int, $search: String, $page: Int) {
                 native
             }
             format
+            type
             countryOfOrigin
             source (version: 2)
             status
@@ -270,6 +272,7 @@ query ($id: Int, $search: String, $page: Int) {
             mediaListEntry {
                 status
                 score
+                progress
                 id
             }
             volumes

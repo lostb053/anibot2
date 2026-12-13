@@ -91,30 +91,41 @@ async def extract_frames(
     try:
         timestamps = frame_timestamps(await probe_duration(downloaded))
         for ts in timestamps:
-            out_jpg = os.path.join(DOWN_PATH, f"{rand_key()}.jpg")
-            await take_screen_shot(downloaded, ts, out_jpg)
-            if os.path.exists(out_jpg) and os.path.getsize(out_jpg) > 0:
-                frames.append(out_jpg)
-            elif os.path.exists(out_jpg):
-                with suppress(OSError):
-                    os.remove(out_jpg)
+            await _add_frame(frames, downloaded, ts)
         if not frames and timestamps != [0.0]:
             # e.g. a one-frame clip: seeking to its midpoint skips the only frame.
-            out_jpg = os.path.join(DOWN_PATH, f"{rand_key()}.jpg")
-            await take_screen_shot(downloaded, 0.0, out_jpg)
-            if os.path.exists(out_jpg) and os.path.getsize(out_jpg) > 0:
-                frames.append(out_jpg)
-            elif os.path.exists(out_jpg):
-                with suppress(OSError):
-                    os.remove(out_jpg)
+            await _add_frame(frames, downloaded, 0.0)
+    except BaseException:
+        # The caller never gets these paths, so it can't clean them up.
+        for path in frames:
+            _remove_file(path)
+        raise
     finally:
-        if os.path.exists(downloaded):
-            with suppress(OSError):
-                os.remove(downloaded)
+        _remove_file(downloaded)
     if not frames:
         with suppress(RPCError):
             await status_msg.edit_text("Failed to extract image frames from media.")
     return frames
+
+
+def _remove_file(path: str) -> None:
+    if os.path.exists(path):
+        with suppress(OSError):
+            os.remove(path)
+
+
+async def _add_frame(frames: list[str], video: str, ts: float) -> None:
+    """Screenshot `video` at `ts` into a new JPEG and add it to `frames` if not empty."""
+    out_jpg = os.path.join(DOWN_PATH, f"{rand_key()}.jpg")
+    try:
+        await take_screen_shot(video, ts, out_jpg)
+    except BaseException:
+        _remove_file(out_jpg)
+        raise
+    if os.path.exists(out_jpg) and os.path.getsize(out_jpg) > 0:
+        frames.append(out_jpg)
+    else:
+        _remove_file(out_jpg)
 
 
 def frame_label(frame_idx: int, total_frames: int) -> str:

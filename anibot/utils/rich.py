@@ -477,24 +477,28 @@ _TAG = re.compile(r"<[^>]+>")
 _KV_LINE = re.compile(
     r"^(?:[^\w<\s]{1,3}\s*)?<b>(?P<key>[^<]{1,40}?)(?::\s*</b>|\s*</b>\s*:)\s*(?P<val>.*)$"
 )
-_LINK_LEAD = re.compile(r"[^\w<]{0,4}\s*")
-_ONE_LINK = re.compile(r"<a\s[^>]*>[^<]*(?:<(?!/a>)[^<]*)*</a>\s*")
+_LINK_LEAD = re.compile(r"[^\w<]{0,4}")
 
 
 def _is_link_line(line: str) -> bool:
-    """True for a line made only of links, after an optional short bullet.
+    """True for a line made only of `<a ...>...</a>` links, after an optional short bullet.
 
-    Matched one link at a time: a single regex with a repeated group of links can
-    backtrack exponentially on a long line that almost matches.
+    Scanned with plain string searches: a regex with a repeated group of links can
+    backtrack badly on a long line that almost matches.
     """
     pos = _LINK_LEAD.match(line).end()
+    pos = len(line) - len(line[pos:].lstrip())
     if pos == len(line):
         return False
     while pos < len(line):
-        match = _ONE_LINK.match(line, pos)
-        if match is None:
+        if not (line.startswith("<a", pos) and line[pos + 2 : pos + 3].isspace()):
             return False
-        pos = match.end()
+        open_end = line.find(">", pos)
+        close = line.find("</a>", open_end) if open_end != -1 else -1
+        if close == -1:
+            return False
+        rest = line[close + 4 :]
+        pos = len(line) - len(rest.lstrip())
     return True
 
 

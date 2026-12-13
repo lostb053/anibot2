@@ -12,8 +12,8 @@ ANIME_TEMPLATE = """{name}
 🎬 {trailer_link}
 📖 <a href="{synopsis_url}">Synopsis</a>
 📺 <a href="https://t.me/{bot_username}?start=watchlinks_{media_id}">Where to watch</a>
-📖 <a href="{site_url}">Official Site</a>
-<a href="https://t.me/{bot_username}?start=anirec_{media_id}">Recommendations</a>
+🌐 <a href="{site_url}">Official Site</a>
+✨ <a href="https://t.me/{bot_username}?start=anirec_{media_id}">Recommendations</a>
 
 {relation_lines}"""
 
@@ -69,6 +69,7 @@ query ($id: Int, $idMal:Int, $search: String) {
             id
         }
         siteUrl
+        externalLinks { site url type language isDisabled }
     }
 }
 """
@@ -85,6 +86,7 @@ BROWSE_QUERY = """
 query ($s: MediaSeason, $y: Int, $sort: [MediaSort], $isAdult: Boolean) {
     Page {
         media (season: $s, seasonYear: $y, sort: $sort, isAdult: $isAdult) {
+            id
             title {
                 romaji
             }
@@ -100,6 +102,7 @@ query ($search: String, $page: Int) {
         pageInfo {
             total
             hasNextPage
+            lastPage
         }
         media (search: $search, type: ANIME) {
             id
@@ -181,13 +184,14 @@ query ($id: Int) {
 """
 
 PAGE_QUERY = """
-query ($search: String, $page: Int) {
+query ($id: Int, $search: String, $page: Int) {
     Page (perPage: 1, page: $page) {
         pageInfo {
             total
             hasNextPage
+            lastPage
         }
-        media (search: $search, type: ANIME) {
+        media (id: $id, search: $search, type: ANIME) {
             id
             idMal
             title {
@@ -232,22 +236,25 @@ query ($search: String, $page: Int) {
             mediaListEntry {
                 status
                 score
+                progress
                 id
             }
             siteUrl
+            externalLinks { site url type language isDisabled }
         }
     }
 }
 """
 
 MANGA_QUERY = """
-query ($search: String, $page: Int) {
+query ($id: Int, $search: String, $page: Int) {
     Page (perPage: 1, page: $page) {
         pageInfo {
             total
             hasNextPage
+            lastPage
         }
-        media (search: $search, type: MANGA) {
+        media (id: $id, search: $search, type: MANGA) {
             id
             title {
                 romaji
@@ -255,6 +262,7 @@ query ($search: String, $page: Int) {
                 native
             }
             format
+            type
             countryOfOrigin
             source (version: 2)
             status
@@ -264,11 +272,13 @@ query ($search: String, $page: Int) {
             mediaListEntry {
                 status
                 score
+                progress
                 id
             }
             volumes
             averageScore
             siteUrl
+            externalLinks { site url type language isDisabled }
             isAdult
         }
     }

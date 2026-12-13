@@ -43,7 +43,7 @@ from .. import (
     get_session,
 )
 from ..utils.db import get_collection
-from .tg import flood_wait_seconds, nav_row, page_nav_row
+from .tg import flood_wait_seconds, nav_row, page_nav_row, search_last_page
 
 logger = logging.getLogger(__name__)
 
@@ -56,6 +56,8 @@ CONNECTED_CHANNELS = get_collection("CONNECTED_CHANNELS")
 QUERY_CACHE = get_collection("QUERY_CACHE")
 OAUTH_STATES = get_collection("OAUTH_STATES")
 SFW_GROUPS = get_collection("SFW_GROUPS")
+# Groups that turned "Spoiler NSFW" off in /settings (it is on by default).
+NSFW_UNSPOILED_GROUPS = get_collection("NSFW_UNSPOILED_GROUPS")
 
 OAUTH_STATE_TTL_SECONDS = 600
 
@@ -266,11 +268,67 @@ def invalidate_sfw_cache(chat_id: Any = None) -> None:
         _SFW_TTL_CACHE.pop(group_id, None)
 
 
+_SPOILER_TTL_CACHE: BoundedDict = BoundedDict(maxsize=2000)
+# Bumped on every toggle or invalidation, so a slow DB read can't overwrite a newer state.
+_SPOILER_GENERATION = [0]
+
+
+async def spoiler_nsfw_chat(chat_id: Any) -> bool:
+    """True when 18+ media in this chat goes behind a spoiler ("Spoiler NSFW" in
+    /settings). On by default, and always on outside groups. Cached like `is_sfw_chat`.
+    """
+    group_id = _chat_id_or_none(chat_id)
+    if group_id is None or group_id > 0:
+        return True
+    cached = _SPOILER_TTL_CACHE.get(group_id)
+    if cached is not None and monotonic() < cached[1]:
+        return cached[0]
+    generation = _SPOILER_GENERATION[0]
+    spoiler = (await NSFW_UNSPOILED_GROUPS.find_one({"_id": group_id})) is None
+    if _SPOILER_GENERATION[0] == generation:  # no toggle landed while we read
+        _SPOILER_TTL_CACHE[group_id] = (spoiler, monotonic() + _GUARD_CACHE_TTL)
+    return spoiler
+
+
+def remember_spoiler_state(chat_id: Any, spoiler: bool) -> None:
+    """Store a group's new "Spoiler NSFW" state right after /settings changes it."""
+    group_id = _chat_id_or_none(chat_id)
+    if group_id is not None:
+        _SPOILER_GENERATION[0] += 1
+        _SPOILER_TTL_CACHE[group_id] = (spoiler, monotonic() + _GUARD_CACHE_TTL)
+
+
+def invalidate_spoiler_cache(chat_id: Any = None) -> None:
+    """Forget the cached "Spoiler NSFW" state for one chat (or all chats if None)."""
+    group_id = _chat_id_or_none(chat_id)
+    _SPOILER_GENERATION[0] += 1
+    if group_id is None:
+        _SPOILER_TTL_CACHE.clear()
+    else:
+        _SPOILER_TTL_CACHE.pop(group_id, None)
+
+
+def _update_chat_id(update: Any) -> int | None:
+    """Chat id of a Message or of a CallbackQuery's message (None for inline ones)."""
+    chat = getattr(update, "chat", None) or getattr(getattr(update, "message", None), "chat", None)
+    return getattr(chat, "id", None)
+
+
+async def nsfw_spoiler(update_or_chat: Any, adult: bool) -> bool:
+    """Whether 18+ media sent in reply to `update_or_chat` (a Message, CallbackQuery
+    or chat id) goes behind a spoiler: only when `adult` and the chat wants it."""
+    if not adult:
+        return False
+    chat_id = update_or_chat if isinstance(update_or_chat, int) else _update_chat_id(update_or_chat)
+    return await spoiler_nsfw_chat(chat_id)
+
+
 def clear_guard_caches() -> None:
-    """Forget every cached ban, disabled-command, 18+ filter and known-group answer."""
+    """Forget every cached ban, disabled-command, 18+ filter/spoiler and known-group answer."""
     invalidate_ignored_user_cache(None)
     invalidate_disabled_cmds_cache(None)
     invalidate_sfw_cache(None)
+    invalidate_spoiler_cache(None)
     _KNOWN_GROUPS.clear()
 
 
@@ -441,6 +499,87 @@ async def _execute_with_retry(
 _SECRET_HANDLERS = {"man_code_cmd": "code", "git_cmd": "git"}
 
 
+async def _register_group(message: Message) -> None:
+    """Record a group the first time a command arrives from it (logged as NEW_GROUP)."""
+    chat_id, chat_type = message.chat.id, message.chat.type
+    if chat_type not in (ChatType.SUPERGROUP, ChatType.GROUP):
+        return
+    if chat_id not in _KNOWN_GROUPS and not await GROUPS.find_one({"_id": chat_id}):
+        chat_title = getattr(message.chat, "username", None) or getattr(
+            message.chat, "title", None
+        )
+        upsert_res = await GROUPS.update_one(
+            {"_id": chat_id},
+            {"$setOnInsert": {"grp": chat_title}},
+            upsert=True,
+        )
+        if upsert_res.upserted_id is not None:
+            await clog(
+                "ANIBOT",
+                f"Bot added to a new group\n\n{chat_title}\nID: `{chat_id}`",
+                "NEW_GROUP",
+            )
+    _KNOWN_GROUPS[chat_id] = True
+
+
+async def _spam_blocked(message: Message, user_id: int) -> bool:
+    """Count this action toward the spam limit; warn, or ban and return True."""
+    if user_id in OWNER:
+        return False
+    spam_state = await _record_spam_and_check_ban(user_id)
+    if spam_state == "warn":
+        try:
+            await message.reply_text(
+                "Stop spamming bot!!!\nElse you will be blacklisted"
+            )
+        except RPCError as exc:
+            logger.debug("Failed to send spam warning: %s", exc)
+    elif spam_state == "ban":
+        try:
+            await message.reply_text(
+                "You have been exempted from using this bot "
+                "now due to spamming (10+ actions in 10s)!!!"
+                f"\nTo remove restriction plead to {html.escape(SUPPORT_CHAT)}",
+                parse_mode=ParseMode.HTML,  # keeps "__" in invite links literal
+            )
+        except RPCError as exc:
+            logger.debug("Failed to send ban notice: %s", exc)
+        return True
+    return False
+
+
+def _refresh_caches_after(raw_cmd: str, chat_id: int) -> None:
+    """Drop the guard caches a settings-changing command just made stale."""
+    if raw_cmd in ("disable", "enable"):
+        invalidate_disabled_cmds_cache(chat_id)
+    elif raw_cmd == "dbcleanup":
+        invalidate_disabled_cmds_cache(None)
+        invalidate_sfw_cache(None)
+        invalidate_spoiler_cache(None)
+        _KNOWN_GROUPS.clear()
+    elif raw_cmd in ("mute", "unmute"):
+        invalidate_ignored_user_cache(None)
+
+
+async def _command_disabled_here(message: Message, raw_cmd: str) -> bool:
+    """True when a group disabled this command (/connected and /disconnect follow /connect)."""
+    if message.chat.type == ChatType.PRIVATE:
+        return False
+    matched_cmd = matched_command(message) or raw_cmd
+    check_cmd = "connect" if matched_cmd in ("disconnect", "connected") else matched_cmd
+    return bool(check_cmd) and await is_cmd_disabled(message.chat.id, check_cmd)
+
+
+def _secret_command_name(func, raw_cmd: str) -> str:
+    """The command name to show redacted in error reports, or "" for a normal command.
+
+    /code carries an AniList authorization code: keep it out of error reports.
+    Classify by the dispatched handler too, since overlapping prefixes can
+    make the parsed command name differ from the one the filter matched.
+    """
+    return _SECRET_HANDLERS.get(func.__name__) or (raw_cmd if raw_cmd in ("code", "git") else "")
+
+
 def control_user(func):
     """Enforce group registration, ban/disable gates, spam limits, and FloodWait retries."""
     @wraps(func)
@@ -448,68 +587,20 @@ def control_user(func):
         if getattr(message, "chat", None) is None:
             return
         chat_id = message.chat.id
-        chat_type = message.chat.type
-        if (
-            chat_type in (ChatType.SUPERGROUP, ChatType.GROUP)
-            and chat_id not in _KNOWN_GROUPS
-            and not await GROUPS.find_one({"_id": chat_id})
-        ):
-            chat_title = getattr(message.chat, "username", None) or getattr(
-                message.chat, "title", None
-            )
-            upsert_res = await GROUPS.update_one(
-                {"_id": chat_id},
-                {"$setOnInsert": {"grp": chat_title}},
-                upsert=True,
-            )
-            if upsert_res.upserted_id is not None:
-                await clog(
-                    "ANIBOT",
-                    f"Bot added to a new group\n\n{chat_title}\nID: `{chat_id}`",
-                    "NEW_GROUP",
-                )
-        if chat_type in (ChatType.SUPERGROUP, ChatType.GROUP):
-            _KNOWN_GROUPS[chat_id] = True
+        await _register_group(message)
         user_id = extract_user_id(message)
         if await is_user_ignored(user_id):
             return
         msg_text = message.text or message.caption or ""
         raw_cmd = _extract_raw_cmd(msg_text)
-        matched_cmd = matched_command(message) or raw_cmd
-        check_cmd = "connect" if matched_cmd in ("disconnect", "connected") else matched_cmd
-        if (
-            check_cmd
-            and chat_type != ChatType.PRIVATE
-            and await is_cmd_disabled(chat_id, check_cmd)
-        ):
+        if await _command_disabled_here(message, raw_cmd):
             return
-        if user_id not in OWNER:
-            spam_state = await _record_spam_and_check_ban(user_id)
-            if spam_state == "warn":
-                try:
-                    await message.reply_text(
-                        "Stop spamming bot!!!\nElse you will be blacklisted"
-                    )
-                except RPCError as exc:
-                    logger.debug("Failed to send spam warning: %s", exc)
-            elif spam_state == "ban":
-                try:
-                    await message.reply_text(
-                        "You have been exempted from using this bot "
-                        "now due to spamming (10+ actions in 10s)!!!"
-                        f"\nTo remove restriction plead to {html.escape(SUPPORT_CHAT)}",
-                        parse_mode=ParseMode.HTML,  # keeps "__" in invite links literal
-                    )
-                except RPCError as exc:
-                    logger.debug("Failed to send ban notice: %s", exc)
-                return
+        if await _spam_blocked(message, user_id):
+            return
         reply_msg = (
             message.reply_to_message if func.__name__ == "reverse_search_cmd" else None
         )
-        # /code carries an AniList authorization code: keep it out of error reports.
-        # Classify by the dispatched handler too, since overlapping prefixes can
-        # make the parsed command name differ from the one the filter matched.
-        secret_name = _SECRET_HANDLERS.get(func.__name__) or (raw_cmd if raw_cmd in ("code", "git") else "")
+        secret_name = _secret_command_name(func, raw_cmd)
         secret_cmd = bool(secret_name)
         await _execute_with_retry(
             lambda: func(client, message),
@@ -518,14 +609,7 @@ def control_user(func):
             msg=None if secret_cmd else message,
             replied=reply_msg,
         )
-        if raw_cmd in ("disable", "enable"):
-            invalidate_disabled_cmds_cache(chat_id)
-        elif raw_cmd == "dbcleanup":
-            invalidate_disabled_cmds_cache(None)
-            invalidate_sfw_cache(None)
-            _KNOWN_GROUPS.clear()
-        elif raw_cmd in ("mute", "unmute"):
-            invalidate_ignored_user_cache(None)
+        _refresh_caches_after(raw_cmd, chat_id)
 
     return wrapper
 
@@ -1088,14 +1172,22 @@ def _relation_buttons(result: list, auth: bool, user: int) -> list:
 
 
 def _pagination_buttons(
-    media: str, query_suffix: str, list_page: int, has_next: bool, auth: bool, user: int
+    media: str, query_suffix: str, list_page: int, has_next: bool | int, auth: bool, user: int
 ) -> list:
-    """Prev/Next buttons for a paginated search result (`page_` callbacks)."""
+    """«/Prev/Next/» buttons for a paginated search result (`page_` callbacks).
+
+    `has_next` is the parser's `has_next_value`: an int carries AniList's lastPage.
+    """
+    last_page = search_last_page(has_next)
     row = page_nav_row(
         list_page,
-        has_next,
+        bool(has_next),
         _checked_cb(f"page_{media}{query_suffix}_{list_page - 1}_{auth}_{user}"),
         _checked_cb(f"page_{media}{query_suffix}_{list_page + 1}_{auth}_{user}"),
+        _checked_cb(f"page_{media}{query_suffix}_1_{auth}_{user}"),
+        _checked_cb(f"page_{media}{query_suffix}_{last_page}_{auth}_{user}")
+        if last_page is not None
+        else None,
     )
     return [row] if row else []
 
@@ -1127,9 +1219,9 @@ def get_btns(
     an 18+ card is being hidden in a filtered group; it then drops the buttons
     that would reveal the content.
 
-    Other keyboards (archive, staff, trace.moe, SauceNAO, watch order, browse...)
+    Other keyboards (archive, staff, trace.moe, SauceNAO, browse...)
     have their own builders next to their handlers; they share the row pieces
-    in `utils/tg.py` (`nav_row`, `page_nav_row`, `tab_label`) instead of being
+    in `utils/tg.py` (`nav_row`, `page_nav_row`, `tab_button`) instead of being
     folded into this function.
     """
     buttons = []
@@ -1188,7 +1280,7 @@ def get_btns(
     if list_query is not None and list_page is not None and len(result) > 1:
         buttons.extend(
             _pagination_buttons(
-                media, query_suffix, int(list_page), bool(result[1][1]), auth, user
+                media, query_suffix, int(list_page), result[1][1], auth, user
             )
         )
     return InlineKeyboardMarkup(buttons)

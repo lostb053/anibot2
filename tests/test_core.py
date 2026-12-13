@@ -42,6 +42,8 @@ os.environ.setdefault("BOT_TOKEN", "12345:dummy_token")
 os.environ.setdefault("DATABASE_URL", "mongodb://localhost:27017")
 os.environ.setdefault("LOG_CHANNEL_ID", "-1001234567890")
 os.environ.setdefault("OWNER_ID", "12345")
+# Existing tests check the plain-text replies; TestRichMessages turns rich layouts on.
+os.environ.setdefault("RICH_MESSAGES", "false")
 
 CHANNEL_ID = -1002147483647  # worst-case realistic owner token in callback_data
 MAX_CALLBACK_BYTES = 64
@@ -117,6 +119,22 @@ def _install_pyrogram_stub() -> None:
     _install_pyrogram_filters_and_enums()
     _install_pyrogram_errors()
     _install_pyrogram_types()
+    _install_pyrogram_raw()
+
+
+def _install_pyrogram_raw() -> None:
+    """Bare `pyrogram.raw` (TL types and functions) so rich_buttons imports offline."""
+    _register("pyrogram.raw", types.ModuleType("pyrogram.raw"))
+    for sub in ("types", "functions", "functions.messages"):
+        module = _register(f"pyrogram.raw.{sub}", types.ModuleType(f"pyrogram.raw.{sub}"))
+        cache: dict = {}
+
+        def _raw_getattr(attr: str, cache=cache):
+            if attr.startswith("__"):
+                raise AttributeError(attr)
+            return cache.setdefault(attr, type(attr, (), {"__init__": lambda self, **kw: self.__dict__.update(kw)}))
+
+        module.__getattr__ = _raw_getattr
 
 
 def _install_pyrogram_client() -> None:
@@ -162,6 +180,7 @@ def _install_pyrogram_filters_and_enums() -> None:
         "ChatMemberStatus", "OWNER ADMINISTRATOR MEMBER RESTRICTED LEFT BANNED"
     )
     enums_mod.ParseMode = enum.Enum("ParseMode", "DEFAULT MARKDOWN HTML DISABLED")
+    enums_mod.ButtonStyle = enum.Enum("ButtonStyle", "DEFAULT PRIMARY SUCCESS DANGER")
     _register("pyrogram.enums.parse_mode", types.ModuleType("pyrogram.enums.parse_mode"))
     sys.modules["pyrogram.enums.parse_mode"].ParseMode = enums_mod.ParseMode
 
@@ -199,6 +218,7 @@ def _install_pyrogram_types() -> None:
             self.text = text
             self.callback_data = callback_data
             self.url = url
+            self.style = kwargs.get("style")
 
     class InlineKeyboardMarkup:
         def __init__(self, inline_keyboard):
@@ -1504,7 +1524,8 @@ class TestTraceMoeFrames(unittest.TestCase):
                 group = {"_id": chat_id} if filtered else None
                 _reset_sfw_cache()
                 with mock.patch.object(tm, "TRACE_MOE", {"key": [[entry]]}), \
-                        mock.patch.object(importlib.import_module("anibot.utils.helper").SFW_GROUPS, "find_one", mock.AsyncMock(return_value=group)):
+                        mock.patch.object(importlib.import_module("anibot.utils.helper").SFW_GROUPS, "find_one", mock.AsyncMock(return_value=group)), \
+                        mock.patch.object(importlib.import_module("anibot.utils.helper").NSFW_UNSPOILED_GROUPS, "find_one", mock.AsyncMock(return_value=None)):
                     _drive(handler(None, cq))
 
                 first, retry = cq.edit_message_media.await_args_list
@@ -1560,7 +1581,7 @@ class TestTraceMoeFrames(unittest.TestCase):
             self.assertEqual(_drive(tm._search_frames(["f1", "f2", "f3"])), [[{"a": 1}]])
 
     def test_frame_timestamps_scale_with_duration(self):
-        from anibot.plugins.tracemoepy import frame_timestamps
+        from anibot.utils.frames import frame_timestamps
 
         self.assertEqual(frame_timestamps(0.0), [0.0])
         self.assertEqual(frame_timestamps(0.8), [0.4])
@@ -1812,13 +1833,15 @@ class TestResourceUse(unittest.TestCase):
         cq = SimpleNamespace(data=f"headlines_cr_{chat_id}", answer=mock.AsyncMock())
         with mock.patch.object(anilist, "_HEADLINE_FEEDS", feeds), \
                 mock.patch.object(anilist, "_require_callback_admin", mock.AsyncMock(return_value=True)), \
-                mock.patch.object(anilist, "edit_text_safe", edit):
+                mock.patch.object(anilist, "_show_settings_page", edit):
             await anilist.headlines_btn(None, cq)
             self.assertIn(chat_id, crunchy.stored)
             self.assertEqual(livechart.stored, {})
-            rows = edit.await_args.kwargs["reply_markup"].inline_keyboard
+            rows = edit.await_args.args[3].inline_keyboard
             labels = [row[0].text for row in rows]
             self.assertEqual(labels, ["LiveChart: OFF", "MyAnimeList: OFF", "Crunchyroll: ON", "Back"])
+            # The feed that is on is drawn blue.
+            self.assertEqual([row[0].style.name for row in rows[:3]], ["DEFAULT", "DEFAULT", "PRIMARY"])
             await anilist.headlines_btn(None, cq)
             self.assertEqual(crunchy.stored, {})
             for action, coll in (("lchd", livechart), ("malhd", mal)):
@@ -1832,14 +1855,29 @@ class TestResourceUse(unittest.TestCase):
         with mock.patch.object(anilist, "_SETTINGS_TOGGLE_COLLECTIONS", toggles), \
                 mock.patch.object(anilist, "_require_callback_admin", mock.AsyncMock(return_value=True)), \
                 mock.patch.object(anilist, "_build_settings_keyboard", mock.AsyncMock()), \
-                mock.patch.object(anilist, "edit_markup_safe", mock.AsyncMock()):
+                mock.patch.object(anilist, "_show_settings_page", mock.AsyncMock()):
             await anilist.nsfw_toggle_btn(None, legacy)
         self.assertIn(chat_id, crunchy.stored)
 
         with mock.patch.object(anilist, "is_sfw_chat", mock.AsyncMock(return_value=False)), \
+                mock.patch.object(anilist, "spoiler_nsfw_chat", mock.AsyncMock(return_value=True)), \
                 mock.patch.object(anilist, "AIRING_GROUPS", fake_coll()):
             keyboard = await anilist._build_settings_keyboard(chat_id)
-        callbacks = [row[0].callback_data for row in keyboard.inline_keyboard]
+        callbacks = [b.callback_data for row in keyboard.inline_keyboard for b in row]
+        # Two to a row.
+        self.assertEqual(
+            [[b.text for b in row] for row in keyboard.inline_keyboard],
+            [["Filter NSFW: OFF", "Spoiler NSFW: ON"], ["Airing notifications: OFF", "Headlines"]],
+        )
+        # With Filter NSFW on, no 18+ media is shown, so Spoiler NSFW is hidden.
+        with mock.patch.object(anilist, "is_sfw_chat", mock.AsyncMock(return_value=True)), \
+                mock.patch.object(anilist, "AIRING_GROUPS", fake_coll()):
+            keyboard = await anilist._build_settings_keyboard(chat_id)
+        self.assertEqual(
+            [[b.text for b in row] for row in keyboard.inline_keyboard],
+            [["Filter NSFW: ON", "Airing notifications: OFF"], ["Headlines"]],
+        )
+        self.assertNotIn(f"cui_call_{chat_id}", callbacks)
         self.assertNotIn(f"settogl_cr_{chat_id}", callbacks)
         self.assertIn(f"headlines_call_{chat_id}", callbacks)
 
@@ -1870,7 +1908,7 @@ class TestResourceUse(unittest.TestCase):
                 mock.patch.object(anilist, "_SETTINGS_TOGGLE_COLLECTIONS", toggles), \
                 mock.patch.object(anilist, "_require_callback_admin", mock.AsyncMock(return_value=True)), \
                 mock.patch.object(anilist, "_build_settings_keyboard", mock.AsyncMock()), \
-                mock.patch.object(anilist, "edit_markup_safe", mock.AsyncMock()):
+                mock.patch.object(anilist, "_show_settings_page", mock.AsyncMock()):
             self.assertFalse(await helper.is_sfw_chat(chat_id))
             self.assertFalse(await helper.is_sfw_chat(str(chat_id)))
             self.assertEqual(sfw.find_one.await_count, 1)
@@ -1881,6 +1919,52 @@ class TestResourceUse(unittest.TestCase):
             self.assertFalse(await helper.is_sfw_chat(chat_id))
             self.assertEqual(sfw.find_one.await_count, lookups + 1)  # only the toggle's own read
         _reset_sfw_cache()
+
+    @async_test
+    async def test_spoiler_nsfw_is_on_by_default_and_toggles_off(self):
+        from anibot.plugins import anilist
+        from anibot.utils import helper
+
+        chat_id = -100778
+        helper.invalidate_spoiler_cache(None)
+        stored = {}
+
+        async def find_one(doc):
+            return stored.get(doc["_id"])
+
+        async def insert_one(doc):
+            stored[doc["_id"]] = doc
+
+        async def find_one_and_delete(doc):
+            return stored.pop(doc["_id"], None)
+
+        coll = mock.MagicMock(find_one=mock.AsyncMock(side_effect=find_one),
+                              insert_one=mock.AsyncMock(side_effect=insert_one),
+                              find_one_and_delete=mock.AsyncMock(side_effect=find_one_and_delete))
+        cq = SimpleNamespace(data=f"settogl_spoil_{chat_id}", answer=mock.AsyncMock())
+        message = SimpleNamespace(chat=SimpleNamespace(id=chat_id))
+        with mock.patch.object(helper, "NSFW_UNSPOILED_GROUPS", coll), \
+                mock.patch.object(anilist, "NSFW_UNSPOILED_GROUPS", coll), \
+                mock.patch.object(anilist, "is_sfw_chat", mock.AsyncMock(return_value=False)), \
+                mock.patch.object(anilist, "_require_callback_admin", mock.AsyncMock(return_value=True)), \
+                mock.patch.object(anilist, "_build_settings_keyboard", mock.AsyncMock()), \
+                mock.patch.object(anilist, "_show_settings_page", mock.AsyncMock()):
+            self.assertTrue(await helper.nsfw_spoiler(message, True))
+            self.assertFalse(await helper.nsfw_spoiler(message, False))
+            await anilist.nsfw_toggle_btn(None, cq)
+            self.assertIn(chat_id, stored)
+            self.assertFalse(await helper.nsfw_spoiler(message, True))
+            await anilist.nsfw_toggle_btn(None, cq)
+            self.assertEqual(stored, {})
+            self.assertTrue(await helper.nsfw_spoiler(message, True))
+            # An old Spoiler NSFW button does nothing while Filter NSFW is on.
+            with mock.patch.object(anilist, "is_sfw_chat", mock.AsyncMock(return_value=True)):
+                await anilist.nsfw_toggle_btn(None, cq)
+            self.assertEqual(stored, {})
+        # Private chats and inline results always spoiler 18+ media.
+        self.assertTrue(await helper.nsfw_spoiler(SimpleNamespace(chat=SimpleNamespace(id=42)), True))
+        self.assertTrue(await helper.nsfw_spoiler(SimpleNamespace(message=None), True))
+        helper.invalidate_spoiler_cache(None)
 
     def test_translator_reuses_one_session_per_thread(self):
         from anibot.utils import google_trans_new as gt
@@ -1917,22 +2001,6 @@ class TestResourceUse(unittest.TestCase):
         fetch.assert_awaited_once()
         self.assertEqual(body["genres"], ["Action"])
         self.assertEqual([tag["name"] for tag in body["tags"]], ["Isekai"])
-
-    @async_test
-    async def test_group_card_style_cached_until_changed(self):
-        from anibot.utils import data_parser as dp
-
-        chat_id = -100888
-        dp.invalidate_group_ui_cache(chat_id)
-        styles = mock.MagicMock(find_one=mock.AsyncMock(return_value={"_id": chat_id, "bl": "•", "cs": "UPPER"}))
-        with mock.patch.object(dp._core, "GROUP_UI_COLL", styles):
-            self.assertEqual(await dp.get_group_ui_settings(chat_id), ("• ", "UPPER"))
-            self.assertEqual(await dp.get_group_ui_settings(str(chat_id)), ("• ", "UPPER"))
-            styles.find_one.assert_awaited_once()
-            styles.find_one.return_value = {"_id": chat_id, "bl": None, "cs": "Caps"}
-            dp.invalidate_group_ui_cache(chat_id)
-            self.assertEqual(await dp.get_group_ui_settings(chat_id), ("", "Caps"))
-        dp.invalidate_group_ui_cache(chat_id)
 
     def test_resetcache_clears_reference_and_guard_caches(self):
         from anibot import webapp
@@ -2162,9 +2230,35 @@ class TestTelegramHelpers(unittest.TestCase):
         self.assertEqual([(b.text, b.callback_data) for b in row], [("Back", "p"), ("Next", "n")])
         self.assertEqual([b.text for b in self.tg.nav_row(None, "n")], ["Next"])
 
-    def test_tab_label_marks_only_the_active_tab(self):
-        self.assertEqual(self.tg.tab_label("Media", True), "• Media •")
-        self.assertEqual(self.tg.tab_label("Media", False), "Media")
+    def test_tab_button_colours_only_the_active_tab(self):
+        from pyrogram.enums import ButtonStyle
+
+        active = self.tg.tab_button("Media", True, "stf_media")
+        self.assertEqual((active.text, active.callback_data, active.style), ("Media", "stf_media", ButtonStyle.PRIMARY))
+        self.assertEqual(self.tg.tab_button("Media", False, "x").style, ButtonStyle.DEFAULT)
+
+    def test_nav_row_adds_edge_jumps_only_when_they_skip_pages(self):
+        texts = lambda row: [b.text for b in row]
+        row = self.tg.nav_row("p2", "p4", first_cb="p1", last_cb="p9")
+        self.assertEqual(texts(row), ["«", "Prev", "Next", "»"])
+        self.assertEqual((row[0].callback_data, row[-1].callback_data), ("p1", "p9"))
+        # Prev already goes to the first page and Next to the last: no duplicates.
+        self.assertEqual(texts(self.tg.nav_row("p1", "p9", first_cb="p1", last_cb="p9")), ["Prev", "Next"])
+        self.assertEqual(texts(self.tg.nav_row(None, "p2", first_cb="p1", last_cb="p9")), ["Next", "»"])
+        self.assertEqual(texts(self.tg.page_nav_row(5, False, "p4", "p6", "p1", "p5")), ["«", "Prev"])
+
+    def test_search_has_next_carries_last_page(self):
+        self.assertIs(self.tg.has_next_value({"hasNextPage": False, "lastPage": 3}), False)
+        self.assertEqual(self.tg.has_next_value({"hasNextPage": True, "lastPage": 7}), 7)
+        self.assertIs(self.tg.has_next_value({"hasNextPage": True}), True)
+        self.assertIsNone(self.tg.search_last_page(True))
+        self.assertEqual(self.tg.search_last_page(7), 7)
+        self.assertIsNone(self.tg.last_page_cb({"lastPage": "x"}, str))
+        from anibot.utils import helper
+
+        rows = helper._pagination_buttons("ANIME", "_q", 2, 7, False, 1)
+        self.assertEqual([b.callback_data for b in rows[0]][-1], "page_ANIME_q_7_False_1")
+        self.assertEqual([b.text for b in rows[0]], ["Prev", "Next", "»"])
 
     def test_edit_text_safe_ignores_unchanged_message(self):
         cq = SimpleNamespace(edit_message_text=mock.AsyncMock(side_effect=self.tg.MessageNotModified()))
@@ -2230,13 +2324,13 @@ class TestSauceNaoFormatting(unittest.TestCase):
         self.assertIn("`1/2`", caption)
         self.assertIn("4/30s, 95/24h", caption)
         self.assertEqual(thumb, "https://img/1.jpg")
-        self.assertEqual(markup.inline_keyboard[-1][0].callback_data, "sauce_1_abc_42")
+        self.assertEqual(markup.inline_keyboard[-1][0].callback_data, "sauce_1_0_abc_42")
 
         low_caption, low_thumb, low_markup = _format_sauce_result(self.PAYLOAD, 1, "abc", 42)
         self.assertIn("Low confidence", low_caption)
         self.assertIsNone(low_thumb)
         self.assertEqual([b.text for b in low_markup.inline_keyboard[-1]], ["Prev"])
-        self.assertEqual(low_markup.inline_keyboard[-1][0].callback_data, "sauce_0_abc_42")
+        self.assertEqual(low_markup.inline_keyboard[-1][0].callback_data, "sauce_0_0_abc_42")
 
     def test_saucenao_handles_bad_similarity_author_lists_and_urls(self):
         from anibot.plugins.saucenao import _format_sauce_result
@@ -2354,7 +2448,7 @@ class TestDataParserHelpers(unittest.TestCase):
         self.assertEqual(self.dp._balance_markdown_markers("text ~!spoiler start"), "text")
 
     def test_extract_relations(self):
-        labels = self.dp._UI_LABELS
+        labels = self.dp.CARD_LABELS
         edges = [
             "junk",
             {"relationType": "PREQUEL", "node": {"type": "MANGA", "id": 1, "title": {"romaji": "Source"}}},
@@ -2392,7 +2486,7 @@ class TestDataParserHelpers(unittest.TestCase):
         self.assertEqual(self.dp._format_fuzzy_date(None), "Unknown")
         self.assertEqual(self.dp._extract_error_message({"errors": [{"message": "Bad"}]}), "Bad")
         self.assertIsNone(self.dp._extract_error_message({"data": {}}))
-        labels = dict(self.dp._UI_LABELS)
+        labels = dict(self.dp.CARD_LABELS)
         self.assertEqual(self.dp._format_user_entry({}, False, "", "", labels), (False, "", ""))
         in_list, entry_id, line = self.dp._format_user_entry(
             {"mediaListEntry": {"status": "CURRENT", "score": 8, "id": 5}}, True, ", in Favourites", "• ", labels
@@ -2486,6 +2580,12 @@ class TestDataParserAsync(unittest.TestCase):
                 _patch_dp("_bot_username", return_value="bot"):
             text, day_idx = await self.dp.get_scheduled(3)
             cached, _ = await self.dp.get_scheduled(3)
+            schedule_rich, rich_text, _ = await self.dp.get_scheduled_rich(3)
+        self.assertEqual(rich_text, text)
+        self.assertIn("<h3>📅 Airing on Thursday, 10 Dec</h3>", schedule_rich)
+        self.assertIn('<td><a href="https://t.me/bot?start=anime_1">A &amp; B</a></td><td align="center">10</td>', schedule_rich)
+        self.assertNotIn("anime_2", schedule_rich)
+        self.assertIn("2 episodes · times in UTC", schedule_rich)
         self.assertEqual(day_idx, 3)
         self.assertEqual(query.await_count, 2)  # second call served from cache
         self.assertEqual(cached, text)
@@ -2768,13 +2868,20 @@ class TestFavouritesCoverage(unittest.TestCase):
     def test_staff_and_favourites_buttons_fit_callback_limit(self):
         from anibot.plugins import anilist
 
+        page_info = {"hasNextPage": True, "lastPage": 12}
         markup = anilist._staff_buttons(
-            "abcdef", "info", 5, True, "https://anilist.co/staff/1", CHANNEL_ID, fav=(9999999, True)
+            "abcdef", "info", 3, page_info, "https://anilist.co/staff/1", CHANNEL_ID, fav=(9999999, True)
         )
-        fav_btn = markup.inline_keyboard[-1][0]
+        # Tabs, then Favs/More Info, then the page row at the bottom.
+        fav_btn = markup.inline_keyboard[1][0]
         self.assertEqual(fav_btn.text, "Remove from Favs")
-        self.assertEqual(fav_btn.callback_data, f"fav_STAFF_9999999_abcdef_5_{CHANNEL_ID}")
-        no_fav = anilist._staff_buttons("abcdef", "info", 1, False, None, CHANNEL_ID)
+        self.assertEqual(fav_btn.callback_data, f"fav_STAFF_9999999_abcdef_3_{CHANNEL_ID}")
+        self.assertEqual([b.text for b in markup.inline_keyboard[-1]], ["«", "Prev", "Next", "»"])
+        # /staff fetches at most 5 pages, so » stops there; page 5 has no Next.
+        self.assertEqual(markup.inline_keyboard[-1][-1].callback_data, f"stf_info_abcdef_5_{CHANNEL_ID}")
+        last = anilist._staff_buttons("abcdef", "info", 5, page_info, None, CHANNEL_ID)
+        self.assertEqual([b.text for b in last.inline_keyboard[-1]], ["«", "Prev"])
+        no_fav = anilist._staff_buttons("abcdef", "info", 1, {"hasNextPage": False}, None, CHANNEL_ID)
         self.assertFalse(any("fav_" in (b.callback_data or "") for r in no_fav.inline_keyboard for b in r))
 
         rows = anilist._fav_category_rows(99999999, "yes", CHANNEL_ID)
@@ -2783,9 +2890,10 @@ class TestFavouritesCoverage(unittest.TestCase):
         for row in rows:
             for button in row:
                 self.assertLessEqual(len(button.callback_data.encode()), MAX_CALLBACK_BYTES)
-        for button in markup.inline_keyboard[-1]:
-            if button.callback_data:
-                self.assertLessEqual(len(button.callback_data.encode()), MAX_CALLBACK_BYTES)
+        for row in markup.inline_keyboard:
+            for button in row:
+                if button.callback_data:
+                    self.assertLessEqual(len(button.callback_data.encode()), MAX_CALLBACK_BYTES)
 
 
 class TestGoogleTransNew(unittest.TestCase):
@@ -2905,7 +3013,7 @@ class TestBotPlugin(unittest.TestCase):
         self.message = mock.MagicMock()
 
     def test_disable_registry_covers_newer_commands(self):
-        for cmd in ("archive", "staff", "progress", "sauce", "studio", "reverse", "watch"):
+        for cmd in ("archive", "staff", "progress", "sauce", "studio", "reverse"):
             self.assertIn(cmd, self.bot.CMD)
 
     @async_test
@@ -3237,7 +3345,7 @@ class TestBotPlugin(unittest.TestCase):
 
                 with contextlib.ExitStack() as stack:
                     for name in (
-                        "GROUPS", "SFW_GROUPS", "GROUP_UI_COLL", "DISABLED_CMDS",
+                        "GROUPS", "SFW_GROUPS", "NSFW_UNSPOILED_GROUPS", "DISABLED_CMDS",
                         "AIRING_GROUPS", "HEADLINES_GROUPS", "MAL_HEADLINES_GROUPS",
                         "CRUNCHY_GROUPS", "TOPIC_GROUPS", "AUTH_USERS",
                     ):
@@ -3273,7 +3381,7 @@ class TestBotPlugin(unittest.TestCase):
             )
         self.assertTrue(handled)
         fetch.assert_awaited_once_with("101", "ANI", "char")
-        self.client.send_photo.assert_awaited_once_with(555, info[0])
+        self.client.send_photo.assert_awaited_once_with(555, info[0], has_spoiler=False)
         self.client.send_message.assert_awaited_once_with(555, "• `Frieren` (MAIN)")
 
     @async_test
@@ -3420,7 +3528,9 @@ class TestSourceHygiene(unittest.TestCase):
                     target_parts = target_parts + node.module.split(".")
                 target = ".".join(target_parts)
                 if target not in exports:
-                    problems.append(f"{py_file.name}:{node.lineno} missing module {target}")
+                    # `from ..utils import rich` imports a module from a namespace package.
+                    if not all(f"{target}.{alias.name}" in exports for alias in node.names):
+                        problems.append(f"{py_file.name}:{node.lineno} missing module {target}")
                     continue
                 for alias in node.names:
                     if alias.name not in exports[target] and f"{target}.{alias.name}" not in exports:
@@ -3473,7 +3583,7 @@ class TestSourceHygiene(unittest.TestCase):
             "page_ANIME_abc123_2_True_123", "pgstudio_2_abc123_True_123",
             "stuani_1_55_1_abc123_True_123", "btn_101_True_123", "topanimu_Action_2_123",
             "settogl_sfw_-100123", "settogl_call_-100123", "headlines_lchd_-100123",
-            "headlines_call_-100123", "cui_call_-100123", "myacc_5_123", "myfavs_5_yes_123",
+            "headlines_call_-100123", "settogl_spoil_-100123", "myacc_5_123", "myfavs_5_yes_123",
             "myfavqry_CHAR_5_1_yes_123", "getusrbc_123", "fav_CHARACTER_7_abc123_1_123",
             "lsadd_ANIME_101_123", "lsupdt_ANIME_101_9_123", "lsas_0_ANIME_101_123",
             "lsus_0_ANIME_101_9_123", "dlt_0_ANIME_101_9_abc123_1_123", "browse_popular_123",
@@ -3483,7 +3593,7 @@ class TestSourceHygiene(unittest.TestCase):
             "arch_WINTER_2024_1_123", "stf_info_abc123_1_123", "stf_media_abc123_1_123",
             "stf_char_abc123_1_123", "progmenu_ANIME_101_123", "prog_ANIME_101_5_123",
             "help_Anilist_123", "hlplist_123", "fill_abc123_0_123", "quoteref_123",
-            "sauce_1_abc123_123", "tracech_1_abc123_123", "watch_5_0_123", "wol_abc123_123",
+            "sauce_1_abc123_123", "tracech_1_abc123_123",
             "sched_2_123", "authok_abc123def456_123", "authno_abc123def456_123",
             "scoremenu_ANIME_101_123", "scoreset_MANGA_101_7_123", "progclose_123",
         ]
@@ -3763,11 +3873,16 @@ class TestWebApp(unittest.TestCase):
     def test_settings_persist_and_unlock_adult_content(self):
         prefs = self.FakePrefs()
         query = mock.AsyncMock()
-        self.assertEqual(self.call("settings", {}, query, prefs=prefs), (200, {"settings": {"adult": False}}))
+        # Spoiler 18+ images is on by default.
+        self.assertEqual(self.call("settings", {}, query, prefs=prefs),
+                         (200, {"settings": {"adult": False, "spoiler": True}}))
         self.assertEqual(self.call("set_settings", {"adult": "yes"}, query, prefs=prefs)[0], 400)
         self.assertEqual(self.call("set_settings", {}, query, prefs=prefs)[0], 400)
-        self.assertEqual(self.call("set_settings", {"adult": True}, query, prefs=prefs), (200, {"settings": {"adult": True}}))
-        self.assertEqual(prefs.data, {42: {"adult": True}})
+        self.assertEqual(self.call("set_settings", {"adult": True}, query, prefs=prefs),
+                         (200, {"settings": {"adult": True, "spoiler": True}}))
+        self.assertEqual(self.call("set_settings", {"spoiler": False}, query, prefs=prefs),
+                         (200, {"settings": {"adult": True, "spoiler": False}}))
+        self.assertEqual(prefs.data, {42: {"adult": True, "spoiler": False}})
         self.assertEqual(self.call("set_settings", {"adult": True}, query, prefs=None)[0], 503)
         query.assert_not_awaited()
 
@@ -4369,6 +4484,619 @@ class TestUserSessionChoice(unittest.TestCase):
                 self.assertEqual(started, expected)
                 self.assertIs(main_mod.anibot.user_client, client)
                 self.assertEqual(client is None, not expected)
+
+
+@unittest.skipUnless(_REAL_PYROGRAM, "needs kurigram's HTML parser and TL objects")
+class TestRichMessages(unittest.TestCase):
+    """Rich message layouts (Bot API 10.1+) and their plain-text fallback."""
+
+    def setUp(self):
+        from anibot.utils import rich
+
+        self.rich = rich
+        patcher = mock.patch.object(rich, "RICH_ENABLED", True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_adult_cards_blur_their_media(self):
+        from anibot.utils.data_parser import _core
+
+        self.assertEqual(self.rich.image("https://e.com/a.jpg", spoiler=True), '<img src="https://e.com/a.jpg" tg-spoiler/>')
+        self.assertEqual(self.rich.video("https://e.com/v.mp4", spoiler=True), '<video src="https://e.com/v.mp4" tg-spoiler></video>')
+        _core.store_card_extras({"id": 424242, "isAdult": True}, "anime")
+        self.addCleanup(_core.ADULT_MEDIA.pop, "424242", None)
+        self.addCleanup(_core.CARD_EXTRAS.pop, "424242", None)
+        self.assertTrue(_core.is_adult_card_image("https://img.anili.st/media/424242"))
+        _core.store_card_extras({"id": 424242, "isAdult": False}, "anime")
+        self.assertFalse(_core.is_adult_card_image("https://img.anili.st/media/424242"))
+        layouts = _drive(self.rich.card_layouts("https://img.anili.st/media/1", "**Title**", spoiler=True))
+        self.assertIn("tg-spoiler/>", layouts[0])
+
+    def test_reverse_spoilers_the_adult_clip_but_never_the_searched_frame(self):
+        from anibot.plugins import tracemoepy as tm
+
+        entry = {"anilist": {"id": 1, "title": {"romaji": "X"}, "isAdult": True}, "video": "https://e.com/v.mp4"}
+        kwargs = {"is_nsfw_blocked": False, "page_idx": 0, "total_results": 1, "frame_idx": 0, "total_frames": 1, "has_frame": True}
+        with_clip = tm._trace_rich_layouts(entry, spoiler=True, **kwargs)[0]
+        self.assertIn('<video src="https://e.com/v.mp4" tg-spoiler>', with_clip)
+        self.assertRegex(with_clip, r'<img src="tg://photo\?id=[^"]+"/>')
+        unspoiled = tm._trace_rich_layouts(entry, **kwargs)[0]
+        self.assertNotIn(" tg-spoiler", unspoiled)
+
+    def test_close_keeps_the_picker_when_restoring_the_cards_buttons_fails(self):
+        from anibot.plugins import anilist
+
+        cq = SimpleNamespace(message=SimpleNamespace(chat=SimpleNamespace(id=-100), id=7))
+        rows = ["card rows"]
+        swap = mock.AsyncMock(side_effect=[None, ["picker rows"]])
+        with mock.patch.object(anilist, "_card_picker_state", mock.AsyncMock(return_value={"rows": rows})), \
+                mock.patch.object(anilist, "_forget_card_picker", mock.AsyncMock()) as forget, \
+                mock.patch.object(anilist.rich, "swap_buttons", swap), \
+                mock.patch.object(anilist, "edit_markup_safe", mock.AsyncMock()) as edit_markup:
+            _drive(anilist._close_progress_picker(cq, "Closed."))  # restore fails: nothing removed
+            forget.assert_not_awaited()
+            edit_markup.assert_not_awaited()
+            self.assertEqual(swap.await_count, 1)
+            _drive(anilist._close_progress_picker(cq, "Closed."))  # the retry restores the card
+        forget.assert_awaited_once()
+        swap.assert_awaited_with(cq, raw_rows=rows)
+
+    def test_close_never_deletes_a_rich_card_when_picker_state_is_gone(self):
+        from anibot.plugins import anilist
+
+        message = SimpleNamespace(delete=mock.AsyncMock(), chat=SimpleNamespace(id=-100), id=7)
+        cq = SimpleNamespace(message=message)
+        with mock.patch.object(anilist, "_restore_card_picker", mock.AsyncMock(return_value=None)), \
+                mock.patch.object(anilist.rich, "is_rich", return_value=True), \
+                mock.patch.object(anilist.rich, "swap_buttons", mock.AsyncMock(return_value=None)) as swap, \
+                mock.patch.object(anilist, "edit_markup_safe", mock.AsyncMock()) as edit_markup:
+            _drive(anilist._close_progress_picker(cq, "Closed."))
+        message.delete.assert_not_awaited()
+        swap.assert_awaited_once_with(cq)
+        edit_markup.assert_awaited_once_with(cq, None)
+
+    def test_reverse_looks_up_adult_flag_by_id_when_trace_omits_it(self):
+        from anibot.plugins import tracemoepy as tm
+
+        lookup = mock.AsyncMock(return_value="True")
+        with mock.patch.object(tm, "check_if_adult", lookup):
+            self.assertTrue(_drive(tm._match_is_adult(21, None)))
+            self.assertFalse(_drive(tm._match_is_adult(21, False)))
+            self.assertFalse(_drive(tm._match_is_adult(None, None)))
+        lookup.assert_awaited_once_with(21)
+
+    def test_airing_and_section_banners_remember_adult_media(self):
+        from anibot.utils.data_parser import _core
+
+        _core.remember_adult_media(777001, True)
+        self.addCleanup(_core.ADULT_MEDIA.pop, "777001", None)
+        self.assertTrue(_core.is_adult_card_image("https://img.anili.st/media/777001"))
+        _core.remember_adult_media(777001, False)
+        self.assertFalse(_core.is_adult_card_image("https://img.anili.st/media/777001"))
+
+    def test_raw_rows_round_trip_back_to_a_keyboard(self):
+        from pyrogram.enums import ButtonStyle
+        from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+
+        markup = InlineKeyboardMarkup([
+            [InlineKeyboardButton("Fav", callback_data="fav_1", style=ButtonStyle.PRIMARY),
+             InlineKeyboardButton("Site", url="https://anilist.co/anime/1")],
+            [InlineKeyboardButton("Next", callback_data="page_ANIME_k_2_True_5")],
+        ])
+        back = self.rich.raw_rows_to_markup(self.rich.markup_to_raw_rows(markup))
+        rows = [[(b.text, b.callback_data, b.url) for b in row] for row in back.inline_keyboard]
+        self.assertEqual(rows, [[("Fav", "fav_1", None), ("Site", None, "https://anilist.co/anime/1")],
+                                [("Next", "page_ANIME_k_2_True_5", None)]])
+        self.assertEqual(back.inline_keyboard[0][0].style, ButtonStyle.PRIMARY)
+
+    def test_save_in_a_picker_refetches_once_and_keeps_the_cards_buttons(self):
+        from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+
+        from anibot.plugins import anilist
+
+        rows = self.rich.markup_to_raw_rows(
+            InlineKeyboardMarkup([
+                [InlineKeyboardButton("Add to Favs", callback_data="fav_MANGA_9_k_2_5"),
+                 InlineKeyboardButton("Add to List", callback_data="lsadd_MANGA_9_k_2_5")],
+                [InlineKeyboardButton("Next", callback_data="page_MANGA_k_2_True_5")],
+            ])
+        )
+        cq = SimpleNamespace(from_user=SimpleNamespace(id=5), message=SimpleNamespace(chat=SimpleNamespace(id=-100)))
+        meta = [9, True, 77, False, "False"]
+        manga = mock.AsyncMock(return_value=("https://img.anili.st/media/9", ["fresh caption", False], meta))
+        with mock.patch.object(anilist, "_card_picker_state", mock.AsyncMock(return_value={"rows": rows})), \
+                mock.patch.object(anilist, "_resolve_auth_user", mock.AsyncMock(return_value=5)), \
+                mock.patch.object(anilist, "is_sfw_chat", mock.AsyncMock(return_value=False)), \
+                mock.patch.object(anilist, "get_manga", manga), \
+                mock.patch.object(anilist, "_edit_media_safe", mock.AsyncMock()) as edit:
+            self.assertTrue(_drive(anilist._redraw_saved_card(cq, "MANGA", 9, 5)))
+        manga.assert_awaited_once_with("", 1, auth=True, user=5, media_id=9)
+        args, kwargs = edit.await_args
+        self.assertEqual(args[1:], ("https://img.anili.st/media/9", "fresh caption"))
+        keyboard = kwargs["reply_markup"].inline_keyboard
+        # The list row follows the fresh entry (now listed: Update and Score), keeping key and page.
+        self.assertEqual(
+            [(b.text, b.callback_data) for b in keyboard[0]],
+            [("Add to Favs", "fav_MANGA_9_k_2_5"), ("Update in List", "lsupdt_MANGA_9_77_k_2_5"),
+             ("Progress", "progmenu_MANGA_9_5"), ("Score", "scoremenu_MANGA_9_5")],
+        )
+        self.assertEqual(keyboard[1][0].callback_data, "page_MANGA_k_2_True_5")
+        with mock.patch.object(anilist, "_card_picker_state", mock.AsyncMock(return_value=None)):
+            self.assertFalse(_drive(anilist._redraw_saved_card(cq, "MANGA", 9, 5)))
+
+    def test_save_in_a_picker_honours_filter_nsfw(self):
+        from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+
+        from anibot.plugins import anilist
+
+        rows = self.rich.markup_to_raw_rows(
+            InlineKeyboardMarkup([[InlineKeyboardButton("Add to Favs", callback_data="fav_MANGA_9_5")]])
+        )
+        cq = SimpleNamespace(from_user=SimpleNamespace(id=5), message=SimpleNamespace(chat=SimpleNamespace(id=-100)))
+        manga = mock.AsyncMock(return_value=("pic", ["adult caption", False], [9, True, 77, False, "True"]))
+        with mock.patch.object(anilist, "_card_picker_state", mock.AsyncMock(return_value={"rows": rows})), \
+                mock.patch.object(anilist, "_resolve_auth_user", mock.AsyncMock(return_value=5)), \
+                mock.patch.object(anilist, "is_sfw_chat", mock.AsyncMock(return_value=True)), \
+                mock.patch.object(anilist, "get_manga", manga), \
+                mock.patch.object(anilist, "_edit_media_safe", mock.AsyncMock()) as edit:
+            self.assertTrue(_drive(anilist._redraw_saved_card(cq, "MANGA", 9, 5)))
+        self.assertIn("18+", edit.await_args.args[2])
+        self.assertNotIn("reply_markup", edit.await_args.kwargs)
+
+    def test_rich_trim_never_splits_a_spoiler(self):
+        from anibot.plugins import anilist
+
+        text, _ = anilist._fit_info_text("A" * 3300 + "~!" + "S" * 400 + "!~", "ANI", "1", "desc", rich_card=True)
+        self.assertEqual(text, "A" * 3300 + "...")
+
+    def test_md_to_html_converts_bot_markdown_and_escapes_the_rest(self):
+        html_out = self.rich.md_to_html("**Bold** __it__ `a<b` [x & y](https://e.com/?a=1&b=2) <tag>")
+        self.assertEqual(
+            html_out,
+            '<b>Bold</b> <i>it</i> <code>a&lt;b</code> '
+            '<a href="https://e.com/?a=1&amp;b=2">x &amp; y</a> &lt;tag&gt;',
+        )
+
+    def test_listing_to_rich_builds_heading_list_and_footer(self):
+        html_out = self.rich.listing_to_rich("Top animes:\n\n⚬ `One`\n⚬ `Two`\n\nTotal available animes: `2`")
+        self.assertEqual(
+            html_out,
+            "<h3>Top animes</h3><ul><li><code>One</code></li><li><code>Two</code></li></ul>"
+            "<footer>Total available animes: <code>2</code></footer>",
+        )
+        numbered = self.rich.listing_to_rich("Watch order:\n\n3. `A`\n4. `B`\n")
+        self.assertIn('<ol start="3"><li><code>A</code></li><li><code>B</code></li></ol>', numbered)
+
+    def test_reply_rich_falls_back_to_plain_text_when_refused(self):
+        rpc_error = sys.modules["pyrogram.errors"].RPCError
+        message = SimpleNamespace(
+            reply_rich=mock.AsyncMock(side_effect=rpc_error()),
+            reply_text=mock.AsyncMock(return_value="plain"),
+        )
+        sent = _drive(self.rich.reply_rich(message, ["<b>a</b>", "<b>b</b>"], "fallback"))
+        self.assertEqual(sent, "plain")
+        self.assertEqual(message.reply_rich.await_count, 2)  # every layout was tried first
+        self.assertEqual(message.reply_text.await_args.args[0], "fallback")
+
+    def test_rich_messages_can_be_switched_off(self):
+        message = SimpleNamespace(reply_rich=mock.AsyncMock(), reply_text=mock.AsyncMock())
+        with mock.patch.object(self.rich, "RICH_ENABLED", False):
+            _drive(self.rich.reply_rich(message, "<b>a</b>", "fallback"))
+        message.reply_rich.assert_not_awaited()
+        message.reply_text.assert_awaited_once()
+
+    def test_first_photo_file_id_searches_nested_blocks(self):
+        photo_block = SimpleNamespace(photo=SimpleNamespace(file_id="FID"))
+        details = SimpleNamespace(blocks=[photo_block])
+        sent = SimpleNamespace(rich_message=SimpleNamespace(blocks=[SimpleNamespace(), details]))
+        self.assertEqual(self.rich.first_photo_file_id(sent), "FID")
+        self.assertIsNone(self.rich.first_photo_file_id(SimpleNamespace(rich_message=None)))
+
+    def test_help_topic_becomes_heading_and_command_table(self):
+        from anibot.plugins import bot
+
+        html_out = bot._help_rich_html("**Other tools**\n\n/quote - A random quote.\n/watch `<anime>` - Watch order.\n\nA note.")
+        self.assertTrue(html_out.startswith("<h3>Other tools</h3><table"))
+        self.assertIn("<tr><td>/quote</td><td>A random quote.</td></tr>", html_out)
+        self.assertIn("<tr><td>/watch <code>&lt;anime&gt;</code></td><td>Watch order.</td></tr>", html_out)
+        self.assertTrue(html_out.endswith("<p>A note.</p>"))
+
+    def test_trace_layout_has_preview_table_and_collapsible_frame(self):
+        from anibot.plugins import tracemoepy as tm
+
+        entry = {
+            "anilist": {"id": 21, "title": {"english": "One Piece", "native": "ワンピース"}},
+            "similarity": 0.9312, "episode": 5, "from": 723.4, "to": 728.1,
+            "video": "https://api.trace.moe/video/21?t=1&now=2",
+        }
+        with mock.patch.object(tm, "BOT_NAME", "@bot"):
+            with_video, without_video = tm._trace_rich_layouts(
+                entry, is_nsfw_blocked=False, page_idx=0, total_results=3,
+                frame_idx=1, total_frames=4, has_frame=True,
+            )
+        self.assertTrue(with_video.startswith('<video src="https://api.trace.moe/video/21?t=1&amp;now=2"></video>'))
+        self.assertTrue(without_video.startswith(f'<img src="{tm.failed_pic}"/>'))
+        self.assertIn('<a href="https://t.me/bot?start=anime_21">21</a>', with_video)
+        self.assertIn("<td>12:03 – 12:08</td>", with_video)
+        self.assertIn("<td>93.12%</td>", with_video)
+        self.assertIn(
+            '<details><summary>Searched frame · 2nd of 4</summary><img src="tg://photo?id=searched_frame"/></details>',
+            with_video,
+        )
+        self.assertIn("<footer>Match 1 of 3 · trace.moe</footer>", with_video)
+
+        blocked = tm._trace_rich_layouts(
+            entry, is_nsfw_blocked=True, page_idx=0, total_results=3,
+            frame_idx=0, total_frames=1, has_frame=True,
+        )
+        self.assertEqual(len(blocked), 1)
+        self.assertNotIn("searched_frame", blocked[0])
+        self.assertNotIn("One Piece", blocked[0])
+
+    def test_trace_frame_media_only_for_uploaded_frames(self):
+        from anibot.plugins import tracemoepy as tm
+
+        self.assertIsNone(tm._frame_media(None, 0))
+        self.assertIsNone(tm._frame_media(["a", None], 1))
+        media = tm._frame_media(["a", "b"], 1)
+        self.assertEqual(media[0].id, "searched_frame")
+        self.assertEqual(media[0].media.media, "b")
+
+    def test_archive_page_becomes_a_table(self):
+        from anibot.plugins import anilist
+
+        text = (
+            "**Archive: Spring 2020** (Page 1/5, Total: 50)\n"
+            "1. [Kaguya-sama](https://t.me/bot?start=anime_1) — `TV` | `12 eps` | ⭐ `85%`\n"
+            "2. [Tower of God](https://t.me/bot?start=anime_2) — `TV` | `? eps` | ⭐ `N/A`"
+        )
+        html_out = anilist._archive_rich_html(text)
+        self.assertTrue(html_out.startswith("<h3>🗂 Archive: Spring 2020</h3><table"))
+        self.assertIn('<td align="center">TV</td><td align="right">12</td><td align="right">85%</td>', html_out)
+        self.assertIn("<footer>Page 1/5, Total: 50</footer>", html_out)
+        self.assertIsNone(anilist._archive_rich_html("**Archive: X** (p)\nnot a row"))
+
+    def test_tags_are_grouped_by_category_in_collapsible_sections(self):
+        from anibot.utils import data_parser as dp
+
+        taxonomy = {"data": {
+            "GenreCollection": ["Action", "Comedy"],
+            "MediaTagCollection": [
+                {"name": "Magic", "category": "Theme-Fantasy", "isAdult": False},
+                {"name": "Isekai", "category": "Theme-Fantasy", "isAdult": False},
+                {"name": "Robots", "category": "Cast-Traits", "isAdult": False},
+                {"name": "Nudity", "category": "Sexual Content", "isAdult": True},
+            ],
+        }}
+        with _patch_dp("get_taxonomy_response", mock.AsyncMock(return_value=taxonomy)):
+            tags = _drive(dp.get_taxonomy_rich("tags"))
+            adult = _drive(dp.get_taxonomy_rich("tags", want_nsfw=True))
+            genres = _drive(dp.get_taxonomy_rich("genres"))
+        self.assertIn("<h3>🏷 AniList tags (3)</h3>", tags)
+        self.assertIn(
+            "<details><summary><b>Theme</b> · 2</summary><p><b>Fantasy</b>: "
+            "<code>Isekai</code>, <code>Magic</code></p></details>",
+            tags,
+        )
+        self.assertNotIn("Nudity", tags)
+        self.assertIn("Nudity", adult)
+        self.assertIn("<td><code>Action</code></td><td><code>Comedy</code></td>", genres)
+
+    def test_inline_cards_are_rich_with_plain_fallback_kept(self):
+        from anibot.plugins import anilist
+
+        item = {
+            "id": 154587, "idMal": 52991, "title": {"romaji": "Sousou no Frieren", "english": "Frieren"},
+            "format": "TV", "status": "FINISHED", "averageScore": 90, "episodes": 28,
+            "genres": ["Adventure", "Drama"], "description": "An elf <br>mage.", "siteUrl": "https://anilist.co/anime/154587",
+        }
+        article = anilist._media_inline_article(item, "ANIME", "bot")
+        content = article.input_message_content
+        self.assertIsInstance(content, anilist.InputRichMessageContent)
+        rich_html = content.rich_message.html
+        self.assertTrue(rich_html.startswith('<img src="https://img.anili.st/media/154587"/><h3>'))
+        self.assertIn("<tr><td><b>MAL ID</b></td><td><code>52991</code></td></tr>", rich_html)
+        self.assertIn("<details><summary><b>Synopsis</b></summary><p>An elf <br>mage.</p></details>", rich_html)
+        self.assertIn("Frieren", article._plain_content.message_text)
+
+        with mock.patch.object(self.rich, "RICH_ENABLED", False):
+            plain_article = anilist._media_inline_article(item, "ANIME", "bot")
+        self.assertNotIsInstance(plain_article.input_message_content, anilist.InputRichMessageContent)
+        self.assertFalse(hasattr(plain_article, "_plain_content"))
+
+    def test_user_stats_become_one_table_per_section(self):
+        from anibot.plugins import anilist
+
+        html_out = anilist._stats_md_to_rich(
+            "\n**Anime Stats**:\n\nTotal Anime Watched: `12`\n\n**Manga Stats**:\n\nTotal Manga Read: `3`\n"
+        )
+        self.assertEqual(html_out.count("<table"), 2)
+        self.assertIn("<caption>Anime Stats</caption>", html_out)
+        self.assertIn("<tr><td><b>Total Manga Read</b></td><td>3</td></tr>", html_out)
+
+    def test_sauce_layout_has_thumbnail_then_text_only_fallback(self):
+        from anibot.plugins import saucenao
+
+        payload = {
+            "header": {"short_remaining": 3, "long_remaining": 90},
+            "results": [{
+                "header": {"similarity": "40.5", "index_name": "Pixiv", "thumbnail": "https://img/x.jpg"},
+                "data": {"title": "Art", "member_name": "Painter"},
+            }],
+        }
+        with_thumb, text_only = saucenao._sauce_rich_layouts(payload, 0)
+        self.assertTrue(with_thumb.startswith('<img src="https://img/x.jpg"/><h3>Art</h3>'))
+        self.assertIn("Low confidence match", text_only)
+        self.assertIn("<tr><td><b>Author</b></td><td>Painter</td></tr>", text_only)
+        self.assertIn("Match 1 of 1 · SauceNAO quota 3/30s, 90/24h", text_only)
+
+    def test_sauce_frames_buttons_callbacks_and_frame_block(self):
+        from anibot.plugins import saucenao
+
+        payload = {"header": {}, "results": [
+            {"header": {"similarity": "90"}, "data": {"title": "A"}},
+            {"header": {"similarity": "80"}, "data": {"title": "B"}},
+        ]}
+        _, _, markup = saucenao._format_sauce_result(payload, 0, "abc", 42, 1, 3)
+        datas = [b.callback_data for row in markup.inline_keyboard for b in row]
+        self.assertEqual(datas, ["sauce_1_1_abc_42", "sauce_0_0_abc_42", "sauce_0_2_abc_42"])
+        self.assertEqual(saucenao._parse_sauce_callback("sauce_1_abc_42"), ("1", "0", "abc", "42"))
+        self.assertEqual(saucenao._parse_sauce_callback("sauce_1_2_abc_42"), ("1", "2", "abc", "42"))
+        self.assertEqual(saucenao._pick_sauce_frames(list("abcdef")), ["a", "c", "f"])
+        self.assertEqual(saucenao._pick_sauce_frames(["a", "b"]), ["a", "b"])
+        (layout,) = saucenao._sauce_rich_layouts(payload, 0, frame=1, total_frames=3, has_frame=True)
+        self.assertIn("<details><summary>Searched frame · 2nd of 3</summary>", layout)
+        self.assertIn('<img src="tg://photo?id=searched_frame"/>', layout)
+        (single,) = saucenao._sauce_rich_layouts(payload, 0, has_frame=True)
+        self.assertIn("<summary>Searched image</summary>", single)
+
+    def test_top_and_browse_titles_link_to_the_bot(self):
+        from anibot.utils.data_parser import _core
+
+        with mock.patch.object(_core, "_bot_username", return_value="anibot"):
+            self.assertEqual(
+                _core._linked_title_md({"id": 5, "title": {"romaji": "A [B]"}}),
+                "[A (B)](https://t.me/anibot?start=anime_5)",
+            )
+        self.assertEqual(_core._linked_title_md({"title": {"romaji": "C"}}), "`C`")
+        html_out = self.rich.listing_to_rich("Top animes:\n\n⚬ [A](https://t.me/b?start=anime_5)")
+        self.assertIn('<li><a href="https://t.me/b?start=anime_5">A</a></li>', html_out)
+
+    def test_card_layouts_turn_a_caption_into_heading_tables_lists_and_links(self):
+        caption = (
+            "🇯🇵 **Frieren** (__Sousou__)\n\n**ID | MAL ID:** `1` | `2`\n➤ **Score:** `91%` 🌟\n\n"
+            "🎬 <a href='https://youtu.be/x'>Trailer</a>\n📖 <a href=\"https://t.me/b\">Synopsis</a>\n\n"
+            "**Prequel:** `A & B`\nPlain ||secret|| text"
+        )
+        with_pic, fallback_pic, text_only = _drive(
+            self.rich.card_layouts("https://img/x.jpg", caption, fallback_photo="https://f/x.jpg")
+        )
+        self.assertTrue(with_pic.startswith('<img src="https://img/x.jpg"/><h3>🇯🇵 Frieren (<i>Sousou</i>)</h3>'))
+        self.assertTrue(fallback_pic.startswith('<img src="https://f/x.jpg"/>'))
+        self.assertIn("<tr><td><b>ID | MAL ID</b></td><td>1 | 2</td></tr>", text_only)
+        self.assertIn("<tr><td><b>Score</b></td><td>91% 🌟</td></tr>", text_only)
+        self.assertIn(
+            '<p>🎬 <a href="https://youtu.be/x">Trailer</a> · 📖 <a href="https://t.me/b">Synopsis</a></p>',
+            text_only,
+        )
+        self.assertIn("<td>A &amp; B</td>", text_only)
+        self.assertIn("<p>Plain <tg-spoiler>secret</tg-spoiler> text</p>", text_only)
+
+        stats = _drive(self.rich.card_layouts(None, "\n**Anime Stats**:\n\nTotal Anime Watched: `3`\n\n**Manga Stats**:\n\nRead: `2`"))
+        self.assertEqual(
+            stats,
+            [("<h3>Anime Stats</h3><table bordered compact><tr><td><b>Total Anime Watched</b></td><td>3</td></tr></table>"
+             "<h4>Manga Stats</h4><table bordered compact><tr><td><b>Read</b></td><td>2</td></tr></table>")],
+        )
+        activity = _drive(self.rich.card_layouts(None, "⚬ Watched 3 of [F](https://a)\n⚬ Completed **X**"))
+        self.assertEqual(activity, ['<ul><li>Watched 3 of <a href="https://a">F</a></li><li>Completed <b>X</b></li></ul>'])
+        with mock.patch.object(self.rich, "RICH_ENABLED", False):
+            self.assertEqual(_drive(self.rich.card_layouts(None, "x")), [])
+
+    def test_photo_card_reply_goes_rich_then_falls_back_to_photo(self):
+        from anibot.plugins import anilist
+
+        message = mock.MagicMock()
+        sent = object()
+        with mock.patch.object(anilist.rich, "try_reply_rich", mock.AsyncMock(return_value=sent)) as rich_reply:
+            self.assertIs(_drive(anilist._reply_photo_safe(message, "https://img/x.jpg", "**T**\n\n**A:** `b`")), sent)
+        layouts = rich_reply.await_args.args[1]
+        self.assertTrue(layouts[0].startswith('<img src="https://img/x.jpg"/><h3>T</h3>'))
+        message.reply_photo = mock.AsyncMock(return_value="photo")
+        with mock.patch.object(anilist.rich, "try_reply_rich", mock.AsyncMock(return_value=None)):
+            self.assertEqual(_drive(anilist._reply_photo_safe(message, "https://img/x.jpg", "x" * 2000)), "photo")
+        self.assertEqual(len(message.reply_photo.await_args.kwargs["caption"]), 1024)
+
+    def test_description_deeplink_sends_one_rich_card_with_tap_to_reveal_spoilers(self):
+        from anibot.plugins import bot
+
+        client, message = mock.MagicMock(), mock.MagicMock()
+        client.send_message = mock.AsyncMock()
+        message.reply_rich = mock.AsyncMock(return_value=object())
+        info = ("https://img/c.jpg", "<b>Description</b>:\n\nIntro ~!twist!~ end")
+        with mock.patch.object(bot, "get_additional_info", mock.AsyncMock(return_value=info)):
+            _drive(bot._handle_start_deeplink(client, message, 7, "des_CHAR_9"))
+        sent_html = message.reply_rich.await_args.args[0].html
+        self.assertTrue(sent_html.startswith('<img src="https://img/c.jpg"/><h3>Description</h3>'))
+        self.assertIn("<p>Intro <tg-spoiler>twist</tg-spoiler> end</p>", sent_html)
+        client.send_message.assert_not_awaited()
+
+    def test_card_layouts_give_multiline_and_long_values_their_own_section(self):
+        caption = "**T**\n\n➤ **ID:** `1`\n\n**Description**: `• Bonus\n• Test & more`\n\n[More](https://a)"
+        (html_out,) = _drive(self.rich.card_layouts(None, caption))
+        self.assertIn("<tr><td><b>ID</b></td><td>1</td></tr></table>", html_out)
+        self.assertIn("<h4>Description</h4><p>• Bonus<br>• Test &amp; more</p>", html_out)
+        self.assertNotIn("<ul>", html_out)
+        long_caption = "**T**\n\n**Bio:** " + "word " * 40
+        (long_html,) = _drive(self.rich.card_layouts(None, long_caption))
+        self.assertIn("<h4>Bio</h4><p>word word", long_html)
+
+    def test_anime_card_gets_collapsible_external_links_with_two_subsections(self):
+        from anibot.plugins import anilist
+        from anibot.utils.data_parser import _core
+
+        media = {
+            "id": 5, "idMal": 9, "siteUrl": "https://anilist.co/anime/5",
+            "externalLinks": [
+                {"site": "Crunchyroll", "url": "https://cr/x", "type": "STREAMING", "language": "Japanese"},
+                {"site": "Old", "url": "https://old/x", "type": "STREAMING", "isDisabled": True},
+                {"site": "Twitter", "url": "https://x.com/a", "type": "SOCIAL"},
+            ],
+        }
+        _core.store_card_extras(media, "anime")
+        extras = _core.card_extras_for("https://img.anili.st/media/5")
+        self.assertTrue(extras.startswith("<details><summary><b>🔗 External links</b> · 4</summary>"))
+        self.assertIn('<h4>📺 Where to watch</h4>', extras)
+        self.assertIn(
+            '<tg-button-row align="left"><tg-button type="url" url="https://cr/x">Crunchyroll · Japanese</tg-button>'
+            "</tg-button-row>",
+            extras,
+        )
+        self.assertNotIn("old/x", extras)
+        self.assertIn('<h4>🌐 Other links</h4>', extras)
+        self.assertIn('<a href="https://myanimelist.net/anime/9">MyAnimeList</a>', extras)
+        self.assertIn("<td>Social</td>", extras)
+        self.assertIsNone(_core.card_extras_for("https://example.com/5"))
+        _core.store_card_extras({"id": 6, "idMal": 1, "externalLinks": []}, "manga")
+        self.assertIsNone(_core.card_extras_for("https://img.anili.st/media/6"))
+
+        message = mock.MagicMock()
+        caption = "**T**\n\n📺 <a href='https://t.me/b?start=watchlinks_5'>Where to watch</a>\n🔗 <a href='https://a'>Site</a>"
+        with mock.patch.object(anilist.rich, "try_reply_rich", mock.AsyncMock(return_value=object())) as reply:
+            _drive(anilist._reply_photo_safe(message, "https://img.anili.st/media/5", caption))
+        layout = reply.await_args.args[1][0]
+        self.assertNotIn("watchlinks_5", layout)
+        self.assertTrue(layout.endswith(extras))
+
+    def test_keyboards_move_inside_rich_messages(self):
+        from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo
+
+        markup = InlineKeyboardMarkup([
+            [InlineKeyboardButton("Prev & back", callback_data="page_1_x"), InlineKeyboardButton("Site", url="https://a/?b=1&c=2")],
+            [InlineKeyboardButton("App", web_app=WebAppInfo(url="https://app"))],
+            [InlineKeyboardButton("Search", switch_inline_query_current_chat="anime ")],
+        ])
+        html_out = self.rich.markup_to_html(markup)
+        self.assertEqual(
+            html_out,
+            '<tg-button-row align="center"><tg-button type="callback_data" data="page_1_x">Prev &amp; back</tg-button>'
+            '<tg-button type="url" url="https://a/?b=1&amp;c=2">Site</tg-button></tg-button-row>'
+            '<tg-button-row align="center"><tg-button type="web_app" url="https://app">App</tg-button></tg-button-row>'
+            '<tg-button-row align="center"><tg-button type="switch_inline_query_current_chat" query="anime ">'
+            "Search</tg-button></tg-button-row>",
+        )
+        self.assertEqual(self.rich._with_buttons(["<p>x</p>"], markup), (["<p>x</p>" + html_out], None))
+        with mock.patch.object(self.rich, "RICH_BUTTONS", False):
+            self.assertEqual(self.rich._with_buttons(["<p>x</p>"], markup), (["<p>x</p>"], markup))
+        self.assertIsNone(self.rich.markup_to_html(None))
+
+        message = mock.MagicMock()
+        message.reply_rich = mock.AsyncMock(return_value=object())
+        _drive(self.rich.try_reply_rich(message, "<p>x</p>", reply_markup=markup))
+        self.assertIsNone(message.reply_rich.await_args.kwargs["reply_markup"])
+        self.assertTrue(message.reply_rich.await_args.args[0].html.endswith("</tg-button-row>"))
+
+    def test_list_status_picker_opens_inside_a_rich_card_else_redraws(self):
+        from pyrogram import raw
+
+        from anibot.plugins import anilist
+
+        for helper_name in ("cache_get", "cache_set"):
+            patcher = mock.patch.object(anilist, helper_name, mock.AsyncMock(return_value=None))
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        own_row = raw.types.PageBlockButtonRow(buttons=[])
+
+        cq = mock.MagicMock()
+        cq.data = "lsadd_ANIME_101_123"
+        cq.answer = mock.AsyncMock()
+        cq.message.rich_message = object()
+        cq.message.chat.id, cq.message.id = -5, 77
+        anilist._CARD_PICKERS.clear()
+        with mock.patch.object(anilist.rich, "swap_buttons", mock.AsyncMock(return_value=[own_row])) as swap, \
+                mock.patch.object(anilist, "_fetch_media_result", mock.AsyncMock()) as fetch:
+            _drive(anilist.list_update_anilist_btn.__wrapped__(None, cq))
+        fetch.assert_not_awaited()
+        rows = swap.await_args.args[1].inline_keyboard
+        self.assertEqual(rows[0][0].text, "Pick a list status")
+        self.assertIsNotNone(rows[0][0].disabled)
+        self.assertTrue(rows[1][0].callback_data.startswith("lsas_"))
+        self.assertEqual(rows[-1][0].callback_data, "progclose_123")
+        self.assertEqual(anilist._CARD_PICKERS[(-5, 77)], {"rows": [own_row]})
+        stored = anilist.cache_set.await_args.args[1]
+        self.assertEqual([row.write() for row in anilist.rich.rows_from_bytes(stored["rows"])], [own_row.write()])
+
+        # Close puts the card's own button rows back.
+        cq.data = "progclose_123"
+        with mock.patch.object(anilist.rich, "swap_buttons", mock.AsyncMock(return_value=[])) as swap:
+            _drive(anilist.progress_btn_cb.__wrapped__(None, cq))
+        self.assertEqual(swap.await_args.kwargs["raw_rows"], [own_row])
+        self.assertNotIn((-5, 77), anilist._CARD_PICKERS)
+
+        cq.data = "lsadd_ANIME_101_123"
+        with mock.patch.object(anilist.rich, "swap_buttons", mock.AsyncMock(return_value=None)), \
+                mock.patch.object(anilist, "_fetch_media_result", mock.AsyncMock(return_value=("u", "c"))) as fetch, \
+                mock.patch.object(anilist, "_resolve_auth_user", mock.AsyncMock(return_value=9)), \
+                mock.patch.object(anilist, "_refresh_media_message", mock.AsyncMock()) as refresh:
+            _drive(anilist.list_update_anilist_btn.__wrapped__(None, cq))
+        fetch.assert_awaited_once_with("ANIME", 101, None, None, 9, 123, -5)
+        self.assertTrue(refresh.await_args.kwargs["buttons"].inline_keyboard[0][0].callback_data.startswith("lsas_"))
+
+    def test_progress_picker_steps_inside_the_card_without_fetching(self):
+        from pyrogram import raw
+
+        from anibot.plugins import anilist
+
+        for helper_name in ("cache_get", "cache_set"):
+            patcher = mock.patch.object(anilist, helper_name, mock.AsyncMock(return_value=None))
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        own_row = raw.types.PageBlockButtonRow(buttons=[])
+
+        cq = mock.MagicMock()
+        cq.answer = mock.AsyncMock()
+        cq.message.rich_message = object()
+        cq.message.chat.id, cq.message.id = -5, 78
+        anilist._CARD_PICKERS.clear()
+        info = {"type": "ANIME", "progress": 10, "total": None, "aired": 10, "title": "T", "status": "CURRENT"}
+        anilist._CARD_PICKERS[(-5, 78)] = {"rows": [own_row], "info": info}
+        cq.data = "prog_ANIME_5_11_123"
+        with mock.patch.object(anilist.rich, "swap_buttons", mock.AsyncMock(return_value=[])) as swap, \
+                mock.patch.object(anilist, "get_media_progress", mock.AsyncMock()) as fetch:
+            _drive(anilist.progress_btn_cb.__wrapped__(None, cq))
+        fetch.assert_not_awaited()
+        self.assertEqual(swap.await_args.args[1].inline_keyboard[0][0].text, "Episodes: 10 / ? (10 aired)")
+        cq.answer.assert_awaited_with("Pending: 10")  # capped at the aired count
+        self.assertEqual(anilist._CARD_PICKERS[(-5, 78)]["rows"], [own_row])
+
+    def test_swap_buttons_sends_the_message_blocks_back_with_new_rows(self):
+        from pyrogram import raw
+        from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+
+        text_block = raw.types.PageBlockParagraph(text=raw.types.TextPlain(text="hi"))
+        old_row = raw.types.PageBlockButtonRow(buttons=[])
+        photo = raw.types.Photo(id=1, access_hash=2, file_reference=b"r", date=0, sizes=[], dc_id=1)
+        fresh = mock.MagicMock()
+        fresh.raw.rich_message = raw.types.RichMessage(blocks=[text_block, old_row], photos=[photo], documents=[])
+        client = mock.MagicMock()
+        client.get_messages = mock.AsyncMock(return_value=fresh)
+        client.resolve_peer = mock.AsyncMock(return_value="peer")
+        client.invoke = mock.AsyncMock()
+        cq = mock.MagicMock()
+        cq.message._client = client
+        cq.message.rich_message = object()
+        cq.message.chat.id, cq.message.id = -5, 9
+        markup = InlineKeyboardMarkup([[InlineKeyboardButton("Go", callback_data="x_1")]])
+        removed = _drive(self.rich.swap_buttons(cq, markup))
+        self.assertEqual(removed, [old_row])
+        sent = client.invoke.await_args.args[0]
+        self.assertEqual(sent.id, 9)
+        blocks = sent.rich_message.blocks
+        self.assertIs(blocks[0], text_block)
+        self.assertEqual(blocks[1].buttons[0].type.data, b"x_1")
+        self.assertEqual(sent.rich_message.photos[0].id, 1)
+        cq.message.rich_message = None
+        self.assertIsNone(_drive(self.rich.swap_buttons(cq, markup)))
 
 
 if __name__ == "__main__":

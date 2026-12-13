@@ -187,7 +187,6 @@ HELP_DICT["Tools"] = """**Other tools**
 
 /app - Open the AniList app: filtered search, schedule, and your list.
 /schedule - What airs on each weekday.
-/watch `<anime>` - Watch order for a series.
 /fillers `<anime>` - Canon and filler episodes.
 /reverse - Reply to a screenshot, GIF, or video to find the anime and episode.
 /sauce - Reply to an image to find the artwork's source.

@@ -10,6 +10,7 @@ from pyrogram.types import (
     Message,
 )
 
+from ..utils import rich
 from ..utils.data_parser import parse_filler, search_filler
 from ..utils.helper import (
     BoundedDict,
@@ -21,7 +22,6 @@ from ..utils.helper import (
     rand_key,
     truncate_text,
 )
-from ..utils.tg import edit_text_safe
 
 FILLERS: BoundedDict = BoundedDict(maxsize=300)
 _MAX_FILLER_BUTTONS = 45
@@ -44,6 +44,26 @@ def _format_filler_text(title: str, result: dict | None) -> str:
         lines.append(f"\n**Anime Canon episodes:**\n{data.get('ac_ep') or 'None'}")
 
     return truncate_text("\n".join(lines))
+
+
+def _filler_rich_html(title: str, result: dict | None) -> str:
+    """Heading plus an Episodes table: canon first, fillers last, so skippers read top-down."""
+    data = result or {}
+    rows = [
+        ("📗 Manga canon", data.get("total_ep")),
+        ("📘 Mixed canon/filler", data.get("mixed_ep")),
+    ]
+    if data.get("ac_ep") is not None:
+        rows.append(("📙 Anime canon", data.get("ac_ep")))
+    rows.append(("🚫 Filler", data.get("filler_ep")))
+    return rich.join(
+        rich.heading(f"Fillers · {rich.esc(title)}", 3),
+        rich.table(
+            [(f"<b>{label}</b>", rich.esc(eps) if eps else "<i>None</i>") for label, eps in rows],
+            header=("Type", "Episodes"),
+        ),
+        rich.footer("Source: animefillerlist.com"),
+    )
 
 
 @on_command("fillers")
@@ -77,7 +97,9 @@ async def fillers_cmd(client: Client, message: Message):
             return await message.reply_text(
                 "Could not fetch filler details right now. Try again later."
             )
-        return await message.reply_text(_format_filler_text(title, result))
+        return await rich.reply_rich(
+            message, _filler_rich_html(title, result), _format_filler_text(title, result)
+        )
 
     cache_key = rand_key()
     FILLERS[cache_key] = entries
@@ -133,5 +155,5 @@ async def filler_btn(client: Client, cq: CallbackQuery):
             "Could not fetch filler details right now.", show_alert=True
         )
 
-    await edit_text_safe(cq, _format_filler_text(title, result))
+    await rich.edit_rich(cq, _filler_rich_html(title, result), _format_filler_text(title, result))
     await cq.answer()

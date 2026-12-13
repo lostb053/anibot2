@@ -183,7 +183,7 @@ query ($id: Int) {
     studios(isMain: true) { nodes { id name } }
     tags { name rank isMediaSpoiler isAdult }
     trailer { id site }
-    externalLinks { site url type language isDisabled }
+    externalLinks { site url type language isDisabled icon color }
     relations { edges { relationType node { id type format isAdult title { romaji english } coverImage { large } } } }
     characters(sort: [ROLE, FAVOURITES_DESC], perPage: 12) {
       edges { role node { id name { full } image { large } } }
@@ -509,13 +509,15 @@ class PrefsStore(Protocol):
     async def set(self, user_id: int, prefs: dict) -> None: ...
 
 
-SETTING_KEYS = {"adult": bool}
+SETTING_KEYS = {"adult": bool, "spoiler": bool}
+# adult: show 18+ titles. spoiler: keep 18+ covers blurred until tapped (on by default).
+SETTING_DEFAULTS = {"adult": False, "spoiler": True}
 
 
 async def op_settings(body: dict, user_id: int, prefs: PrefsStore | None) -> dict:
     """The user's Mini App settings, with defaults for unset keys."""
     stored = await prefs.get(user_id) if prefs else {}
-    return {"settings": {key: bool(stored.get(key)) for key in SETTING_KEYS}}
+    return {"settings": {key: bool(stored.get(key, SETTING_DEFAULTS[key])) for key in SETTING_KEYS}}
 
 
 async def op_set_settings(body: dict, user_id: int, prefs: PrefsStore | None) -> dict:
@@ -625,4 +627,7 @@ def register_routes(
 
     app.router.add_get("/app", index)
     app.router.add_get("/app/", index)
+    # Some clients reload the page with POST; answer with the page, not a 405.
+    app.router.add_post("/app", index)
+    app.router.add_post("/app/", index)
     app.router.add_post("/app/api/{op}", api)

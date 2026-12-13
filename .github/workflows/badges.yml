@@ -1,0 +1,38 @@
+name: Badges
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: badges
+  cancel-in-progress: true
+
+jobs:
+  counts:
+    if: github.repository == 'lostb053/anibot2'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Count files and lines of code
+        run: |
+          files=$(git ls-files | wc -l)
+          loc=$(git ls-files -z '*.py' '*.html' '*.js' '*.css' '*.sh' | xargs -0 cat | grep -cv '^[[:space:]]*$')
+          loc_k=$(awk -v n="$loc" 'BEGIN { if (n >= 1000) printf "%.1fk", n / 1000; else print n }')
+          mkdir -p out
+          printf '{"schemaVersion":1,"label":"files","message":"%s","color":"blue"}\n' "$files" > out/files.json
+          printf '{"schemaVersion":1,"label":"lines of code","message":"%s","color":"blue"}\n' "$loc_k" > out/loc.json
+          cat out/*.json
+      - name: Publish to the badges branch
+        run: |
+          cd out
+          git init -q -b badges
+          git config user.name "github-actions[bot]"
+          git config user.email "41898729+github-actions[bot]@users.noreply.github.com"
+          git add .
+          git commit -q -m "Update badges for ${GITHUB_SHA::7}"
+          git push -q -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}" badges

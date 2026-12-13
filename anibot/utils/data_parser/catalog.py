@@ -8,7 +8,7 @@ from typing import Any
 from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from ..helper import chunk_lines, is_sfw_chat
-from ..tg import page_nav_row
+from ..tg import has_next_value, last_page_cb, page_nav_row
 from ._core import (
     _FALLBACK_IMAGE_URL,
     _NOT_FOUND,
@@ -21,10 +21,12 @@ from ._core import (
     _fetch_tag_catalog,
     _format_fuzzy_date,
     _join_lines_within_limit,
+    _linked_title_md,
     _pick_title,
     _query_anilist,
     _resolve_cached_query,
     _safe_int,
+    get_taxonomy_response,
 )
 from .catalog_queries import (
     ALLTOP_QUERY,
@@ -39,6 +41,9 @@ from .catalog_queries import (
 )
 from .queries import WATCH_LINKS_QUERY
 
+# Studios, studio anime, /top and /staff page through at most this many pages.
+MAX_LIST_PAGE = 5
+
 # Shown on character, staff and studio cards the requester has favourited.
 FAV_LINE = "❤️ In your favourites"
 
@@ -51,7 +56,7 @@ async def get_studios(
     auth: bool = False,
 ):
     """Search AniList studios with pagination and optional favourite toggle button."""
-    page_num = max(1, min(5, int(page)))
+    page_num = max(1, min(MAX_LIST_PAGE, int(page)))
     search_term = await _resolve_cached_query(STUDIO_DB, query, "studio")
     if not search_term:
         return ["Not Found"]
@@ -99,12 +104,18 @@ async def get_studios(
             ]
         )
 
-    has_next = bool((page_data.get("pageInfo") or {}).get("hasNextPage"))
+    has_next = has_next_value(page_data.get("pageInfo")) and page_num < MAX_LIST_PAGE
     nav_row = page_nav_row(
         page_num,
         has_next,
         f"pgstudio_{page_num - 1}_{query}_{auth}_{target_user}",
         f"pgstudio_{page_num + 1}_{query}_{auth}_{target_user}",
+        f"pgstudio_1_{query}_{auth}_{target_user}",
+        last_page_cb(
+            page_data.get("pageInfo"),
+            lambda n: f"pgstudio_{n}_{query}_{auth}_{target_user}",
+            MAX_LIST_PAGE,
+        ),
     )
     if nav_row:
         button_rows.append(nav_row)
@@ -123,7 +134,7 @@ async def get_studio_animes(
 ):
     """Fetch paginated anime list produced by a specific AniList studio."""
     studio_id = int(studio_id_arg)
-    page_num = max(1, min(5, int(page)))
+    page_num = max(1, min(MAX_LIST_PAGE, int(page)))
     response = await _query_anilist(
         STUDIO_ANI_QUERY,
         {"id": studio_id, "page": page_num},
@@ -140,19 +151,24 @@ async def get_studio_animes(
     lines = [f"List of animes by {studio_name} studio\n"]
     for edge in edges:
         node = (edge or {}).get("node") or {}
-        anime_title = _pick_title(node.get("title"))
         season_year = node.get("seasonYear")
         year_suffix = f" __({season_year})__" if season_year is not None else ""
-        lines.append(f"⚬ `{anime_title}`{year_suffix}")
+        lines.append(f"⚬ {_linked_title_md(node)}{year_suffix}")
 
     target_user = display_user if display_user else user
-    has_next = bool((media_conn.get("pageInfo") or {}).get("hasNextPage"))
+    has_next = bool((media_conn.get("pageInfo") or {}).get("hasNextPage")) and page_num < MAX_LIST_PAGE
     button_rows: list[list[InlineKeyboardButton]] = []
     nav_row = page_nav_row(
         page_num,
         has_next,
         f"stuani_{page_num - 1}_{studio_id}_{studio_page}_{query}_{auth}_{target_user}",
         f"stuani_{page_num + 1}_{studio_id}_{studio_page}_{query}_{auth}_{target_user}",
+        f"stuani_1_{studio_id}_{studio_page}_{query}_{auth}_{target_user}",
+        last_page_cb(
+            media_conn.get("pageInfo"),
+            lambda n: f"stuani_{n}_{studio_id}_{studio_page}_{query}_{auth}_{target_user}",
+            MAX_LIST_PAGE,
+        ),
     )
     if nav_row:
         button_rows.append(nav_row)
@@ -183,6 +199,65 @@ async def get_all_tags(text: str | None = None) -> list[str]:
     return messages
 
 
+def _code_list(names: list[str]) -> str:
+    return ", ".join(f"<code>{html.escape(name)}</code>" for name in names)
+
+
+async def get_taxonomy_rich(kind: str, want_nsfw: bool = False) -> str | None:
+    """Genres, or tags grouped by AniList category in collapsible sections, as rich HTML.
+
+    Returns None when AniList sent nothing, so the caller keeps the plain listing.
+    `want_nsfw` lists the 18+ tags instead of the rest, like `/gettags nsfw`.
+    """
+    data = (await get_taxonomy_response()).get("data") or {}
+    if kind == "genres":
+        genres = [str(genre) for genre in data.get("GenreCollection") or [] if genre]
+        if not genres:
+            return None
+        rows = [genres[idx : idx + 3] for idx in range(0, len(genres), 3)]
+        cells = "".join(
+            "<tr>" + "".join(f"<td><code>{html.escape(name)}</code></td>" for name in row) + "</tr>"
+            for row in rows
+        )
+        return (
+            f"<h3>🎭 AniList genres ({len(genres)})</h3>"
+            f"<table bordered compact>{cells}</table>"
+            "<footer>Use one with /top, e.g. <code>/top Romance</code></footer>"
+        )
+
+    groups: dict[str, dict[str, list[str]]] = {}
+    total = 0
+    for entry in data.get("MediaTagCollection") or []:
+        if not isinstance(entry, dict) or not entry.get("name"):
+            continue
+        if bool(entry.get("isAdult")) != want_nsfw:
+            continue
+        top, _, sub = str(entry.get("category") or "Other").partition("-")
+        groups.setdefault(top, {}).setdefault(sub, []).append(str(entry["name"]))
+        total += 1
+    if not total:
+        return None
+
+    sections = []
+    for top in sorted(groups):
+        subgroups = groups[top]
+        count = sum(len(names) for names in subgroups.values())
+        body = "".join(
+            (f"<p><b>{html.escape(sub)}</b>: " if sub else "<p>") + _code_list(sorted(names)) + "</p>"
+            for sub, names in sorted(subgroups.items())
+        )
+        sections.append(
+            f"<details><summary><b>{html.escape(top)}</b> · {count}</summary>{body}</details>"
+        )
+    title = "🔞 18+ tags" if want_nsfw else "🏷 AniList tags"
+    hint = "" if want_nsfw else " · <code>/gettags nsfw</code> lists the 18+ ones"
+    return (
+        f"<h3>{title} ({total})</h3>"
+        + "".join(sections)
+        + f"<footer>Tap a category to open it. Use a tag with /top{hint}</footer>"
+    )
+
+
 async def get_all_genres() -> str:
     """Return formatted list of all AniList genres."""
     response = await _query_anilist(GET_GENRES, auth=False)
@@ -207,7 +282,7 @@ async def get_top_animes(
         success, where `is_nsfw` marks an 18+ genre/tag and `markup` holds the page
         buttons (None when there is only one page).
     """
-    page_num = max(1, min(5, _safe_int(page, 1) or 1))
+    page_num = max(1, min(MAX_LIST_PAGE, _safe_int(page, 1) or 1))
     genre_or_tag = (genre_or_tag_arg or "None").strip()
     effective_sfw = bool(sfw) or await is_sfw_chat(cid)
     is_nsfw = False
@@ -249,7 +324,7 @@ async def get_top_animes(
             is_nsfw = genre_or_tag.lower() in nsfw_lower_set
 
     title_lines = [
-        f"⚬ `{_pick_title(item.get('title'))}`"
+        f"⚬ {_linked_title_md(item)}"
         for item in media_items
         if isinstance(item, dict)
     ]
@@ -259,12 +334,14 @@ async def get_top_animes(
         f"{header}" + "\n".join(title_lines) + f"\n\nTotal available animes: `{total_count}`"
     )
 
-    has_next = bool(page_info.get("hasNextPage"))
+    has_next = bool(page_info.get("hasNextPage")) and page_num < MAX_LIST_PAGE
     nav_row = page_nav_row(
         page_num,
         has_next,
         f"topanimu_{genre_or_tag}_{page_num - 1}_{user}",
         f"topanimu_{genre_or_tag}_{page_num + 1}_{user}",
+        f"topanimu_{genre_or_tag}_1_{user}",
+        last_page_cb(page_info, lambda n: f"topanimu_{genre_or_tag}_{n}_{user}", MAX_LIST_PAGE),
     )
     markup = InlineKeyboardMarkup([nav_row]) if nav_row else None
     return [message_text, is_nsfw], markup
@@ -329,14 +406,14 @@ async def get_character(
     native_line = f"__{native_name}__\n" if native_name else ""
     fav_line = f"{FAV_LINE}\n" if is_fav else ""
     caption_text = (
-        f"\n{native_line}"
-        f"(`{full_name}`)\n"
-        f"**ID:** {char_id}\n"
+        f"\n**{full_name}**\n"
+        f"{native_line}\n"
+        f"**ID:** `{char_id}`\n"
         f"{fav_line}"
         f"{va_section}\n"
         f"<a href='{site_url}'>Visit Website</a>"
     )
-    has_next = bool((page_data.get("pageInfo") or {}).get("hasNextPage"))
+    has_next = has_next_value(page_data.get("pageInfo"))
     return image_url, [caption_text, has_next], [char_id, is_fav]
 
 
@@ -427,7 +504,7 @@ async def get_staff(
 
     With `auth`, the request runs as `user` so `is_fav` reflects their favourites.
     """
-    page_num = max(1, min(5, _safe_int(page, 1) or 1))
+    page_num = max(1, min(MAX_LIST_PAGE, _safe_int(page, 1) or 1))
     variables: dict[str, Any] = {"page": page_num}
     query_str = str(query).strip()
     if query_str.isdigit():

@@ -21,7 +21,7 @@ jobs:
           python-version: "3.13"
           cache: pip
       - run: pip install -r requirements.txt
-      - run: pip install --only-binary :all: coverage==7.18.0
+      - run: "pip install --only-binary=:all: coverage==7.18.0"
       # Offline suite: AniList, Telegram and MongoDB are mocked, so no secrets are needed.
       - run: python -W error -m coverage run --source=anibot -m unittest discover -s tests
       - run: python -m coverage xml -o coverage.xml

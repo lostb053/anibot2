@@ -11,7 +11,8 @@ from pyrogram.types import InputMediaPhoto, InputRichMessageMedia, Message, Phot
 
 from .. import DOWN_PATH
 from . import rich
-from .helper import media_to_image, rand_key, take_screen_shot
+from .convert import media_to_image, take_screen_shot
+from .helper import rand_key
 
 logger = logging.getLogger(__name__)
 

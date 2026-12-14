@@ -71,6 +71,7 @@ from .. import (
     get_session,
 )
 from ..utils import rich
+from ..utils.buttons import get_auth_btns, get_btns, get_progress_buttons
 from ..utils.data_parser import (
     get_additional_info,
     get_airing,
@@ -109,10 +110,7 @@ from ..utils.helper import (
     control_user,
     create_oauth_state,
     extract_user_id,
-    get_auth_btns,
-    get_btns,
     get_current_season,
-    get_progress_buttons,
     is_sfw_chat,
     matched_command,
     on_button,

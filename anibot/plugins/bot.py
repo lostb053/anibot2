@@ -45,6 +45,7 @@ from .. import (
     get_session,
 )
 from ..utils import rich
+from ..utils.buttons import get_btns
 from ..utils.data_parser import (
     card_extras_for,
     clear_reference_caches,
@@ -73,7 +74,6 @@ from ..utils.helper import (
     clear_guard_caches,
     clog,
     forget_known_group,
-    get_btns,
     get_thread_id,
     invalidate_disabled_cmds_cache,
     invalidate_sfw_cache,

@@ -10,15 +10,9 @@ from pyrogram.errors import MessageNotModified
 from pyrogram.types import CallbackQuery, LinkPreviewOptions, Message
 
 from ..utils import rich
+from ..utils.buttons import get_btns
 from ..utils.data_parser import get_scheduled_rich
-from ..utils.helper import (
-    callback_text,
-    extract_user_id,
-    get_btns,
-    on_button,
-    on_command,
-    truncate_text,
-)
+from ..utils.helper import callback_text, extract_user_id, on_button, on_command, truncate_text
 from ..utils.tg import edit_text_safe
 
 

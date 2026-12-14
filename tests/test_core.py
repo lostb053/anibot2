@@ -545,7 +545,7 @@ class TestProgressButtons(unittest.TestCase):
         return [btn.text for btn in markup.inline_keyboard[row]]
 
     def test_progress_buttons_scale_with_total(self):
-        from anibot.utils.helper import get_progress_buttons
+        from anibot.utils.buttons import get_progress_buttons
 
         kb_8 = get_progress_buttons("ANIME", 1, 2, 8, 99)
         self.assertEqual(self._labels(kb_8, 0), ["+1"])
@@ -560,7 +560,7 @@ class TestProgressButtons(unittest.TestCase):
         self.assertEqual(kb_1200.inline_keyboard[2][0].text, "Set 0")
 
     def test_unknown_total_none_offers_all_steps_without_upper_clamp(self):
-        from anibot.utils.helper import get_progress_buttons
+        from anibot.utils.buttons import get_progress_buttons
 
         kb = get_progress_buttons("ANIME", 7, 12, None, 99)
         self.assertEqual(self._labels(kb, 0), ["+1", "+10", "+100", "+1000"])
@@ -568,7 +568,7 @@ class TestProgressButtons(unittest.TestCase):
         self.assertEqual(kb.inline_keyboard[0][3].callback_data, "prog_ANIME_7_1012_99")
 
     def test_placeholder_total_zero_behaves_like_unknown(self):
-        from anibot.utils.helper import get_progress_buttons
+        from anibot.utils.buttons import get_progress_buttons
 
         kb = get_progress_buttons("MANGA", 7, 3, 0, 99)
         self.assertEqual(self._labels(kb, 0), ["+1", "+10", "+100", "+1000"])
@@ -576,7 +576,7 @@ class TestProgressButtons(unittest.TestCase):
         self.assertEqual(kb.inline_keyboard[0][0].callback_data, "prog_MANGA_7_4_99")
 
     def test_decrements_clamp_at_zero(self):
-        from anibot.utils.helper import get_progress_buttons
+        from anibot.utils.buttons import get_progress_buttons
 
         kb = get_progress_buttons("ANIME", 7, 3, 24, 99)
         neg = {btn.text: btn.callback_data for btn in kb.inline_keyboard[1]}
@@ -585,7 +585,7 @@ class TestProgressButtons(unittest.TestCase):
         self.assertEqual(kb.inline_keyboard[2][0].callback_data, "prog_ANIME_7_0_99")
 
     def test_callback_data_fits_telegram_limit(self):
-        from anibot.utils.helper import get_progress_buttons
+        from anibot.utils.buttons import get_progress_buttons
 
         kb = get_progress_buttons("MANGA", 999999, 5, None, CHANNEL_ID)
         for data in _all_callback_data(kb):
@@ -618,7 +618,7 @@ class TestHelperUtilities(unittest.TestCase):
         self.assertEqual(chunk_lines(["x" * 12, "y"], 5), ["x" * 12, "y"])
 
     def test_get_btns_worst_case_callback_lengths(self):
-        from anibot.utils.helper import get_btns
+        from anibot.utils.buttons import get_btns
 
         anime_result = (
             "https://img/1",
@@ -649,7 +649,7 @@ class TestHelperUtilities(unittest.TestCase):
         self.assertIn("Progress", relation_labels)
 
     def test_scheduled_buttons_bounds(self):
-        from anibot.utils.helper import get_btns
+        from anibot.utils.buttons import get_btns
 
         monday = get_btns("SCHEDULED", 5, [0])
         sunday = get_btns("SCHEDULED", 5, [6])
@@ -1199,13 +1199,13 @@ class TestOAuthCodeExchange(unittest.TestCase):
 
 
 class TestMediaToImage(unittest.TestCase):
-    """Pin every branch of helper.media_to_image (download, sticker/video conversion, failures)."""
+    """Pin every branch of convert.media_to_image (download, sticker/video conversion, failures)."""
 
     def setUp(self):
 
-        from anibot.utils import helper
+        from anibot.utils import convert
 
-        self.helper = helper
+        self.convert = convert
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
 
@@ -1232,12 +1232,12 @@ class TestMediaToImage(unittest.TestCase):
 
         client.download_media = mock.AsyncMock(side_effect=download)
         replace = os.replace if replace_ok else mock.MagicMock(side_effect=OSError)
-        with mock.patch.object(self.helper, "DOWN_PATH", tmp), \
-                mock.patch.object(self.helper, "_exec_args", mock.AsyncMock(side_effect=make_output)), \
-                mock.patch.object(self.helper, "take_screen_shot", mock.AsyncMock(side_effect=make_output)), \
-                mock.patch.object(self.helper.asyncio, "sleep", mock.AsyncMock()), \
-                mock.patch.object(self.helper.os, "replace", replace):
-            result = _drive(self.helper.media_to_image(client, None, status, replied))
+        with mock.patch.object(self.convert, "DOWN_PATH", tmp), \
+                mock.patch.object(self.convert, "_exec_args", mock.AsyncMock(side_effect=make_output)), \
+                mock.patch.object(self.convert, "take_screen_shot", mock.AsyncMock(side_effect=make_output)), \
+                mock.patch.object(self.convert.asyncio, "sleep", mock.AsyncMock()), \
+                mock.patch.object(self.convert.os, "replace", replace):
+            result = _drive(self.convert.media_to_image(client, None, status, replied))
         edits = [c.args[0] for c in status.edit_text.await_args_list]
         leftovers = sorted(name.rsplit(".", 1)[-1] for name in os.listdir(tmp))
         suffix = os.path.splitext(result)[1] if result else None
@@ -1529,7 +1529,7 @@ class TestNewAniListFeatures(unittest.TestCase):
         self.assertEqual([parse(v) for v in ("-1", "10.5", "8.25", "x")], [None] * 4)
 
     def test_score_button_only_for_listed_entries(self):
-        from anibot.utils.helper import get_auth_btns
+        from anibot.utils.buttons import get_auth_btns
 
         listed = [b.callback_data for b in get_auth_btns("ANIME", 5, [101, True, 9, False])]
         unlisted = [b.callback_data for b in get_auth_btns("ANIME", 5, [101, False, "", False])]
@@ -1667,23 +1667,23 @@ class TestResourceUse(unittest.TestCase):
 
     @async_test
     async def test_pic_queue_pruned_with_one_query(self):
-        from anibot.utils import helper
+        from anibot.utils import pic_cache
 
         queue = ["https://a", "https://b", "https://c"]
         pic_db = self._cursor([{"_id": "https://b"}])
-        with mock.patch.object(helper, "PIC_DB", pic_db), mock.patch.object(helper, "PIC_LS", queue):
-            await helper.remove_useless_elements()
+        with mock.patch.object(pic_cache, "PIC_DB", pic_db), mock.patch.object(pic_cache, "PIC_LS", queue):
+            await pic_cache.remove_useless_elements()
         self.assertEqual(queue, ["https://a", "https://c"])
         pic_db.find.assert_called_once()
         self.assertEqual(set(pic_db.find.call_args.args[0]["_id"]["$in"]), {"https://a", "https://b", "https://c"})
 
     @async_test
     async def test_empty_pic_queue_skips_database(self):
-        from anibot.utils import helper
+        from anibot.utils import pic_cache
 
         pic_db = self._cursor([])
-        with mock.patch.object(helper, "PIC_DB", pic_db), mock.patch.object(helper, "PIC_LS", []):
-            await helper.remove_useless_elements()
+        with mock.patch.object(pic_cache, "PIC_DB", pic_db), mock.patch.object(pic_cache, "PIC_LS", []):
+            await pic_cache.remove_useless_elements()
         pic_db.find.assert_not_called()
 
     @async_test
@@ -2329,9 +2329,9 @@ class TestTelegramHelpers(unittest.TestCase):
         self.assertIsNone(self.tg.search_last_page(True))
         self.assertEqual(self.tg.search_last_page(7), 7)
         self.assertIsNone(self.tg.last_page_cb({"lastPage": "x"}, str))
-        from anibot.utils import helper
+        from anibot.utils import buttons
 
-        rows = helper._pagination_buttons("ANIME", "_q", 2, 7, False, 1)
+        rows = buttons._pagination_buttons("ANIME", "_q", 2, 7, False, 1)
         self.assertEqual([b.callback_data for b in rows[0]][-1], "page_ANIME_q_7_False_1")
         self.assertEqual([b.text for b in rows[0]], ["Prev", "Next", "»"])
 

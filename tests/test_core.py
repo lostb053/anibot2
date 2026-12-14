@@ -3406,10 +3406,17 @@ class TestBotPlugin(unittest.TestCase):
         helper.remember_sfw_state(-100, True)
         names = ("SFW_GROUPS", "NSFW_UNSPOILED_GROUPS", "DISABLED_CMDS", "AIRING_GROUPS", "HEADLINES_GROUPS",
                  "MAL_HEADLINES_GROUPS", "CRUNCHY_GROUPS", "TOPIC_GROUPS", "GROUPS")
+        seen_mid_purge = []
+
+        async def registry_delete(_doc):
+            seen_mid_purge.append(helper._SFW_TTL_CACHE.get(-100, (None,))[0])
+
         with contextlib.ExitStack() as stack:
             for name in names:
                 stack.enter_context(mock.patch.object(self.bot, name, mock.AsyncMock()))
+            self.bot.GROUPS.delete_one = mock.AsyncMock(side_effect=registry_delete)
             await self.bot._purge_group(-100)
+        self.assertEqual(seen_mid_purge, [True])  # old filter still cached until the purge ends
         self.assertNotIn(-100, helper._KNOWN_GROUPS)
         self.assertNotIn(-100, helper._SFW_TTL_CACHE)
 

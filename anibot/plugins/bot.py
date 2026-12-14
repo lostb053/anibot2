@@ -319,20 +319,21 @@ async def _purge_group(group_id) -> None:
     """Delete every record of a group the bot can no longer reach.
 
     Settings first and the registry entry last, so an interrupted cleanup
-    still lists this group on the next run.
+    still lists this group on the next run. Cached settings are dropped only
+    once every row is gone, so the group keeps its old 18+ filter until then.
     """
     await SFW_GROUPS.delete_one({"_id": int(group_id)})
-    invalidate_sfw_cache(group_id)
     await NSFW_UNSPOILED_GROUPS.delete_one({"_id": int(group_id)})
-    invalidate_spoiler_cache(group_id)
     await DISABLED_CMDS.delete_one({"_id": group_id})
-    invalidate_disabled_cmds_cache(group_id)
     await AIRING_GROUPS.delete_one({"_id": group_id})
     await HEADLINES_GROUPS.delete_one({"_id": group_id})
     await MAL_HEADLINES_GROUPS.delete_one({"_id": group_id})
     await CRUNCHY_GROUPS.delete_one({"_id": group_id})
     await TOPIC_GROUPS.delete_one({"_id": group_id})
     await GROUPS.delete_one({"_id": group_id})
+    invalidate_sfw_cache(group_id)
+    invalidate_spoiler_cache(group_id)
+    invalidate_disabled_cmds_cache(group_id)
     forget_known_group(group_id)
 
 

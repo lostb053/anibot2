@@ -4920,16 +4920,16 @@ class TestRichMessages(unittest.TestCase):
         self.assertIn("<td><code>Action</code></td><td><code>Comedy</code></td>", genres)
 
     def test_inline_cards_are_rich_with_plain_fallback_kept(self):
-        from anibot.plugins import anilist
+        from anibot.plugins import anilist_inline
 
         item = {
             "id": 154587, "idMal": 52991, "title": {"romaji": "Sousou no Frieren", "english": "Frieren"},
             "format": "TV", "status": "FINISHED", "averageScore": 90, "episodes": 28,
             "genres": ["Adventure", "Drama"], "description": "An elf <br>mage.", "siteUrl": "https://anilist.co/anime/154587",
         }
-        article = anilist._media_inline_article(item, "ANIME", "bot")
+        article = anilist_inline._media_inline_article(item, "ANIME", "bot")
         content = article.input_message_content
-        self.assertIsInstance(content, anilist.InputRichMessageContent)
+        self.assertIsInstance(content, anilist_inline.InputRichMessageContent)
         rich_html = content.rich_message.html
         self.assertTrue(rich_html.startswith('<img src="https://img.anili.st/media/154587"/><h3>'))
         self.assertIn("<tr><td><b>MAL ID</b></td><td><code>52991</code></td></tr>", rich_html)
@@ -4937,14 +4937,14 @@ class TestRichMessages(unittest.TestCase):
         self.assertIn("Frieren", article.plain_fallback[0].message_text)
 
         with mock.patch.object(self.rich, "RICH_ENABLED", False):
-            plain_article = anilist._media_inline_article(item, "ANIME", "bot")
-        self.assertNotIsInstance(plain_article.input_message_content, anilist.InputRichMessageContent)
+            plain_article = anilist_inline._media_inline_article(item, "ANIME", "bot")
+        self.assertNotIsInstance(plain_article.input_message_content, anilist_inline.InputRichMessageContent)
         self.assertFalse(hasattr(plain_article, "plain_fallback"))
 
     def test_user_stats_become_one_table_per_section(self):
-        from anibot.plugins import anilist
+        from anibot.plugins import anilist_inline
 
-        html_out = anilist._stats_md_to_rich(
+        html_out = anilist_inline._stats_md_to_rich(
             "\n**Anime Stats**:\n\nTotal Anime Watched: `12`\n\n**Manga Stats**:\n\nTotal Manga Read: `3`\n"
         )
         self.assertEqual(html_out.count("<table"), 2)

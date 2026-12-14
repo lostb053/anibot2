@@ -144,7 +144,7 @@ async def _status_text() -> str:
 
 
 @on_command("generatesession", only=OWNER_ONLY & PRIVATE_ONLY, edited=False)
-async def generatesession_cmd(client: Client, message: Message):
+async def generatesession_cmd(_client: Client, message: Message):
     """Start the login conversation, or show / clear the stored session."""
     user_id = message.from_user.id
     arg = ((message.text or "").split(maxsplit=1) + [""])[1].strip().lower()
@@ -316,7 +316,7 @@ async def _run_login_step(message: Message, user_id: int, state: LoginState, tex
 
 
 @anibot.on_message(login_reply_filter & OWNER_ONLY & filters.text, group=-1)
-async def login_reply(client: Client, message: Message):
+async def login_reply(_client: Client, message: Message):
     """Read the owner's answers while a /generatesession login is running."""
     user_id = message.from_user.id
     state = _LOGINS.get(user_id)

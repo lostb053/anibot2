@@ -417,7 +417,7 @@ async def _load_sauce_frames(cache_key: str) -> list | None:
 
 
 @on_button(r"^sauce_(.*)")
-async def sauce_cb(client: Client, cq: CallbackQuery):
+async def sauce_cb(_client: Client, cq: CallbackQuery):
     """Paginate through cached SauceNAO matches."""
     parsed = _parse_sauce_callback(callback_text(cq))
     if not parsed:

@@ -204,7 +204,7 @@ _GIT_ACTIONS = {
 
 # Owner only and private chat only: anywhere else the bot does not react to /git at all.
 @on_command("git", only=OWNER_ONLY & PRIVATE_ONLY, edited=False)
-async def git_cmd(client: HanabiClient, message: Message):
+async def git_cmd(_client: HanabiClient, message: Message):
     """Owner, private chat: show help or store the repo, branch and token for self-update."""
     parts = (message.text or "").split(maxsplit=2)
     action = parts[1].lower() if len(parts) > 1 else ""

@@ -602,7 +602,7 @@ def _trace_media_item(
 
 
 @on_button(r"^tracech_(.*)")
-async def tracemoe_btn(client: Client, cq: CallbackQuery):
+async def tracemoe_btn(_client: Client, cq: CallbackQuery):
     """Paginate through cached trace.moe search matches."""
     parsed = _parse_trace_callback(callback_text(cq))
     if parsed is None:

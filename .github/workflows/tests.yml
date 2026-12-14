@@ -11,12 +11,22 @@ permissions:
 jobs:
   unittest:
     runs-on: ubuntu-latest
+    env:
+      # Repository secret from Codacy (Settings > Coverage). Empty on fork PRs, so the upload is skipped there.
+      CODACY_PROJECT_TOKEN: ${{ secrets.CODACY_PROJECT_TOKEN }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
           cache: pip
-      - run: pip install -r requirements.txt
+      - run: pip install -r requirements.txt coverage==7.18.0
       # Offline suite: AniList, Telegram and MongoDB are mocked, so no secrets are needed.
-      - run: python -W error -m unittest discover -s tests
+      - run: python -W error -m coverage run --source=anibot -m unittest discover -s tests
+      - run: python -m coverage xml -o coverage.xml
+      - name: Codacy Coverage Reporter
+        if: env.CODACY_PROJECT_TOKEN != ''
+        uses: codacy/codacy-coverage-reporter-action@89d6c85cfafaec52c72b6c5e8b2878d33104c699 # v1.3.0
+        with:
+          project-token: ${{ env.CODACY_PROJECT_TOKEN }}
+          coverage-reports: coverage.xml

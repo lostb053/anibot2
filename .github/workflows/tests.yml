@@ -10,11 +10,8 @@ permissions:
 
 jobs:
   unittest:
+    # Runs the PR's code, so it gets no secrets.
     runs-on: ubuntu-latest
-    env:
-      # Only whether the Codacy token (repository secret CODACY_PROJECT_TOKEN) is set, never its value.
-      # It is unset on fork PRs, so the upload is skipped there.
-      HAS_CODACY_TOKEN: ${{ secrets.CODACY_PROJECT_TOKEN != '' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -26,6 +23,25 @@ jobs:
       # Offline suite: AniList, Telegram and MongoDB are mocked, so no secrets are needed.
       - run: python -W error -m coverage run --source=anibot -m unittest discover -s tests
       - run: python -m coverage xml -o coverage.xml
+      - uses: actions/upload-artifact@v4
+        with:
+          name: coverage
+          path: coverage.xml
+          retention-days: 1
+
+  coverage-upload:
+    # Holds the Codacy token but runs no code from the repository: it only uploads the report.
+    needs: unittest
+    runs-on: ubuntu-latest
+    env:
+      # Only whether the Codacy token (repository secret CODACY_PROJECT_TOKEN) is set, never its value.
+      # It is unset on fork PRs, so the upload is skipped there.
+      HAS_CODACY_TOKEN: ${{ secrets.CODACY_PROJECT_TOKEN != '' }}
+    steps:
+      - uses: actions/download-artifact@v4
+        if: env.HAS_CODACY_TOKEN == 'true'
+        with:
+          name: coverage
       - name: Codacy Coverage Reporter
         if: env.HAS_CODACY_TOKEN == 'true'
         uses: codacy/codacy-coverage-reporter-action@89d6c85cfafaec52c72b6c5e8b2878d33104c699 # v1.3.0

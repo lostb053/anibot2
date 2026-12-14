@@ -4967,6 +4967,25 @@ class TestRichMessages(unittest.TestCase):
         self.assertNotIsInstance(plain_article.input_message_content, anilist_inline.InputRichMessageContent)
         self.assertFalse(hasattr(plain_article, "plain_fallback"))
 
+    def test_inline_answer_retries_with_plain_fallback(self):
+        from anibot.plugins import anilist_inline
+
+        keyboard = SimpleNamespace(name="keyboard")
+        rich = SimpleNamespace(name="rich")
+        plain = SimpleNamespace(name="plain")
+        article = SimpleNamespace(input_message_content=rich, reply_markup=keyboard, plain_fallback=(plain, None))
+        sent = []
+
+        async def answer(results, cache_time, is_personal):
+            # Capture at call time: the retry mutates the same article objects.
+            sent.append(([(a.input_message_content, a.reply_markup) for a in results], cache_time, is_personal))
+            if len(sent) == 1:
+                raise anilist_inline.RPCError()
+
+        query = SimpleNamespace(answer=answer)
+        _drive(anilist_inline._answer_inline(query, [article], 0, True))
+        self.assertEqual(sent, [([(rich, keyboard)], 0, True), ([(plain, keyboard)], 0, True)])
+
     def test_user_stats_become_one_table_per_section(self):
         from anibot.plugins import anilist_inline
 

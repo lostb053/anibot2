@@ -39,6 +39,17 @@ def _style_name(button: Any) -> str | None:
     return name if name in ("primary", "success", "danger") else None
 
 
+def _raw_style(style_name: str | None) -> Any:
+    """The raw RichButtonStyle for a `_style_name` result (None for an uncoloured button)."""
+    if style_name == "primary":
+        return raw.types.RichButtonStyle(bg_primary=True)
+    if style_name == "success":
+        return raw.types.RichButtonStyle(bg_success=True)
+    if style_name == "danger":
+        return raw.types.RichButtonStyle(bg_danger=True)
+    return None
+
+
 def _button_html(button: Any) -> str | None:
     """One inline keyboard button as <tg-button>, or None for a kind rich messages lack."""
     label = _rich.esc(getattr(button, "text", "") or "")
@@ -129,7 +140,7 @@ def markup_to_raw_rows(reply_markup: Any) -> list[Any] | None:
                 raw.types.PageButton(
                     text=raw.types.TextPlain(text=str(getattr(button, "text", "") or "")),
                     type=button_type,
-                    style=raw.types.RichButtonStyle(**{f"bg_{style_name}": True}) if style_name else None,
+                    style=_raw_style(style_name),
                 )
             )
         if buttons:
@@ -206,7 +217,8 @@ async def swap_buttons(
     message = cq.message
     if not _rich.RICH_BUTTONS or message is None or not _rich.is_rich(message):
         return None
-    client = message._client
+    # The client that received this message; kurigram exposes it only as `_client`.
+    client = message._client  # skipcq: PYL-W0212
     try:
         # Read it fresh from Telegram (not the client's cache, which may predate an edit).
         fresh = await client.get_messages(chat_id=message.chat.id, message_ids=message.id)

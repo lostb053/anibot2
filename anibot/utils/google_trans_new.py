@@ -277,6 +277,39 @@ class GoogleNewTransError(Exception):
         return f"{premise}. Probable cause: {cause}"
 
 
+_NO_TRANSLATION = object()  # this response line holds no translation; keep reading
+
+
+def _translation_from_line(decoded_line: str, pronounce: bool):
+    """The translation in one "MkEWBc" response line, or _NO_TRANSLATION.
+
+    Returns the text (or sentences), or [text, src_pronunciation, tgt_pronunciation]
+    when `pronounce` is set. Malformed data raises KeyError/IndexError/TypeError/ValueError.
+    """
+    outer = list(json.loads(decoded_line))
+    parsed_root = list(json.loads(outer[0][2]))
+    translations = parsed_root[1][0]
+    if len(translations) == 1:
+        if len(translations[0]) <= 5:
+            literal = translations[0][0]
+            return [literal, None, None] if pronounce else literal
+        chunks = [
+            item[0].strip()
+            for item in translations[0][5] or []
+            if item and isinstance(item[0], str)
+        ]
+        translate_text = (" ".join(chunks) + " ") if chunks else ""
+        if not pronounce:
+            return translate_text
+        return [translate_text, *_extract_pronunciation(parsed_root)]
+    if len(translations) == 2:
+        sentences = [item[0] for item in translations if item]
+        if not pronounce:
+            return sentences
+        return [sentences, *_extract_pronunciation(parsed_root)]
+    return _NO_TRANSLATION
+
+
 class google_translator:
     """Google Translate Web RPC client supporting 108 languages (see LANGUAGES)."""
 
@@ -350,33 +383,9 @@ class google_translator:
                     decoded_line = raw_line.decode("utf-8", errors="replace")
                     if "MkEWBc" not in decoded_line:
                         continue
-                    outer = list(json.loads(decoded_line))
-                    parsed_root = list(json.loads(outer[0][2]))
-                    translations = parsed_root[1][0]
-                    if len(translations) == 1:
-                        if len(translations[0]) > 5:
-                            sentences = translations[0][5] or []
-                        else:
-                            literal = translations[0][0]
-                            if not pronounce:
-                                return literal
-                            return [literal, None, None]
-                        chunks = [
-                            item[0].strip()
-                            for item in sentences
-                            if item and isinstance(item[0], str)
-                        ]
-                        translate_text = (" ".join(chunks) + " ") if chunks else ""
-                        if not pronounce:
-                            return translate_text
-                        p_src, p_tgt = _extract_pronunciation(parsed_root)
-                        return [translate_text, p_src, p_tgt]
-                    if len(translations) == 2:
-                        sentences = [item[0] for item in translations if item]
-                        if not pronounce:
-                            return sentences
-                        p_src, p_tgt = _extract_pronunciation(parsed_root)
-                        return [sentences, p_src, p_tgt]
+                    result = _translation_from_line(decoded_line, pronounce)
+                    if result is not _NO_TRANSLATION:
+                        return result
         except requests.exceptions.ConnectTimeout:
             raise
         except requests.exceptions.HTTPError as exc:

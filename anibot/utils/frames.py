@@ -11,7 +11,8 @@ from pyrogram.types import InputMediaPhoto, InputRichMessageMedia, Message, Phot
 
 from .. import DOWN_PATH
 from . import rich
-from .helper import media_to_image, rand_key, take_screen_shot
+from .convert import media_to_image, take_screen_shot
+from .helper import rand_key
 
 logger = logging.getLogger(__name__)
 
@@ -82,7 +83,7 @@ async def extract_frames(
     downloaded = await client.download_media(
         replied, file_name=os.path.join(DOWN_PATH, f"{rand_key()}_{replied.id}")
     )
-    if not downloaded or not os.path.exists(downloaded):
+    if not isinstance(downloaded, str) or not os.path.exists(downloaded):
         await _show_failure(status_msg, "Failed to download media.")
         return []
 
@@ -160,7 +161,8 @@ async def upload_frame(client: Client, chat_id: int, frame_path: str) -> str | N
         raw_photo = getattr(uploaded, "photo", None)
         if not isinstance(raw_photo, raw.types.Photo):
             return None
-        photo = Photo._parse(client, raw_photo)
+        # kurigram has no public parser for a raw Photo.
+        photo = Photo._parse(client, raw_photo)  # skipcq: PYL-W0212
         return photo.file_id if photo else None
     except (RPCError, OSError, ValueError, AttributeError) as exc:
         logger.warning("Could not upload searched frame %s: %s", frame_path, exc)

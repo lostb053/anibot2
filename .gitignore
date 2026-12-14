@@ -7,3 +7,7 @@ __pycache__/
 *.session-journal
 anibot/downloads/
 .anibot-requirements.sha256
+
+# Coverage
+.coverage
+coverage.xml

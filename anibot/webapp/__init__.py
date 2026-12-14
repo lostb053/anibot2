@@ -31,7 +31,7 @@ _RATE_MAX_CALLS = 20
 _calls: dict[int, deque[float]] = defaultdict(deque)
 _NOT_LINKED = "Link your AniList account with /auth in the bot first."
 _SWEEP_AT = 1000  # past this many tracked users, forget the ones idle for a full window
-_last_sweep = float("-inf")
+_last_sweep: dict[str, float] = {"at": float("-inf")}  # when idle users were last forgotten
 
 MEDIA_TYPES = ("ANIME", "MANGA")
 FORMATS = ("TV", "TV_SHORT", "MOVIE", "SPECIAL", "OVA", "ONA", "MUSIC", "MANGA", "NOVEL", "ONE_SHOT")
@@ -89,11 +89,10 @@ def _sweep_idle_users(current: float) -> None:
 
 def _rate_limited(user_id: int, now: float | None = None) -> bool:
     """Record a call for `user_id`; True when it exceeds _RATE_MAX_CALLS per window (sliding)."""
-    global _last_sweep
     current = time.monotonic() if now is None else now
     # At most one sweep per window, so a crowd of active users can't make every call O(n).
-    if len(_calls) >= _SWEEP_AT and current - _last_sweep >= _RATE_WINDOW_SECONDS:
-        _last_sweep = current
+    if len(_calls) >= _SWEEP_AT and current - _last_sweep["at"] >= _RATE_WINDOW_SECONDS:
+        _last_sweep["at"] = current
         _sweep_idle_users(current)
     calls = _calls[user_id]
     while calls and current - calls[0] > _RATE_WINDOW_SECONDS:
@@ -273,7 +272,7 @@ def _data_or_raise(response: dict) -> dict:
     return data or {}
 
 
-async def op_search(body: dict, user_id: int, query: QueryFn, adult: bool = False) -> dict:
+async def op_search(body: dict, _user_id: int, query: QueryFn, adult: bool = False) -> dict:
     """Filtered AniList search (Discover tab); 18+ titles only when the user opted in."""
     year_from = _int(body, "yearFrom", 1940, 2100)
     year_to = _int(body, "yearTo", 1940, 2100)
@@ -345,7 +344,7 @@ async def op_media(body: dict, user_id: int, query: QueryFn, adult: bool = False
     return {"media": media}
 
 
-async def op_character(body: dict, user_id: int, query: QueryFn, adult: bool = False) -> dict:
+async def op_character(body: dict, _user_id: int, query: QueryFn, adult: bool = False) -> dict:
     """One character's details and the titles they appear in."""
     char_id = _int(body, "id", 1, 10**9)
     character = _data_or_raise(await query(CHARACTER_QUERY, {"id": char_id})).get("Character")
@@ -359,7 +358,7 @@ async def op_character(body: dict, user_id: int, query: QueryFn, adult: bool = F
     return {"character": character}
 
 
-async def op_schedule(body: dict, user_id: int, query: QueryFn, adult: bool = False) -> dict:
+async def op_schedule(body: dict, _user_id: int, query: QueryFn, adult: bool = False) -> dict:
     """Episodes airing in the requested time window."""
     start = _int(body, "start", 1, 2**31 - 90001)
     if start is None:
@@ -389,7 +388,8 @@ async def op_schedule(body: dict, user_id: int, query: QueryFn, adult: bool = Fa
 # its own copy for the same 8 hours.
 TAXONOMY_TTL_SECONDS = 8 * 3600
 _taxonomy_cache: dict[str, Any] = {"data": None, "expires_at": 0.0}
-_taxonomy_source: Callable[[], Awaitable[dict]] | None = None
+# "source": the shared genre/tag response supplier passed to `setup_webapp`, if any.
+_taxonomy_source: dict[str, Callable[[], Awaitable[dict]] | None] = {"source": None}
 
 
 def clear_taxonomy_cache() -> None:
@@ -400,8 +400,9 @@ def clear_taxonomy_cache() -> None:
 
 async def _taxonomy_data(query: QueryFn) -> dict:
     """AniList's GenreCollection and MediaTagCollection, cached for TAXONOMY_TTL_SECONDS."""
-    if _taxonomy_source is not None:
-        return _data_or_raise(await _taxonomy_source())
+    source = _taxonomy_source["source"]
+    if source is not None:
+        return _data_or_raise(await source())
     now = time.monotonic()
     if _taxonomy_cache["data"] is not None and now < _taxonomy_cache["expires_at"]:
         return _taxonomy_cache["data"]
@@ -411,7 +412,7 @@ async def _taxonomy_data(query: QueryFn) -> dict:
     return data
 
 
-async def op_taxonomy(body: dict, user_id: int, query: QueryFn, adult: bool = False) -> dict:
+async def op_taxonomy(_body: dict, _user_id: int, query: QueryFn, adult: bool = False) -> dict:
     """Genre and tag names for the filter pickers (18+ ones only for users who opted in)."""
     data = await _taxonomy_data(query)
     tags = [
@@ -497,7 +498,7 @@ async def op_delete(body: dict, user_id: int, query: QueryFn, is_linked) -> dict
     return {"deleted": True}
 
 
-async def op_me(body: dict, user_id: int, query: QueryFn, is_linked) -> dict:
+async def op_me(_body: dict, user_id: int, query: QueryFn, is_linked) -> dict:
     """The linked AniList profile, or None when the user has not run /auth."""
     return {"viewer": await _viewer(user_id, query, is_linked)}
 
@@ -515,7 +516,7 @@ SETTING_KEYS = {"adult": bool, "spoiler": bool}
 SETTING_DEFAULTS = {"adult": False, "spoiler": True}
 
 
-async def op_settings(body: dict, user_id: int, prefs: PrefsStore | None) -> dict:
+async def op_settings(_body: dict, user_id: int, prefs: PrefsStore | None) -> dict:
     """The user's Mini App settings, with defaults for unset keys."""
     stored = await prefs.get(user_id) if prefs else {}
     return {"settings": {key: bool(stored.get(key, SETTING_DEFAULTS[key])) for key in SETTING_KEYS}}
@@ -595,8 +596,7 @@ def register_routes(
     `taxonomy_source`, when given, supplies the cached genre/tag response so the
     Mini App shares the bot's cache instead of keeping its own.
     """
-    global _taxonomy_source
-    _taxonomy_source = taxonomy_source
+    _taxonomy_source["source"] = taxonomy_source
     # The page is static, so read it on the first visit and reuse it after that.
     # Reading lazily keeps a missing page an /app error rather than a startup failure.
     page_cache: list[str] = []

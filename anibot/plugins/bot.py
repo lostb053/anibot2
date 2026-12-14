@@ -3,15 +3,13 @@
 import asyncio
 import html
 import io
-import os
 import re
-import signal
 import sys
 import time
 import traceback
 from contextlib import suppress
 from datetime import UTC, datetime
-from pathlib import Path
+from typing import Any, cast
 
 import aiohttp
 from natsort import natsorted
@@ -26,7 +24,6 @@ from pyrogram.errors import (
     MessageNotModified,
     PeerIdInvalid,
     RPCError,
-    UserNotParticipant,
 )
 from pyrogram.types import (
     CallbackQuery,
@@ -48,6 +45,7 @@ from .. import (
     get_session,
 )
 from ..utils import rich
+from ..utils.buttons import get_btns
 from ..utils.data_parser import (
     card_extras_for,
     clear_reference_caches,
@@ -70,14 +68,14 @@ from ..utils.helper import (
     PRIVATE_ONLY,
     SFW_GROUPS,
     USER_RATE_LIMITS,
+    callback_text,
+    chat_id_of,
     chunk_lines,
     clear_guard_caches,
     clog,
     forget_known_group,
-    get_btns,
     get_thread_id,
     invalidate_disabled_cmds_cache,
-    invalidate_ignored_user_cache,
     invalidate_sfw_cache,
     invalidate_spoiler_cache,
     nsfw_spoiler,
@@ -189,7 +187,6 @@ _OWNER_HELP_TEXT = (
 )
 
 
-
 async def _is_chat_admin(client: Client, chat_id: int, message: Message) -> bool:
     """Check whether the message sender is a bot owner, group admin/owner, or anonymous chat admin."""
     if message.from_user:
@@ -198,7 +195,7 @@ async def _is_chat_admin(client: Client, chat_id: int, message: Message) -> bool
             return True
         try:
             member = await client.get_chat_member(chat_id, user_id)
-        except (UserNotParticipant, PeerIdInvalid, RPCError):
+        except RPCError:  # UserNotParticipant, PeerIdInvalid included
             return False
         return member.status in (ADMINISTRATOR, CHAT_OWNER)
 
@@ -219,7 +216,7 @@ async def _is_chat_owner(client: Client, chat_id: int, user_id: int) -> bool:
 @on_command("disable", "enable", only=NOT_PRIVATE)
 async def toggle_command_cmd(client: Client, message: Message):
     """Enable or disable specific bot commands in a group chat."""
-    chat_id = message.chat.id
+    chat_id = chat_id_of(message)
     if not await _is_chat_admin(client, chat_id, message):
         return
 
@@ -280,7 +277,7 @@ async def _disable_cmds(chat_id: int | None, current_disabled: list[str], reques
 
 
 @on_command("disabled", only=NOT_PRIVATE)
-async def list_disabled(client: Client, message: Message):
+async def list_disabled(_client: Client, message: Message):
     """List all disabled commands in the current group."""
     disabled_doc = await DISABLED_CMDS.find_one({"_id": message.chat.id})
     raw_cmds = (disabled_doc or {}).get("cmd_list", "").strip()
@@ -412,7 +409,6 @@ async def db_cleanup(client: Client, message: Message):
 
     with suppress(MessageNotModified):
         await status_msg.edit_text(summary)
-
 
 
 def _has_pic(pic: str | None) -> bool:
@@ -567,32 +563,52 @@ async def _handle_start_deeplink(
     return False
 
 
+async def _register_new_user(message: Message, user_id: int) -> None:
+    """Save a first-time /start user and log them to the log channel."""
+    from_user = message.from_user
+    user_title = (
+        (from_user.username or from_user.first_name)
+        if from_user
+        else str(user_id)
+    ) or str(user_id)
+    await USERS.insert_one({"id": user_id, "user": user_title})
+    safe_title = html.escape(user_title)
+    await clog(
+        "ANIBOT",
+        (
+            "New User started bot\n\n"
+            f'<a href="tg://user?id={user_id}">{safe_title}</a>\n'
+            f"ID: <code>{user_id}</code>"
+        ),
+        "NEW_USER",
+    )
+
+
+async def _register_new_group(message: Message, chat_id: int) -> None:
+    """Save a group the bot was just started in and log it to the log channel."""
+    group_title = (
+        getattr(message.chat, "username", None)
+        or getattr(message.chat, "title", None)
+        or str(chat_id)
+    )
+    await GROUPS.insert_one({"_id": chat_id, "grp": group_title})
+    await clog(
+        "ANIBOT",
+        f"Bot added to a new group\n\n{group_title}\nID: `{chat_id}`",
+        "NEW_GROUP",
+    )
+
+
 @on_command("start")
 async def start_(client: Client, message: Message):
     """Handle /start in private chats (including deep links) and groups."""
-    chat_id = message.chat.id
+    chat_id = chat_id_of(message)
     is_private = message.chat.type == ChatType.PRIVATE
     user_id = (message.from_user.id if message.from_user else 0)
 
     if is_private and user_id:
         if user_id not in OWNER and not await USERS.find_one({"id": user_id}):
-            from_user = message.from_user
-            user_title = (
-                (from_user.username or from_user.first_name)
-                if from_user
-                else str(user_id)
-            ) or str(user_id)
-            await USERS.insert_one({"id": user_id, "user": user_title})
-            safe_title = html.escape(user_title)
-            await clog(
-                "ANIBOT",
-                (
-                    "New User started bot\n\n"
-                    f'<a href="tg://user?id={user_id}">{safe_title}</a>\n'
-                    f"ID: <code>{user_id}</code>"
-                ),
-                "NEW_USER",
-            )
+            await _register_new_user(message, user_id)
 
         tokens = (message.text or message.caption or "").split(None, 1)
         if len(tokens) > 1:
@@ -614,17 +630,7 @@ async def start_(client: Client, message: Message):
         )
     else:
         if not await GROUPS.find_one({"_id": chat_id}):
-            group_title = (
-                getattr(message.chat, "username", None)
-                or getattr(message.chat, "title", None)
-                or str(chat_id)
-            )
-            await GROUPS.insert_one({"_id": chat_id, "grp": group_title})
-            await clog(
-                "ANIBOT",
-                f"Bot added to a new group\n\n{group_title}\nID: `{chat_id}`",
-                "NEW_GROUP",
-            )
+            await _register_new_group(message, chat_id)
         await message.reply_text("Bot seems online!!!")
 
 
@@ -763,7 +769,7 @@ async def _send_webapp_button(message: Message) -> None:
 
 
 @on_command("app")
-async def app_cmd(client: Client, message: Message):
+async def app_cmd(_client: Client, message: Message):
     """Open the Telegram Mini App."""
     await _send_webapp_button(message)
 
@@ -815,7 +821,7 @@ async def _connect_one(client: Client, message: Message, chat_id: str, user_id: 
     title = await _chat_title(client, chat_id, message)
     if not await _is_chat_owner(client, int(chat_id), user_id):
         return f"`{chat_id}`: not connected. You must own it, and I must be an admin there."
-    fields = {"usr": user_id, "ownership_verified": True}
+    fields: dict[str, Any] = {"usr": user_id, "ownership_verified": True}
     if title:
         fields["title"] = title[:64]
     # Telegram confirmed the requester owns the chat now, so their link
@@ -882,7 +888,7 @@ async def connect_(client: Client, message: Message):
 
 
 @on_command("connected")
-async def connected_cmd(client: Client, message: Message):
+async def connected_cmd(_client: Client, message: Message):
     """List the chats the sender has connected; in a group, say who connected it."""
     if not message.from_user:
         await message.reply_text(_CONNECT_ANON_TEXT)
@@ -929,11 +935,10 @@ async def connected_cmd(client: Client, message: Message):
     await reply_chunks(message, chunk_lines(entries), parse_mode=ParseMode.HTML)
 
 
-
 @on_button(r"^help_(.*)")
-async def help_dicc_parser(client: Client, cq: CallbackQuery):
+async def help_dicc_parser(_client: Client, cq: CallbackQuery):
     """Show help text for a selected category."""
-    parts = (cq.data or "").split("_")
+    parts = callback_text(cq).split("_")
     if len(parts) < 3:
         await cq.answer()
         return
@@ -950,10 +955,10 @@ async def help_dicc_parser(client: Client, cq: CallbackQuery):
 
 
 @on_button(r"^hlplist_(.*)")
-async def help_list_parser(client: Client, cq: CallbackQuery):
+async def help_list_parser(_client: Client, cq: CallbackQuery):
     """Return to the main help category keyboard."""
     await cq.answer()
-    user_id = (cq.data or "").split("_")[-1]
+    user_id = callback_text(cq).split("_")[-1]
     buttons = help_btns(user_id)
     await rich.edit_rich(cq, _help_intro_rich_html(), _HELP_INTRO_TEXT, reply_markup=buttons)
 
@@ -978,10 +983,10 @@ _STATS_REPO = "lostb053/anibot2"
 
 
 @on_command("stats", only=OWNER_ONLY)
-async def stats_(client: Client, message: Message):
+async def stats_(_client: Client, message: Message):
     """Report database collection counts, GitHub repo metrics, and bot latency."""
     start_ts = time.perf_counter()
-    status_msg = await message.reply_text("Collecting Stats!!!")
+    status_msg = cast(Message, await message.reply_text("Collecting Stats!!!"))
     ping_ms = (time.perf_counter() - start_ts) * 1000
 
     (
@@ -1092,7 +1097,7 @@ async def stats_(client: Client, message: Message):
 @on_command("settopic", only=NOT_PRIVATE)
 async def set_topic_cmd(client: Client, message: Message):
     """Bind or clear forum topic for scheduled feed notifications."""
-    chat_id = message.chat.id
+    chat_id = chat_id_of(message)
     if not await _is_chat_admin(client, chat_id, message):
         return await message.reply_text("Only group admins can configure feed topics.")
 
@@ -1123,7 +1128,7 @@ async def set_topic_cmd(client: Client, message: Message):
 
 
 @on_command("resetcache", only=OWNER_ONLY)
-async def reset_cache_cmd(client: Client, message: Message):
+async def reset_cache_cmd(_client: Client, message: Message):
     """Owner-only: clear in-memory reference and guard caches; each refills on next use.
 
     Caches that hold the state behind buttons already sent (search pages, trace.moe
@@ -1141,7 +1146,7 @@ async def reset_cache_cmd(client: Client, message: Message):
 
 
 @on_command("ping")
-async def pong_(client: Client, message: Message):
+async def pong_(_client: Client, message: Message):
     """Check bot responsiveness and round-trip edit latency."""
     start_ts = time.perf_counter()
     ping_msg = await message.reply_text("Ping...")
@@ -1162,7 +1167,7 @@ async def feed_(client: Client, message: Message):
                 owner_mention = (
                     f'<a href="tg://user?id={OWNER[0]}">{html.escape(owner_user.first_name)}</a>'
                 )
-        except (PeerIdInvalid, RPCError, IndexError):
+        except (RPCError, IndexError):  # PeerIdInvalid is an RPCError
             owner_mention = None
 
     # HTML with the chat escaped, so Markdown markers in an invite link (e.g. "__") stay intact.
@@ -1249,190 +1254,6 @@ async def aexec(code: str, client: Client, message: Message):
     return await namespace["__aexec"](client, message)
 
 
-_TERM_TIMEOUT_SECONDS = 60
-# sudo where a command starts: line start, or after ; & | ( ` $( and optional VAR=value prefixes.
-_SUDO_WORD = re.compile(r"(?:^|[;&|(`\n])\s*(?:[A-Za-z_]\w*=\S*\s+)*sudo(?![\w-])")
-_TERM_KILL_GRACE_SECONDS = 5
-
-
-async def _stop_process_group(process) -> bool:
-    """SIGTERM the command's process group (sudo relays it), then SIGKILL. True if it is gone."""
-    if not hasattr(os, "killpg"):
-        with suppress(ProcessLookupError, OSError):
-            process.kill()
-        return True
-    for sig in (signal.SIGTERM, signal.SIGKILL):
-        with suppress(ProcessLookupError, OSError):
-            os.killpg(process.pid, sig)
-        # The shell may exit before its children, so wait on the whole group.
-        if await _wait_group_gone(process.pid, _TERM_KILL_GRACE_SECONDS):
-            break
-    with suppress(TimeoutError):
-        await asyncio.wait_for(process.wait(), timeout=1)
-    return not _group_has_live_process(process.pid)
-
-
-async def _wait_group_gone(pgid: int, timeout: float) -> bool:
-    """Poll until no live process is left in the group, or the timeout passes."""
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + timeout
-    while _group_has_live_process(pgid):
-        if loop.time() >= deadline:
-            return False
-        await asyncio.sleep(0.1)
-    return True
-
-
-def _group_has_live_process(pgid: int) -> bool:
-    """True if a non-zombie process is still in the group (orphans may never be reaped here)."""
-    try:
-        stats = list(Path("/proc").glob("[0-9]*/stat"))
-    except OSError:
-        stats = []
-    if not stats:
-        try:
-            os.killpg(pgid, 0)
-        except ProcessLookupError:
-            return False
-        except OSError:
-            return True  # EPERM: a root process from sudo is still in the group
-        return True
-    for stat in stats:
-        with suppress(OSError, ValueError, IndexError):
-            fields = stat.read_text().rsplit(")", 1)[1].split()
-            if int(fields[2]) == pgid and fields[0] not in ("Z", "X"):
-                return True
-    return False
-
-
-def _sudo_allowed() -> bool:
-    """sudo in /term is opt-in; the Docker image sets ALLOW_SUDO=true."""
-    return os.environ.get("ALLOW_SUDO", "").strip().lower() in ("1", "true", "yes", "on")
-
-
-@on_command("term", "termwait", only=OWNER_ONLY)
-async def terminal(client: Client, message: Message):
-    """Execute shell command asynchronously (60s timeout for /term; unbounded for /termwait)."""
-    raw_text = message.text or message.caption or ""
-    parts = raw_text.split(None, 1)
-    cmd_head = parts[0].split("@", 1)[0].lower() if parts else ""
-    is_termwait = cmd_head.endswith("termwait")
-    if len(parts) < 2 or not parts[1].strip():
-        usage_cmd = "termwait" if is_termwait else "term"
-        await message.reply_text(f"Usage: `/{usage_cmd} echo owo`")
-        return
-
-    command_str = parts[1].strip()
-    if _SUDO_WORD.search(command_str) and not _sudo_allowed():
-        await message.reply_text("sudo is off. Set `ALLOW_SUDO=true` in `.env` and restart to allow it.")
-        return
-    try:
-        process = await asyncio.create_subprocess_shell(
-            command_str,
-            # No terminal to answer prompts: apt/dpkg must not ask, and sudo keeps this var.
-            env={**os.environ, "DEBIAN_FRONTEND": "noninteractive"},
-            stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            # Own process group, so a timeout can stop the commands the shell started too.
-            start_new_session=True,
-        )
-        try:
-            if is_termwait:
-                stdout_bytes, stderr_bytes = await process.communicate()
-            else:
-                stdout_bytes, stderr_bytes = await asyncio.wait_for(
-                    process.communicate(), timeout=_TERM_TIMEOUT_SECONDS
-                )
-        except TimeoutError:
-            stopped = await _stop_process_group(process)
-            outcome = (
-                "was terminated"
-                if stopped
-                else "was signalled, but part of it may still be running (check with <code>ps -ef</code>)"
-            )
-            await message.reply_text(
-                f"<b>Timeout:</b> Command exceeded {_TERM_TIMEOUT_SECONDS}s and {outcome}. "
-                "Use <code>/termwait</code> for commands without a timeout.",
-                parse_mode=ParseMode.HTML,
-            )
-            return
-    except Exception:
-        error_trace = traceback.format_exc()
-        await message.reply_text(
-            f"<b>Error:</b>\n<pre>{html.escape(error_trace[:3900])}</pre>",
-            parse_mode=ParseMode.HTML,
-        )
-        return
-
-    stdout_text = stdout_bytes.decode("utf-8", errors="replace").strip()
-    stderr_text = stderr_bytes.decode("utf-8", errors="replace").strip()
-    combined_parts = [chunk for chunk in (stdout_text, stderr_text) if chunk]
-    output = "\n".join(combined_parts)
-
-    if not output:
-        await message.reply_text("**Output:**\n`No Output`")
-        return
-
-    formatted_html = f"<b>Output:</b>\n<pre>{html.escape(output)}</pre>"
-    if len(formatted_html) > 4096:
-        with io.BytesIO(output.encode("utf-8")) as out_buf:
-            out_buf.name = "output.txt"
-            await message.reply_document(
-                document=out_buf,
-                caption="`Output file`",
-            )
-        return
-
-    await message.reply_text(formatted_html, parse_mode=ParseMode.HTML)
-
-
-def _resolve_target_user_id(message: Message) -> int | None:
-    parts = (message.text or "").split(maxsplit=1)
-    if len(parts) > 1:
-        token = parts[1].strip().split()[0]
-        if token.lstrip("-").isdigit():
-            return int(token)
-    replied = message.reply_to_message
-    if replied and replied.from_user:
-        return replied.from_user.id
-    return None
-
-
-@on_command("ban", only=OWNER_ONLY, edited=False)
-async def ban_user_cmd(client: Client, message: Message):
-    """Blacklist a user from using the bot by reply or user ID."""
-    target_id = _resolve_target_user_id(message)
-    if target_id is None:
-        await message.reply_text("Reply to a user or provide a numeric user ID.")
-        return
-    if target_id in OWNER:
-        await message.reply_text("Cannot ban an owner.")
-        return
-    await IGNORE.update_one(
-        {"_id": target_id}, {"$setOnInsert": {"_id": target_id}}, upsert=True
-    )
-    invalidate_ignored_user_cache(target_id)
-    await clog("ANIBOT", f"UserID: {target_id}", "BAN")
-    await message.reply_text(f"Banned user `{target_id}`.")
-
-
-@on_command("unban", only=OWNER_ONLY, edited=False)
-async def unban_user_cmd(client: Client, message: Message):
-    """Remove a user from the bot blacklist by reply or user ID."""
-    target_id = _resolve_target_user_id(message)
-    if target_id is None:
-        await message.reply_text("Reply to a user or provide a numeric user ID.")
-        return
-    res = await IGNORE.delete_one({"_id": target_id})
-    invalidate_ignored_user_cache(target_id)
-    if res.deleted_count:
-        await clog("ANIBOT", f"UserID: {target_id}", "UNBAN")
-        await message.reply_text(f"Unbanned user `{target_id}`.")
-    else:
-        await message.reply_text(f"User `{target_id}` was not banned.")
-
-
 async def migrate_group_settings(old_id: int, new_id: int) -> int:
     """Move a group's stored settings from its old chat ID to its new one.
 
@@ -1484,10 +1305,11 @@ async def migrate_group_settings(old_id: int, new_id: int) -> int:
 @anibot.on_message(filters.migrate_to_chat_id | filters.migrate_from_chat_id, group=-1)
 async def group_migrated(client: Client, message: Message):
     """Carry /settings, disabled commands and feeds over when a group becomes a supergroup."""
+    chat_id = chat_id_of(message)
     if message.migrate_to_chat_id:
-        old_id, new_id = message.chat.id, message.migrate_to_chat_id
+        old_id, new_id = chat_id, message.migrate_to_chat_id
     else:
-        old_id, new_id = message.migrate_from_chat_id, message.chat.id
+        old_id, new_id = message.migrate_from_chat_id or 0, chat_id
     moved = await migrate_group_settings(int(old_id), int(new_id))
     if moved:
         with suppress(RPCError):

@@ -96,6 +96,30 @@ def _patch_dp(name, new=mock.DEFAULT, **kwargs):
         yield new
 
 
+@contextlib.contextmanager
+def _patch_anilist(name, new=mock.DEFAULT, **kwargs):
+    """Patch `name` in every AniList plugin module that holds it.
+
+    The AniList plugin is split into modules that import shared helpers by name,
+    so patching only `anilist` would miss the copies the other modules use.
+    """
+    from anibot.plugins import anilist, anilist_common, anilist_inline
+
+    modules = (anilist, anilist_common, anilist_inline)
+    try:
+        original = next(getattr(module, name) for module in modules if hasattr(module, name))
+    except StopIteration:
+        raise AttributeError(f"no AniList plugin module has {name!r}") from None
+    if new is mock.DEFAULT:
+        factory = mock.AsyncMock if inspect.iscoroutinefunction(original) else mock.MagicMock
+        new = factory(**kwargs)
+    with contextlib.ExitStack() as stack:
+        for module in modules:
+            if getattr(module, name, None) is original:
+                stack.enter_context(mock.patch.object(module, name, new))
+        yield new
+
+
 class _Filter:
     """Composable stand-in for pyrogram filters (supports &, |, ~ and calling)."""
 
@@ -146,7 +170,7 @@ def _install_pyrogram_client() -> None:
     pyrogram = _register("pyrogram", types.ModuleType("pyrogram"))
 
     class Client:
-        def __init__(self, name="client", *args, **kwargs):
+        def __init__(self, name="client", **kwargs):
             self.name = name
             self.me = None
 
@@ -198,8 +222,8 @@ def _install_pyrogram_errors() -> None:
         pass
 
     class FloodWait(RPCError):
-        def __init__(self, value: int = 0, *args):
-            super().__init__(value, *args)
+        def __init__(self, value: int = 0):
+            super().__init__(value)
             self.value = value
 
     errors_mod.RPCError = RPCError
@@ -336,7 +360,8 @@ def _drive(coro):
     try:
         coro.send(None)
     except StopIteration as stop:
-        return stop.value
+        # Same as stop.value; static analysers infer .value as None and flag unpacking.
+        return next(iter(stop.args), None)
     coro.close()
     raise AssertionError("coroutine suspended on real I/O; mock the awaited call")
 
@@ -523,7 +548,7 @@ class TestProgressButtons(unittest.TestCase):
         return [btn.text for btn in markup.inline_keyboard[row]]
 
     def test_progress_buttons_scale_with_total(self):
-        from anibot.utils.helper import get_progress_buttons
+        from anibot.utils.buttons import get_progress_buttons
 
         kb_8 = get_progress_buttons("ANIME", 1, 2, 8, 99)
         self.assertEqual(self._labels(kb_8, 0), ["+1"])
@@ -538,7 +563,7 @@ class TestProgressButtons(unittest.TestCase):
         self.assertEqual(kb_1200.inline_keyboard[2][0].text, "Set 0")
 
     def test_unknown_total_none_offers_all_steps_without_upper_clamp(self):
-        from anibot.utils.helper import get_progress_buttons
+        from anibot.utils.buttons import get_progress_buttons
 
         kb = get_progress_buttons("ANIME", 7, 12, None, 99)
         self.assertEqual(self._labels(kb, 0), ["+1", "+10", "+100", "+1000"])
@@ -546,7 +571,7 @@ class TestProgressButtons(unittest.TestCase):
         self.assertEqual(kb.inline_keyboard[0][3].callback_data, "prog_ANIME_7_1012_99")
 
     def test_placeholder_total_zero_behaves_like_unknown(self):
-        from anibot.utils.helper import get_progress_buttons
+        from anibot.utils.buttons import get_progress_buttons
 
         kb = get_progress_buttons("MANGA", 7, 3, 0, 99)
         self.assertEqual(self._labels(kb, 0), ["+1", "+10", "+100", "+1000"])
@@ -554,7 +579,7 @@ class TestProgressButtons(unittest.TestCase):
         self.assertEqual(kb.inline_keyboard[0][0].callback_data, "prog_MANGA_7_4_99")
 
     def test_decrements_clamp_at_zero(self):
-        from anibot.utils.helper import get_progress_buttons
+        from anibot.utils.buttons import get_progress_buttons
 
         kb = get_progress_buttons("ANIME", 7, 3, 24, 99)
         neg = {btn.text: btn.callback_data for btn in kb.inline_keyboard[1]}
@@ -563,7 +588,7 @@ class TestProgressButtons(unittest.TestCase):
         self.assertEqual(kb.inline_keyboard[2][0].callback_data, "prog_ANIME_7_0_99")
 
     def test_callback_data_fits_telegram_limit(self):
-        from anibot.utils.helper import get_progress_buttons
+        from anibot.utils.buttons import get_progress_buttons
 
         kb = get_progress_buttons("MANGA", 999999, 5, None, CHANNEL_ID)
         for data in _all_callback_data(kb):
@@ -596,7 +621,7 @@ class TestHelperUtilities(unittest.TestCase):
         self.assertEqual(chunk_lines(["x" * 12, "y"], 5), ["x" * 12, "y"])
 
     def test_get_btns_worst_case_callback_lengths(self):
-        from anibot.utils.helper import get_btns
+        from anibot.utils.buttons import get_btns
 
         anime_result = (
             "https://img/1",
@@ -627,7 +652,7 @@ class TestHelperUtilities(unittest.TestCase):
         self.assertIn("Progress", relation_labels)
 
     def test_scheduled_buttons_bounds(self):
-        from anibot.utils.helper import get_btns
+        from anibot.utils.buttons import get_btns
 
         monday = get_btns("SCHEDULED", 5, [0])
         sunday = get_btns("SCHEDULED", 5, [6])
@@ -741,25 +766,25 @@ class TestHelperUtilities(unittest.TestCase):
 
     @async_test
     async def test_term_runs_noninteractive_without_stdin(self):
-        from anibot.plugins import bot
+        from anibot.plugins import bot_owner
 
         proc = mock.MagicMock(communicate=mock.AsyncMock(return_value=(b"ok", b"")))
         spawn = mock.AsyncMock(return_value=proc)
         message = types.SimpleNamespace(
             text="/termwait sudo apt-get install -y htop", caption=None, reply_text=mock.AsyncMock())
         with mock.patch.dict(os.environ, {"ALLOW_SUDO": "true"}), \
-                mock.patch.object(bot.asyncio, "create_subprocess_shell", spawn):
-            await bot.terminal.__wrapped__(mock.MagicMock(), message)
+                mock.patch.object(bot_owner.asyncio, "create_subprocess_shell", spawn):
+            await bot_owner.terminal.__wrapped__(mock.MagicMock(), message)
         self.assertEqual(spawn.await_args.args, ("sudo apt-get install -y htop",))
         kwargs = spawn.await_args.kwargs
         self.assertEqual(kwargs["env"]["DEBIAN_FRONTEND"], "noninteractive")
         self.assertEqual(kwargs["env"]["PATH"], os.environ["PATH"])
-        self.assertIs(kwargs["stdin"], bot.asyncio.subprocess.DEVNULL)
+        self.assertIs(kwargs["stdin"], bot_owner.asyncio.subprocess.DEVNULL)
         self.assertIn("ok", message.reply_text.await_args.args[0])
 
     @async_test
     async def test_term_sudo_is_opt_in(self):
-        from anibot.plugins import bot
+        from anibot.plugins import bot_owner
 
         spawn = mock.AsyncMock(return_value=mock.MagicMock(
             communicate=mock.AsyncMock(return_value=(b"ok", b""))))
@@ -774,8 +799,8 @@ class TestHelperUtilities(unittest.TestCase):
             spawn.reset_mock()
             message = types.SimpleNamespace(text=f"/termwait {cmd}", caption=None, reply_text=mock.AsyncMock())
             with mock.patch.dict(os.environ, {"ALLOW_SUDO": allow}), \
-                    mock.patch.object(bot.asyncio, "create_subprocess_shell", spawn):
-                await bot.terminal.__wrapped__(mock.MagicMock(), message)
+                    mock.patch.object(bot_owner.asyncio, "create_subprocess_shell", spawn):
+                await bot_owner.terminal.__wrapped__(mock.MagicMock(), message)
             self.assertEqual(spawn.await_count, int(runs), cmd)
             if not runs:
                 self.assertIn("ALLOW_SUDO=true", message.reply_text.await_args.args[0])
@@ -784,7 +809,7 @@ class TestHelperUtilities(unittest.TestCase):
     def test_term_timeout_stops_the_whole_process_group(self):
         import asyncio
 
-        from anibot.plugins import bot
+        from anibot.plugins import bot_owner
 
         # The shell exits at once; its background child traps TERM and needs 0.5s to clean up.
         marker = Path(tempfile.mkdtemp()) / "cleaned"
@@ -795,12 +820,12 @@ class TestHelperUtilities(unittest.TestCase):
                 f'sh -c "{script}" & exit 0', start_new_session=True,
                 stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
             await asyncio.sleep(0.3)
-            return proc.pid, await bot._stop_process_group(proc)
+            return proc.pid, await bot_owner._stop_process_group(proc)
 
         pgid, stopped = asyncio.run(run())
         self.assertTrue(stopped)
         self.assertTrue(marker.exists(), "SIGKILL came before the TERM grace period")
-        self.assertFalse(bot._group_has_live_process(pgid))
+        self.assertFalse(bot_owner._group_has_live_process(pgid))
 
     @async_test
     async def test_stats_counts_current_collections_and_anibot2_repo(self):
@@ -944,17 +969,18 @@ class TestOAuthState(unittest.TestCase):
 
 class TestOAuthCodeExchange(unittest.TestCase):
     def setUp(self):
-        from anibot.plugins import anilist
+        from anibot.plugins import anilist, anilist_common
 
         self.anilist = anilist
+        self.anilist_common = anilist_common
         self.message = mock.MagicMock()
         self.message.from_user.id = 4242
         self.message.reply_text = mock.AsyncMock()
 
     @async_test
     async def test_already_authorized_still_consumes_pending_code(self):
-        with mock.patch.object(self.anilist, "_is_user_authorized", mock.AsyncMock(return_value=True)), \
-                mock.patch.object(self.anilist, "AUTH_USERS") as auth_users:
+        with _patch_anilist("_is_user_authorized", mock.AsyncMock(return_value=True)), \
+                _patch_anilist("AUTH_USERS") as auth_users:
             auth_users.find_one_and_delete = mock.AsyncMock()
             await self.anilist.code_cmd(" abc ", self.message)
         self.assertIn("/logout first", self.message.reply_text.await_args.args[0])
@@ -966,9 +992,9 @@ class TestOAuthCodeExchange(unittest.TestCase):
 
         session = mock.MagicMock()
         session.post.side_effect = asyncio.TimeoutError
-        with mock.patch.object(self.anilist, "_is_user_authorized", mock.AsyncMock(return_value=False)), \
+        with _patch_anilist("_is_user_authorized", mock.AsyncMock(return_value=False)), \
                 mock.patch.object(self.anilist, "get_session", mock.AsyncMock(return_value=session)), \
-                mock.patch.object(self.anilist, "AUTH_USERS") as auth_users:
+                _patch_anilist("AUTH_USERS") as auth_users:
             auth_users.find_one_and_delete = mock.AsyncMock()
             auth_users.insert_one = mock.AsyncMock()
             await self.anilist.code_cmd("abc", self.message)
@@ -986,11 +1012,11 @@ class TestOAuthCodeExchange(unittest.TestCase):
         session = mock.MagicMock()
         session.post.return_value = ctx
         profile = {"name": "SomeUser", "siteUrl": "https://anilist.co/user/SomeUser"}
-        with mock.patch.object(self.anilist, "_is_user_authorized", mock.AsyncMock(return_value=False)), \
+        with _patch_anilist("_is_user_authorized", mock.AsyncMock(return_value=False)), \
                 mock.patch.object(self.anilist, "get_session", mock.AsyncMock(return_value=session)), \
                 mock.patch.object(self.anilist, "_fetch_viewer_profile", mock.AsyncMock(return_value=profile)), \
-                mock.patch.object(self.anilist, "OAUTH_PENDING_LINKS") as pending, \
-                mock.patch.object(self.anilist, "AUTH_USERS") as auth_users:
+                _patch_anilist("OAUTH_PENDING_LINKS") as pending, \
+                _patch_anilist("AUTH_USERS") as auth_users:
             pending.insert_one = mock.AsyncMock()
             auth_users.find_one_and_delete = mock.AsyncMock()
             auth_users.update_one = mock.AsyncMock()
@@ -1019,8 +1045,8 @@ class TestOAuthCodeExchange(unittest.TestCase):
     async def test_confirm_button_saves_token(self):
         doc = {"_id": "k1", "user": 4242, "token": FAKE_BEARER, "name": "SomeUser", "created_at": _utcnow()}
         cq = self._confirm_cq("authok_k1_4242")
-        with mock.patch.object(self.anilist, "OAUTH_PENDING_LINKS") as pending, \
-                mock.patch.object(self.anilist, "AUTH_USERS") as auth_users:
+        with _patch_anilist("OAUTH_PENDING_LINKS") as pending, \
+                _patch_anilist("AUTH_USERS") as auth_users:
             pending.find_one_and_delete = mock.AsyncMock(return_value=doc)
             auth_users.find_one = mock.AsyncMock(return_value=None)
             auth_users.update_one = mock.AsyncMock()
@@ -1042,8 +1068,8 @@ class TestOAuthCodeExchange(unittest.TestCase):
         ):
             cq = self._confirm_cq(data)
             with self.subTest(data=data, doc=bool(doc)), \
-                    mock.patch.object(self.anilist, "OAUTH_PENDING_LINKS") as pending, \
-                    mock.patch.object(self.anilist, "AUTH_USERS") as auth_users:
+                    _patch_anilist("OAUTH_PENDING_LINKS") as pending, \
+                    _patch_anilist("AUTH_USERS") as auth_users:
                 pending.find_one_and_delete = mock.AsyncMock(return_value=doc)
                 auth_users.update_one = mock.AsyncMock()
                 await self.anilist.auth_confirm_btn.__wrapped__(None, cq)
@@ -1054,8 +1080,8 @@ class TestOAuthCodeExchange(unittest.TestCase):
     async def test_confirm_refuses_when_already_linked(self):
         doc = {"_id": "k1", "user": 4242, "token": FAKE_BEARER, "name": "Other", "created_at": _utcnow()}
         cq = self._confirm_cq("authok_k1_4242")
-        with mock.patch.object(self.anilist, "OAUTH_PENDING_LINKS") as pending, \
-                mock.patch.object(self.anilist, "AUTH_USERS") as auth_users:
+        with _patch_anilist("OAUTH_PENDING_LINKS") as pending, \
+                _patch_anilist("AUTH_USERS") as auth_users:
             pending.find_one_and_delete = mock.AsyncMock(return_value=doc)
             auth_users.find_one = mock.AsyncMock(return_value={"id": 4242, "token": FAKE_BEARER})
             auth_users.update_one = mock.AsyncMock()
@@ -1069,7 +1095,7 @@ class TestOAuthCodeExchange(unittest.TestCase):
             self.message.reset_mock()
             self.message.chat.id = chat_id
             with self.subTest(chat_id=chat_id), \
-                    mock.patch.object(self.anilist, "_is_user_authorized", mock.AsyncMock(return_value=True)), \
+                    _patch_anilist("_is_user_authorized", mock.AsyncMock(return_value=True)), \
                     mock.patch.object(self.anilist, "create_oauth_state", mock.AsyncMock()) as create_state:
                 await self.anilist.auth_link_cmd.__wrapped__(None, self.message)
                 create_state.assert_not_awaited()
@@ -1085,14 +1111,14 @@ class TestOAuthCodeExchange(unittest.TestCase):
             self.message.reset_mock()
             with self.subTest(redirect=redirect), \
                     mock.patch.object(self.anilist, "ANILIST_REDIRECT_URL", redirect), \
-                    mock.patch.object(self.anilist, "TRIGGERS", ["/"]), \
-                    mock.patch.object(self.anilist, "_is_user_authorized", mock.AsyncMock(return_value=False)), \
+                    _patch_anilist("TRIGGERS", ["/"]), \
+                    _patch_anilist("_is_user_authorized", mock.AsyncMock(return_value=False)), \
                     mock.patch.object(self.anilist, "create_oauth_state", mock.AsyncMock(return_value="st")):
                 await self.anilist.auth_link_cmd.__wrapped__(None, self.message)
                 self.assertEqual("/code" in self.message.reply_text.await_args.kwargs["text"], mentions_code)
         with mock.patch.object(self.anilist, "ANILIST_REDIRECT_URL", "https://anilist.co/api/v2/oauth/pin"), \
-                mock.patch.object(self.anilist, "TRIGGERS", ["!"]), \
-                mock.patch.object(self.anilist, "_is_user_authorized", mock.AsyncMock(return_value=False)), \
+                _patch_anilist("TRIGGERS", ["!"]), \
+                _patch_anilist("_is_user_authorized", mock.AsyncMock(return_value=False)), \
                 mock.patch.object(self.anilist, "create_oauth_state", mock.AsyncMock(return_value="st")):
             await self.anilist.auth_link_cmd.__wrapped__(None, self.message)
             self.assertIn("!code your-code", self.message.reply_text.await_args.kwargs["text"])
@@ -1147,7 +1173,7 @@ class TestOAuthCodeExchange(unittest.TestCase):
     async def test_manual_code_rejects_callback_code_of_another_user(self):
         self.message.text = "/code abc"
         self.message.caption = None
-        with mock.patch.object(self.anilist, "AUTH_USERS") as auth_users, \
+        with _patch_anilist("AUTH_USERS") as auth_users, \
                 mock.patch.object(self.anilist, "code_cmd", mock.AsyncMock()) as code_cmd:
             auth_users.find_one = mock.AsyncMock(return_value={"code": "abc", "id": "pending", "owner": 111})
             await self.anilist.man_code_cmd.__wrapped__(None, self.message)
@@ -1164,25 +1190,25 @@ class TestOAuthCodeExchange(unittest.TestCase):
 
     def test_cover_urls_not_queued_without_user_session(self):
         url = "https://img.anili.st/media/1"
-        self.anilist.PIC_LS.clear()
+        self.anilist_common.PIC_LS.clear()
         with mock.patch.object(self.anilist.anibot, "user_client", None):
-            self.anilist._track_pic_url(url)
-        self.assertEqual(self.anilist.PIC_LS, [])
+            self.anilist_common._track_pic_url(url)
+        self.assertEqual(self.anilist_common.PIC_LS, [])
         with mock.patch.object(self.anilist.anibot, "user_client", object()):
-            self.anilist._track_pic_url(url)
-            self.anilist._track_pic_url(url)
-        self.assertEqual(self.anilist.PIC_LS, [url])
-        self.anilist.PIC_LS.clear()
+            self.anilist_common._track_pic_url(url)
+            self.anilist_common._track_pic_url(url)
+        self.assertEqual(self.anilist_common.PIC_LS, [url])
+        self.anilist_common.PIC_LS.clear()
 
 
 class TestMediaToImage(unittest.TestCase):
-    """Pin every branch of helper.media_to_image (download, sticker/video conversion, failures)."""
+    """Pin every branch of convert.media_to_image (download, sticker/video conversion, failures)."""
 
     def setUp(self):
 
-        from anibot.utils import helper
+        from anibot.utils import convert
 
-        self.helper = helper
+        self.convert = convert
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
 
@@ -1209,12 +1235,12 @@ class TestMediaToImage(unittest.TestCase):
 
         client.download_media = mock.AsyncMock(side_effect=download)
         replace = os.replace if replace_ok else mock.MagicMock(side_effect=OSError)
-        with mock.patch.object(self.helper, "DOWN_PATH", tmp), \
-                mock.patch.object(self.helper, "_exec_args", mock.AsyncMock(side_effect=make_output)), \
-                mock.patch.object(self.helper, "take_screen_shot", mock.AsyncMock(side_effect=make_output)), \
-                mock.patch.object(self.helper.asyncio, "sleep", mock.AsyncMock()), \
-                mock.patch.object(self.helper.os, "replace", replace):
-            result = _drive(self.helper.media_to_image(client, None, status, replied))
+        with mock.patch.object(self.convert, "DOWN_PATH", tmp), \
+                mock.patch.object(self.convert, "_exec_args", mock.AsyncMock(side_effect=make_output)), \
+                mock.patch.object(self.convert, "take_screen_shot", mock.AsyncMock(side_effect=make_output)), \
+                mock.patch.object(self.convert.asyncio, "sleep", mock.AsyncMock()), \
+                mock.patch.object(self.convert.os, "replace", replace):
+            result = _drive(self.convert.media_to_image(client, None, status, replied))
         edits = [c.args[0] for c in status.edit_text.await_args_list]
         leftovers = sorted(name.rsplit(".", 1)[-1] for name in os.listdir(tmp))
         suffix = os.path.splitext(result)[1] if result else None
@@ -1264,11 +1290,12 @@ class TestMediaToImage(unittest.TestCase):
 
 class TestNewAniListFeatures(unittest.TestCase):
     def setUp(self):
-        from anibot.plugins import anilist
+        from anibot.plugins import anilist, anilist_common
         from anibot.utils import data_parser
 
         self.dp = data_parser
         self.anilist = anilist
+        self.anilist_common = anilist_common
 
     @staticmethod
     def _query(payload):
@@ -1278,7 +1305,7 @@ class TestNewAniListFeatures(unittest.TestCase):
     async def test_callbacks_act_as_the_checked_clicker_for_chat_ids(self):
         anilist = self.anilist
         lookup = mock.AsyncMock(return_value=999)
-        with mock.patch.object(anilist, "get_user_from_channel", lookup):
+        with _patch_anilist("get_user_from_channel", lookup):
             # In a callback the clicker was already checked, so no second lookup.
             for chat_id in (-1001234567890, -4567, "-4567"):
                 self.assertEqual(await anilist._resolve_auth_user(chat_id, 4242), 4242)
@@ -1315,7 +1342,7 @@ class TestNewAniListFeatures(unittest.TestCase):
                     side_effect=lambda key: key if key["_id"] == filtered_chat else None
                 )
                 _reset_sfw_cache()
-                with mock.patch.object(self.anilist.SFW_GROUPS, "find_one", lookup):
+                with mock.patch.object(self.anilist_common.SFW_GROUPS, "find_one", lookup):
                     await self.anilist._refresh_media_message(
                         cq, media_type, result, query, 1 if query else None, 7
                     )
@@ -1364,8 +1391,8 @@ class TestNewAniListFeatures(unittest.TestCase):
                     policy = mock.AsyncMock(return_value={"_id": chat_id} if filtered else None)
                     _reset_sfw_cache()
                     with self._query({"data": {"Media": media | rating}}) as query, \
-                         mock.patch.object(self.anilist.SFW_GROUPS, "find_one", policy), \
-                         mock.patch.object(self.anilist, "_edit_media_safe", mock.AsyncMock()) as edit:
+                         mock.patch.object(self.anilist_common.SFW_GROUPS, "find_one", policy), \
+                         _patch_anilist("_edit_media_safe", mock.AsyncMock()) as edit:
                         await self.anilist.additional_info_btn.__wrapped__(None, cq)
                     policy.assert_awaited_once_with({"_id": chat_id})
                     self.assertRegex(query.await_args.args[0], r"\bisAdult\b")
@@ -1505,7 +1532,7 @@ class TestNewAniListFeatures(unittest.TestCase):
         self.assertEqual([parse(v) for v in ("-1", "10.5", "8.25", "x")], [None] * 4)
 
     def test_score_button_only_for_listed_entries(self):
-        from anibot.utils.helper import get_auth_btns
+        from anibot.utils.buttons import get_auth_btns
 
         listed = [b.callback_data for b in get_auth_btns("ANIME", 5, [101, True, 9, False])]
         unlisted = [b.callback_data for b in get_auth_btns("ANIME", 5, [101, False, "", False])]
@@ -1643,23 +1670,23 @@ class TestResourceUse(unittest.TestCase):
 
     @async_test
     async def test_pic_queue_pruned_with_one_query(self):
-        from anibot.utils import helper
+        from anibot.utils import pic_cache
 
         queue = ["https://a", "https://b", "https://c"]
         pic_db = self._cursor([{"_id": "https://b"}])
-        with mock.patch.object(helper, "PIC_DB", pic_db), mock.patch.object(helper, "PIC_LS", queue):
-            await helper.remove_useless_elements()
+        with mock.patch.object(pic_cache, "PIC_DB", pic_db), mock.patch.object(pic_cache, "PIC_LS", queue):
+            await pic_cache.remove_useless_elements()
         self.assertEqual(queue, ["https://a", "https://c"])
         pic_db.find.assert_called_once()
         self.assertEqual(set(pic_db.find.call_args.args[0]["_id"]["$in"]), {"https://a", "https://b", "https://c"})
 
     @async_test
     async def test_empty_pic_queue_skips_database(self):
-        from anibot.utils import helper
+        from anibot.utils import pic_cache
 
         pic_db = self._cursor([])
-        with mock.patch.object(helper, "PIC_DB", pic_db), mock.patch.object(helper, "PIC_LS", []):
-            await helper.remove_useless_elements()
+        with mock.patch.object(pic_cache, "PIC_DB", pic_db), mock.patch.object(pic_cache, "PIC_LS", []):
+            await pic_cache.remove_useless_elements()
         pic_db.find.assert_not_called()
 
     @async_test
@@ -1883,8 +1910,8 @@ class TestResourceUse(unittest.TestCase):
         edit = mock.AsyncMock()
         cq = SimpleNamespace(data=f"headlines_cr_{chat_id}", answer=mock.AsyncMock())
         with mock.patch.object(anilist, "_HEADLINE_FEEDS", feeds), \
-                mock.patch.object(anilist, "_require_callback_admin", mock.AsyncMock(return_value=True)), \
-                mock.patch.object(anilist, "_show_settings_page", edit):
+                _patch_anilist("_require_callback_admin", mock.AsyncMock(return_value=True)), \
+                _patch_anilist("_show_settings_page", edit):
             await anilist.headlines_btn(None, cq)
             self.assertIn(chat_id, crunchy.stored)
             self.assertEqual(livechart.stored, {})
@@ -1903,16 +1930,16 @@ class TestResourceUse(unittest.TestCase):
 
         legacy = SimpleNamespace(data=f"settogl_cr_{chat_id}", answer=mock.AsyncMock())
         toggles = dict(anilist._SETTINGS_TOGGLE_COLLECTIONS, cr=(crunchy, "_id"))
-        with mock.patch.object(anilist, "_SETTINGS_TOGGLE_COLLECTIONS", toggles), \
-                mock.patch.object(anilist, "_require_callback_admin", mock.AsyncMock(return_value=True)), \
-                mock.patch.object(anilist, "_build_settings_keyboard", mock.AsyncMock()), \
-                mock.patch.object(anilist, "_show_settings_page", mock.AsyncMock()):
+        with _patch_anilist("_SETTINGS_TOGGLE_COLLECTIONS", toggles), \
+                _patch_anilist("_require_callback_admin", mock.AsyncMock(return_value=True)), \
+                _patch_anilist("_build_settings_keyboard", mock.AsyncMock()), \
+                _patch_anilist("_show_settings_page", mock.AsyncMock()):
             await anilist.nsfw_toggle_btn(None, legacy)
         self.assertIn(chat_id, crunchy.stored)
 
-        with mock.patch.object(anilist, "is_sfw_chat", mock.AsyncMock(return_value=False)), \
-                mock.patch.object(anilist, "spoiler_nsfw_chat", mock.AsyncMock(return_value=True)), \
-                mock.patch.object(anilist, "AIRING_GROUPS", fake_coll()):
+        with _patch_anilist("is_sfw_chat", mock.AsyncMock(return_value=False)), \
+                _patch_anilist("spoiler_nsfw_chat", mock.AsyncMock(return_value=True)), \
+                _patch_anilist("AIRING_GROUPS", fake_coll()):
             keyboard = await anilist._build_settings_keyboard(chat_id)
         callbacks = [b.callback_data for row in keyboard.inline_keyboard for b in row]
         # Two to a row.
@@ -1921,8 +1948,8 @@ class TestResourceUse(unittest.TestCase):
             [["Filter NSFW: OFF", "Spoiler NSFW: ON"], ["Airing notifications: OFF", "Headlines"]],
         )
         # With Filter NSFW on, no 18+ media is shown, so Spoiler NSFW is hidden.
-        with mock.patch.object(anilist, "is_sfw_chat", mock.AsyncMock(return_value=True)), \
-                mock.patch.object(anilist, "AIRING_GROUPS", fake_coll()):
+        with _patch_anilist("is_sfw_chat", mock.AsyncMock(return_value=True)), \
+                _patch_anilist("AIRING_GROUPS", fake_coll()):
             keyboard = await anilist._build_settings_keyboard(chat_id)
         self.assertEqual(
             [[b.text for b in row] for row in keyboard.inline_keyboard],
@@ -1956,10 +1983,10 @@ class TestResourceUse(unittest.TestCase):
         cq = SimpleNamespace(data=f"settogl_sfw_{chat_id}", answer=mock.AsyncMock())
         toggles = dict(anilist._SETTINGS_TOGGLE_COLLECTIONS, sfw=(sfw, "_id"))
         with mock.patch.object(helper, "SFW_GROUPS", sfw), \
-                mock.patch.object(anilist, "_SETTINGS_TOGGLE_COLLECTIONS", toggles), \
-                mock.patch.object(anilist, "_require_callback_admin", mock.AsyncMock(return_value=True)), \
-                mock.patch.object(anilist, "_build_settings_keyboard", mock.AsyncMock()), \
-                mock.patch.object(anilist, "_show_settings_page", mock.AsyncMock()):
+                _patch_anilist("_SETTINGS_TOGGLE_COLLECTIONS", toggles), \
+                _patch_anilist("_require_callback_admin", mock.AsyncMock(return_value=True)), \
+                _patch_anilist("_build_settings_keyboard", mock.AsyncMock()), \
+                _patch_anilist("_show_settings_page", mock.AsyncMock()):
             self.assertFalse(await helper.is_sfw_chat(chat_id))
             self.assertFalse(await helper.is_sfw_chat(str(chat_id)))
             self.assertEqual(sfw.find_one.await_count, 1)
@@ -1996,10 +2023,10 @@ class TestResourceUse(unittest.TestCase):
         message = SimpleNamespace(chat=SimpleNamespace(id=chat_id))
         with mock.patch.object(helper, "NSFW_UNSPOILED_GROUPS", coll), \
                 mock.patch.object(anilist, "NSFW_UNSPOILED_GROUPS", coll), \
-                mock.patch.object(anilist, "is_sfw_chat", mock.AsyncMock(return_value=False)), \
-                mock.patch.object(anilist, "_require_callback_admin", mock.AsyncMock(return_value=True)), \
-                mock.patch.object(anilist, "_build_settings_keyboard", mock.AsyncMock()), \
-                mock.patch.object(anilist, "_show_settings_page", mock.AsyncMock()):
+                _patch_anilist("is_sfw_chat", mock.AsyncMock(return_value=False)), \
+                _patch_anilist("_require_callback_admin", mock.AsyncMock(return_value=True)), \
+                _patch_anilist("_build_settings_keyboard", mock.AsyncMock()), \
+                _patch_anilist("_show_settings_page", mock.AsyncMock()):
             self.assertTrue(await helper.nsfw_spoiler(message, True))
             self.assertFalse(await helper.nsfw_spoiler(message, False))
             await anilist.nsfw_toggle_btn(None, cq)
@@ -2009,7 +2036,7 @@ class TestResourceUse(unittest.TestCase):
             self.assertEqual(stored, {})
             self.assertTrue(await helper.nsfw_spoiler(message, True))
             # An old Spoiler NSFW button does nothing while Filter NSFW is on.
-            with mock.patch.object(anilist, "is_sfw_chat", mock.AsyncMock(return_value=True)):
+            with _patch_anilist("is_sfw_chat", mock.AsyncMock(return_value=True)):
                 await anilist.nsfw_toggle_btn(None, cq)
             self.assertEqual(stored, {})
         # Private chats and inline results always spoiler 18+ media.
@@ -2040,14 +2067,14 @@ class TestResourceUse(unittest.TestCase):
             {"name": "Nudity", "category": "Sexual", "isAdult": True},
         ]}}
         fetch = mock.AsyncMock(return_value=tax)
-        previous = webapp._taxonomy_source
-        webapp._taxonomy_source = dp.get_taxonomy_response
+        previous = webapp._taxonomy_source["source"]
+        webapp._taxonomy_source["source"] = dp.get_taxonomy_response
         try:
             with mock.patch.object(dp._core, "query_anilist_graphql", fetch):
                 self.assertEqual(await dp._fetch_tag_catalog(), (["Isekai"], ["Nudity"], {"nudity"}))
                 body = await webapp.op_taxonomy({}, 42, mock.AsyncMock(side_effect=AssertionError))
         finally:
-            webapp._taxonomy_source = previous
+            webapp._taxonomy_source["source"] = previous
             dp.clear_reference_caches()
         fetch.assert_awaited_once()
         self.assertEqual(body["genres"], ["Action"])
@@ -2246,8 +2273,8 @@ class TestHandlerShortcuts(unittest.TestCase):
         message = SimpleNamespace(
             text="/userHanabiBot", caption=None, command=["user"], reply_text=mock.AsyncMock()
         )
-        with mock.patch.object(anilist, "reply_temp", mock.AsyncMock()) as usage, \
-                mock.patch.object(anilist, "resolve_users", mock.AsyncMock()) as resolve:
+        with _patch_anilist("reply_temp", mock.AsyncMock()) as usage, \
+                _patch_anilist("resolve_users", mock.AsyncMock()) as resolve:
             _drive(anilist.flex_cmd.__wrapped__(None, message))
         usage.assert_awaited_once()
         self.assertIn("/user", usage.await_args.args[1])
@@ -2305,9 +2332,9 @@ class TestTelegramHelpers(unittest.TestCase):
         self.assertIsNone(self.tg.search_last_page(True))
         self.assertEqual(self.tg.search_last_page(7), 7)
         self.assertIsNone(self.tg.last_page_cb({"lastPage": "x"}, str))
-        from anibot.utils import helper
+        from anibot.utils import buttons
 
-        rows = helper._pagination_buttons("ANIME", "_q", 2, 7, False, 1)
+        rows = buttons._pagination_buttons("ANIME", "_q", 2, 7, False, 1)
         self.assertEqual([b.callback_data for b in rows[0]][-1], "page_ANIME_q_7_False_1")
         self.assertEqual([b.text for b in rows[0]], ["Prev", "Next", "»"])
 
@@ -2900,8 +2927,8 @@ class TestFavouritesCoverage(unittest.TestCase):
 
         public = {"id": 1, "is_fav": False}
         with (
-            mock.patch.object(anilist, "_resolve_auth_user", mock.AsyncMock(return_value=42)),
-            mock.patch.object(anilist, "_is_user_authorized", mock.AsyncMock(return_value=True)),
+            _patch_anilist("_resolve_auth_user", mock.AsyncMock(return_value=42)),
+            _patch_anilist("_is_user_authorized", mock.AsyncMock(return_value=True)),
             mock.patch.object(anilist, "get_staff", mock.AsyncMock(side_effect=[None, public])) as get,
         ):
             data, authed = await anilist._staff_lookup("x", 1, 42)
@@ -2935,8 +2962,8 @@ class TestFavouritesCoverage(unittest.TestCase):
         cq.answer.side_effect = FloodWait(value=30)
         view = mock.AsyncMock(side_effect=[FloodWait(value=0), True])
         with (
-            mock.patch.object(anilist, "_ensure_cached_query", mock.AsyncMock(return_value="q")),
-            mock.patch.object(anilist, "_resolve_auth_user", mock.AsyncMock(return_value=4242)),
+            _patch_anilist("_ensure_cached_query", mock.AsyncMock(return_value="q")),
+            _patch_anilist("_resolve_auth_user", mock.AsyncMock(return_value=4242)),
             mock.patch.object(anilist, "toggle_favourites", mock.AsyncMock(return_value="ok")) as toggle,
             mock.patch.object(anilist, "_show_staff_view", view),
             mock.patch.object(anilist.asyncio, "sleep", mock.AsyncMock()),
@@ -3803,7 +3830,7 @@ class TestWebApp(unittest.TestCase):
 
         self.wa = webapp
         self.wa._calls.clear()
-        self.wa._last_sweep = float("-inf")
+        self.wa._last_sweep["at"] = float("-inf")
         self.wa.clear_taxonomy_cache()
         self.now = 1_800_000_000
         self.init = _signed_init_data(self.SIGNING_KEY, {"id": 42, "first_name": "A"}, self.now, query_id="q")
@@ -4664,8 +4691,8 @@ class TestRichMessages(unittest.TestCase):
         cq = SimpleNamespace(message=SimpleNamespace(chat=SimpleNamespace(id=-100), id=7))
         rows = ["card rows"]
         swap = mock.AsyncMock(side_effect=[None, ["picker rows"]])
-        with mock.patch.object(anilist, "_card_picker_state", mock.AsyncMock(return_value={"rows": rows})), \
-                mock.patch.object(anilist, "_forget_card_picker", mock.AsyncMock()) as forget, \
+        with _patch_anilist("_card_picker_state", mock.AsyncMock(return_value={"rows": rows})), \
+                _patch_anilist("_forget_card_picker", mock.AsyncMock()) as forget, \
                 mock.patch.object(anilist.rich, "swap_buttons", swap), \
                 mock.patch.object(anilist, "edit_markup_safe", mock.AsyncMock()) as edit_markup:
             _drive(anilist._close_progress_picker(cq, "Closed."))  # restore fails: nothing removed
@@ -4682,7 +4709,7 @@ class TestRichMessages(unittest.TestCase):
 
         message = SimpleNamespace(delete=mock.AsyncMock(), chat=SimpleNamespace(id=-100), id=7)
         cq = SimpleNamespace(message=message)
-        with mock.patch.object(anilist, "_restore_card_picker", mock.AsyncMock(return_value=None)), \
+        with _patch_anilist("_restore_card_picker", mock.AsyncMock(return_value=None)), \
                 mock.patch.object(anilist.rich, "is_rich", return_value=True), \
                 mock.patch.object(anilist.rich, "swap_buttons", mock.AsyncMock(return_value=None)) as swap, \
                 mock.patch.object(anilist, "edit_markup_safe", mock.AsyncMock()) as edit_markup:
@@ -4740,11 +4767,11 @@ class TestRichMessages(unittest.TestCase):
         cq = SimpleNamespace(from_user=SimpleNamespace(id=5), message=SimpleNamespace(chat=SimpleNamespace(id=-100)))
         meta = [9, True, 77, False, "False"]
         manga = mock.AsyncMock(return_value=("https://img.anili.st/media/9", ["fresh caption", False], meta))
-        with mock.patch.object(anilist, "_card_picker_state", mock.AsyncMock(return_value={"rows": rows})), \
-                mock.patch.object(anilist, "_resolve_auth_user", mock.AsyncMock(return_value=5)), \
-                mock.patch.object(anilist, "is_sfw_chat", mock.AsyncMock(return_value=False)), \
-                mock.patch.object(anilist, "get_manga", manga), \
-                mock.patch.object(anilist, "_edit_media_safe", mock.AsyncMock()) as edit:
+        with _patch_anilist("_card_picker_state", mock.AsyncMock(return_value={"rows": rows})), \
+                _patch_anilist("_resolve_auth_user", mock.AsyncMock(return_value=5)), \
+                _patch_anilist("is_sfw_chat", mock.AsyncMock(return_value=False)), \
+                _patch_anilist("get_manga", manga), \
+                _patch_anilist("_edit_media_safe", mock.AsyncMock()) as edit:
             self.assertTrue(_drive(anilist._redraw_saved_card(cq, "MANGA", 9, 5)))
         manga.assert_awaited_once_with("", 1, auth=True, user=5, media_id=9)
         args, kwargs = edit.await_args
@@ -4757,7 +4784,7 @@ class TestRichMessages(unittest.TestCase):
              ("Progress", "progmenu_MANGA_9_5"), ("Score", "scoremenu_MANGA_9_5")],
         )
         self.assertEqual(keyboard[1][0].callback_data, "page_MANGA_k_2_True_5")
-        with mock.patch.object(anilist, "_card_picker_state", mock.AsyncMock(return_value=None)):
+        with _patch_anilist("_card_picker_state", mock.AsyncMock(return_value=None)):
             self.assertFalse(_drive(anilist._redraw_saved_card(cq, "MANGA", 9, 5)))
 
     def test_save_in_a_picker_honours_filter_nsfw(self):
@@ -4770,11 +4797,11 @@ class TestRichMessages(unittest.TestCase):
         )
         cq = SimpleNamespace(from_user=SimpleNamespace(id=5), message=SimpleNamespace(chat=SimpleNamespace(id=-100)))
         manga = mock.AsyncMock(return_value=("pic", ["adult caption", False], [9, True, 77, False, "True"]))
-        with mock.patch.object(anilist, "_card_picker_state", mock.AsyncMock(return_value={"rows": rows})), \
-                mock.patch.object(anilist, "_resolve_auth_user", mock.AsyncMock(return_value=5)), \
-                mock.patch.object(anilist, "is_sfw_chat", mock.AsyncMock(return_value=True)), \
-                mock.patch.object(anilist, "get_manga", manga), \
-                mock.patch.object(anilist, "_edit_media_safe", mock.AsyncMock()) as edit:
+        with _patch_anilist("_card_picker_state", mock.AsyncMock(return_value={"rows": rows})), \
+                _patch_anilist("_resolve_auth_user", mock.AsyncMock(return_value=5)), \
+                _patch_anilist("is_sfw_chat", mock.AsyncMock(return_value=True)), \
+                _patch_anilist("get_manga", manga), \
+                _patch_anilist("_edit_media_safe", mock.AsyncMock()) as edit:
             self.assertTrue(_drive(anilist._redraw_saved_card(cq, "MANGA", 9, 5)))
         self.assertIn("18+", edit.await_args.args[2])
         self.assertNotIn("reply_markup", edit.await_args.kwargs)
@@ -4919,31 +4946,56 @@ class TestRichMessages(unittest.TestCase):
         self.assertIn("<td><code>Action</code></td><td><code>Comedy</code></td>", genres)
 
     def test_inline_cards_are_rich_with_plain_fallback_kept(self):
-        from anibot.plugins import anilist
+        from anibot.plugins import anilist_inline
 
         item = {
             "id": 154587, "idMal": 52991, "title": {"romaji": "Sousou no Frieren", "english": "Frieren"},
             "format": "TV", "status": "FINISHED", "averageScore": 90, "episodes": 28,
             "genres": ["Adventure", "Drama"], "description": "An elf <br>mage.", "siteUrl": "https://anilist.co/anime/154587",
         }
-        article = anilist._media_inline_article(item, "ANIME", "bot")
+        article = anilist_inline._media_inline_article(item, "ANIME", "bot")
         content = article.input_message_content
-        self.assertIsInstance(content, anilist.InputRichMessageContent)
+        self.assertIsInstance(content, anilist_inline.InputRichMessageContent)
         rich_html = content.rich_message.html
         self.assertTrue(rich_html.startswith('<img src="https://img.anili.st/media/154587"/><h3>'))
         self.assertIn("<tr><td><b>MAL ID</b></td><td><code>52991</code></td></tr>", rich_html)
         self.assertIn("<details><summary><b>Synopsis</b></summary><p>An elf <br>mage.</p></details>", rich_html)
-        self.assertIn("Frieren", article._plain_content.message_text)
+        self.assertIn("Frieren", article.plain_fallback[0].message_text)
 
         with mock.patch.object(self.rich, "RICH_ENABLED", False):
-            plain_article = anilist._media_inline_article(item, "ANIME", "bot")
-        self.assertNotIsInstance(plain_article.input_message_content, anilist.InputRichMessageContent)
-        self.assertFalse(hasattr(plain_article, "_plain_content"))
+            plain_article = anilist_inline._media_inline_article(item, "ANIME", "bot")
+        self.assertNotIsInstance(plain_article.input_message_content, anilist_inline.InputRichMessageContent)
+        self.assertFalse(hasattr(plain_article, "plain_fallback"))
+
+    def test_inline_answer_retries_with_plain_fallback(self):
+        from anibot.plugins import anilist_inline
+
+        keyboard = SimpleNamespace(name="keyboard")
+        plain_keyboard = SimpleNamespace(name="plain_keyboard")
+        rich = SimpleNamespace(name="rich")
+        plain = SimpleNamespace(name="plain")
+        # No plain keyboard: the original one is kept. With one: it replaces the original.
+        kept = SimpleNamespace(input_message_content=rich, reply_markup=keyboard, plain_fallback=(plain, None))
+        swapped = SimpleNamespace(input_message_content=rich, reply_markup=None, plain_fallback=(plain, plain_keyboard))
+        sent = []
+
+        async def answer(results, cache_time, is_personal):
+            # Capture at call time: the retry mutates the same article objects.
+            sent.append(([(a.input_message_content, a.reply_markup) for a in results], cache_time, is_personal))
+            if len(sent) == 1:
+                raise anilist_inline.RPCError()
+
+        query = SimpleNamespace(answer=answer)
+        _drive(anilist_inline._answer_inline(query, [kept, swapped], 0, True))
+        self.assertEqual(sent, [
+            ([(rich, keyboard), (rich, None)], 0, True),
+            ([(plain, keyboard), (plain, plain_keyboard)], 0, True),
+        ])
 
     def test_user_stats_become_one_table_per_section(self):
-        from anibot.plugins import anilist
+        from anibot.plugins import anilist_inline
 
-        html_out = anilist._stats_md_to_rich(
+        html_out = anilist_inline._stats_md_to_rich(
             "\n**Anime Stats**:\n\nTotal Anime Watched: `12`\n\n**Manga Stats**:\n\nTotal Manga Read: `3`\n"
         )
         self.assertEqual(html_out.count("<table"), 2)
@@ -5135,9 +5187,9 @@ class TestRichMessages(unittest.TestCase):
             '<tg-button-row align="center"><tg-button type="switch_inline_query_current_chat" query="anime ">'
             "Search</tg-button></tg-button-row>",
         )
-        self.assertEqual(self.rich._with_buttons(["<p>x</p>"], markup), (["<p>x</p>" + html_out], None))
+        self.assertEqual(self.rich.with_buttons(["<p>x</p>"], markup), (["<p>x</p>" + html_out], None))
         with mock.patch.object(self.rich, "RICH_BUTTONS", False):
-            self.assertEqual(self.rich._with_buttons(["<p>x</p>"], markup), (["<p>x</p>"], markup))
+            self.assertEqual(self.rich.with_buttons(["<p>x</p>"], markup), (["<p>x</p>"], markup))
         self.assertIsNone(self.rich.markup_to_html(None))
 
         message = mock.MagicMock()
@@ -5149,10 +5201,10 @@ class TestRichMessages(unittest.TestCase):
     def test_list_status_picker_opens_inside_a_rich_card_else_redraws(self):
         from pyrogram import raw
 
-        from anibot.plugins import anilist
+        from anibot.plugins import anilist, anilist_common
 
         for helper_name in ("cache_get", "cache_set"):
-            patcher = mock.patch.object(anilist, helper_name, mock.AsyncMock(return_value=None))
+            patcher = mock.patch.object(anilist_common, helper_name, mock.AsyncMock(return_value=None))
             patcher.start()
             self.addCleanup(patcher.stop)
         own_row = raw.types.PageBlockButtonRow(buttons=[])
@@ -5162,9 +5214,9 @@ class TestRichMessages(unittest.TestCase):
         cq.answer = mock.AsyncMock()
         cq.message.rich_message = object()
         cq.message.chat.id, cq.message.id = -5, 77
-        anilist._CARD_PICKERS.clear()
+        anilist_common._CARD_PICKERS.clear()
         with mock.patch.object(anilist.rich, "swap_buttons", mock.AsyncMock(return_value=[own_row])) as swap, \
-                mock.patch.object(anilist, "_fetch_media_result", mock.AsyncMock()) as fetch:
+                _patch_anilist("_fetch_media_result", mock.AsyncMock()) as fetch:
             _drive(anilist.list_update_anilist_btn.__wrapped__(None, cq))
         fetch.assert_not_awaited()
         rows = swap.await_args.args[1].inline_keyboard
@@ -5172,8 +5224,8 @@ class TestRichMessages(unittest.TestCase):
         self.assertIsNotNone(rows[0][0].disabled)
         self.assertTrue(rows[1][0].callback_data.startswith("lsas_"))
         self.assertEqual(rows[-1][0].callback_data, "progclose_123")
-        self.assertEqual(anilist._CARD_PICKERS[(-5, 77)], {"rows": [own_row]})
-        stored = anilist.cache_set.await_args.args[1]
+        self.assertEqual(anilist_common._CARD_PICKERS[(-5, 77)], {"rows": [own_row]})
+        stored = anilist_common.cache_set.await_args.args[1]
         self.assertEqual([row.write() for row in anilist.rich.rows_from_bytes(stored["rows"])], [own_row.write()])
 
         # Close puts the card's own button rows back.
@@ -5181,24 +5233,24 @@ class TestRichMessages(unittest.TestCase):
         with mock.patch.object(anilist.rich, "swap_buttons", mock.AsyncMock(return_value=[])) as swap:
             _drive(anilist.progress_btn_cb.__wrapped__(None, cq))
         self.assertEqual(swap.await_args.kwargs["raw_rows"], [own_row])
-        self.assertNotIn((-5, 77), anilist._CARD_PICKERS)
+        self.assertNotIn((-5, 77), anilist_common._CARD_PICKERS)
 
         cq.data = "lsadd_ANIME_101_123"
         with mock.patch.object(anilist.rich, "swap_buttons", mock.AsyncMock(return_value=None)), \
-                mock.patch.object(anilist, "_fetch_media_result", mock.AsyncMock(return_value=("u", "c"))) as fetch, \
-                mock.patch.object(anilist, "_resolve_auth_user", mock.AsyncMock(return_value=9)), \
-                mock.patch.object(anilist, "_refresh_media_message", mock.AsyncMock()) as refresh:
+                _patch_anilist("_fetch_media_result", mock.AsyncMock(return_value=("u", "c"))) as fetch, \
+                _patch_anilist("_resolve_auth_user", mock.AsyncMock(return_value=9)), \
+                _patch_anilist("_refresh_media_message", mock.AsyncMock()) as refresh:
             _drive(anilist.list_update_anilist_btn.__wrapped__(None, cq))
-        fetch.assert_awaited_once_with("ANIME", 101, None, None, 9, 123, -5)
+        fetch.assert_awaited_once_with("ANIME", 101, None, None, 9, 123)
         self.assertTrue(refresh.await_args.kwargs["buttons"].inline_keyboard[0][0].callback_data.startswith("lsas_"))
 
     def test_progress_picker_steps_inside_the_card_without_fetching(self):
         from pyrogram import raw
 
-        from anibot.plugins import anilist
+        from anibot.plugins import anilist, anilist_common
 
         for helper_name in ("cache_get", "cache_set"):
-            patcher = mock.patch.object(anilist, helper_name, mock.AsyncMock(return_value=None))
+            patcher = mock.patch.object(anilist_common, helper_name, mock.AsyncMock(return_value=None))
             patcher.start()
             self.addCleanup(patcher.stop)
         own_row = raw.types.PageBlockButtonRow(buttons=[])
@@ -5207,9 +5259,9 @@ class TestRichMessages(unittest.TestCase):
         cq.answer = mock.AsyncMock()
         cq.message.rich_message = object()
         cq.message.chat.id, cq.message.id = -5, 78
-        anilist._CARD_PICKERS.clear()
+        anilist_common._CARD_PICKERS.clear()
         info = {"type": "ANIME", "progress": 10, "total": None, "aired": 10, "title": "T", "status": "CURRENT"}
-        anilist._CARD_PICKERS[(-5, 78)] = {"rows": [own_row], "info": info}
+        anilist_common._CARD_PICKERS[(-5, 78)] = {"rows": [own_row], "info": info}
         cq.data = "prog_ANIME_5_11_123"
         with mock.patch.object(anilist.rich, "swap_buttons", mock.AsyncMock(return_value=[])) as swap, \
                 mock.patch.object(anilist, "get_media_progress", mock.AsyncMock()) as fetch:
@@ -5217,7 +5269,7 @@ class TestRichMessages(unittest.TestCase):
         fetch.assert_not_awaited()
         self.assertEqual(swap.await_args.args[1].inline_keyboard[0][0].text, "Episodes: 10 / ? (10 aired)")
         cq.answer.assert_awaited_with("Pending: 10")  # capped at the aired count
-        self.assertEqual(anilist._CARD_PICKERS[(-5, 78)]["rows"], [own_row])
+        self.assertEqual(anilist_common._CARD_PICKERS[(-5, 78)]["rows"], [own_row])
 
     def test_swap_buttons_sends_the_message_blocks_back_with_new_rows(self):
         from pyrogram import raw

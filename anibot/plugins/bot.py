@@ -73,6 +73,7 @@ from ..utils.helper import (
     chunk_lines,
     clear_guard_caches,
     clog,
+    forget_known_group,
     get_btns,
     get_thread_id,
     invalidate_disabled_cmds_cache,
@@ -245,31 +246,37 @@ async def toggle_command_cmd(client: Client, message: Message):
         return
 
     current_disabled = disabled_doc.get("cmd_list", "").split()
-    if is_enable:
-        if not any(cmd in current_disabled for cmd in requested_cmds):
-            await reply_temp(message, "Command already enabled!!!")
-            return
-        updated_cmds = [cmd for cmd in current_disabled if cmd not in requested_cmds]
-        if not updated_cmds:
-            await DISABLED_CMDS.delete_one({"_id": chat_id})
-        else:
-            await DISABLED_CMDS.update_one(
-                {"_id": chat_id},
-                {"$set": {"cmd_list": " ".join(updated_cmds)}},
-            )
-        invalidate_disabled_cmds_cache(chat_id)
-        await reply_temp(message, "Command enabled!!!")
+    toggle = _enable_cmds if is_enable else _disable_cmds
+    await reply_temp(message, await toggle(chat_id, current_disabled, requested_cmds))
+
+
+async def _enable_cmds(chat_id: int | None, current_disabled: list[str], requested_cmds: list[str]) -> str:
+    """Re-enable `requested_cmds` in a chat that has a disabled list; returns the reply."""
+    if not any(cmd in current_disabled for cmd in requested_cmds):
+        return "Command already enabled!!!"
+    updated_cmds = [cmd for cmd in current_disabled if cmd not in requested_cmds]
+    if not updated_cmds:
+        await DISABLED_CMDS.delete_one({"_id": chat_id})
     else:
-        if set(requested_cmds).issubset(current_disabled):
-            await reply_temp(message, "Command already disabled!!!")
-            return
-        updated_cmds = list(dict.fromkeys(current_disabled + requested_cmds))
         await DISABLED_CMDS.update_one(
             {"_id": chat_id},
             {"$set": {"cmd_list": " ".join(updated_cmds)}},
         )
-        invalidate_disabled_cmds_cache(chat_id)
-        await reply_temp(message, "Command disabled!!!")
+    invalidate_disabled_cmds_cache(chat_id)
+    return "Command enabled!!!"
+
+
+async def _disable_cmds(chat_id: int | None, current_disabled: list[str], requested_cmds: list[str]) -> str:
+    """Add `requested_cmds` to a chat's existing disabled list; returns the reply."""
+    if set(requested_cmds).issubset(current_disabled):
+        return "Command already disabled!!!"
+    updated_cmds = list(dict.fromkeys(current_disabled + requested_cmds))
+    await DISABLED_CMDS.update_one(
+        {"_id": chat_id},
+        {"$set": {"cmd_list": " ".join(updated_cmds)}},
+    )
+    invalidate_disabled_cmds_cache(chat_id)
+    return "Command disabled!!!"
 
 
 @on_command("disabled", only=NOT_PRIVATE)
@@ -291,6 +298,45 @@ async def list_disabled(client: Client, message: Message):
     )
 
 
+_GONE_CHAT_ERRORS = (ChannelPrivate, ChannelInvalid, PeerIdInvalid, ChatIdInvalid, KeyError, ValueError)
+_GONE_USER_ERRORS = (PeerIdInvalid, KeyError, ValueError)
+
+
+async def _is_gone(fetch, target, gone_errors: tuple) -> bool:
+    """True if `fetch(target)` says the chat or user no longer exists; two tries around a FloodWait."""
+    for _ in range(2):
+        try:
+            await fetch(target)
+            return False
+        except gone_errors:
+            return True
+        except FloodWait as flood_err:
+            await asyncio.sleep(getattr(flood_err, "value", 5) + 5)
+    return False
+
+
+async def _purge_group(group_id) -> None:
+    """Delete every record of a group the bot can no longer reach.
+
+    Settings first and the registry entry last, so an interrupted cleanup
+    still lists this group on the next run. Cached settings are dropped only
+    once every row is gone, so the group keeps its old 18+ filter until then.
+    """
+    await SFW_GROUPS.delete_one({"_id": int(group_id)})
+    await NSFW_UNSPOILED_GROUPS.delete_one({"_id": int(group_id)})
+    await DISABLED_CMDS.delete_one({"_id": group_id})
+    await AIRING_GROUPS.delete_one({"_id": group_id})
+    await HEADLINES_GROUPS.delete_one({"_id": group_id})
+    await MAL_HEADLINES_GROUPS.delete_one({"_id": group_id})
+    await CRUNCHY_GROUPS.delete_one({"_id": group_id})
+    await TOPIC_GROUPS.delete_one({"_id": group_id})
+    await GROUPS.delete_one({"_id": group_id})
+    invalidate_sfw_cache(group_id)
+    invalidate_spoiler_cache(group_id)
+    invalidate_disabled_cmds_cache(group_id)
+    forget_known_group(group_id)
+
+
 @on_command("dbcleanup", only=OWNER_ONLY)
 async def db_cleanup(client: Client, message: Message):
     """Prune unreachable groups and invalid/pending authorized users from MongoDB."""
@@ -309,39 +355,10 @@ async def db_cleanup(client: Client, message: Message):
     for group_doc in group_docs:
         group_id = group_doc["_id"]
         await asyncio.sleep(2)
-        for attempt in range(2):
-            try:
-                await client.get_chat(group_id)
-                break
-            except (
-                ChannelPrivate,
-                ChannelInvalid,
-                PeerIdInvalid,
-                ChatIdInvalid,
-                KeyError,
-                ValueError,
-            ):
-                removed_count += 1
-                removed_groups.append(str(group_doc))
-                # Settings first and the registry entry last, so an interrupted
-                # cleanup still lists this group on the next run.
-                await SFW_GROUPS.delete_one({"_id": int(group_id)})
-                await NSFW_UNSPOILED_GROUPS.delete_one({"_id": int(group_id)})
-                invalidate_spoiler_cache(group_id)
-                await DISABLED_CMDS.delete_one({"_id": group_id})
-                invalidate_disabled_cmds_cache(group_id)
-                await AIRING_GROUPS.delete_one({"_id": group_id})
-                await HEADLINES_GROUPS.delete_one({"_id": group_id})
-                await MAL_HEADLINES_GROUPS.delete_one({"_id": group_id})
-                await CRUNCHY_GROUPS.delete_one({"_id": group_id})
-                await TOPIC_GROUPS.delete_one({"_id": group_id})
-                await GROUPS.delete_one({"_id": group_id})
-                break
-            except FloodWait as flood_err:
-                wait_seconds = getattr(flood_err, "value", 5) + 5
-                await asyncio.sleep(wait_seconds)
-                if attempt == 1:
-                    break
+        if await _is_gone(client.get_chat, group_id, _GONE_CHAT_ERRORS):
+            removed_count += 1
+            removed_groups.append(str(group_doc))
+            await _purge_group(group_id)
 
     await asyncio.sleep(5)
     await status_msg.edit_text("Checking 2nd collection!!!")
@@ -357,19 +374,9 @@ async def db_cleanup(client: Client, message: Message):
         if user_id is None:
             continue
         await asyncio.sleep(2)
-        for attempt in range(2):
-            try:
-                await client.get_users(user_id)
-                break
-            except (PeerIdInvalid, KeyError, ValueError):
-                removed_count += 1
-                await AUTH_USERS.delete_one({"_id": auth_doc["_id"]})
-                break
-            except FloodWait as flood_err:
-                wait_seconds = getattr(flood_err, "value", 5) + 5
-                await asyncio.sleep(wait_seconds)
-                if attempt == 1:
-                    break
+        if await _is_gone(client.get_users, user_id, _GONE_USER_ERRORS):
+            removed_count += 1
+            await AUTH_USERS.delete_one({"_id": auth_doc["_id"]})
 
     await asyncio.sleep(5)
     total_groups = await GROUPS.estimated_document_count()

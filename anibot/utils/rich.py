@@ -43,6 +43,16 @@ RICH_BUTTONS = os.environ.get("RICH_BUTTONS", "true").strip().lower() not in _OF
 RICH_TEXT_BUDGET = 30000
 
 
+async def input_peer(client: Any, chat_id: int | str | None) -> Any:
+    """The raw InputPeer for `chat_id`, for raw API calls; ValueError if it can't resolve."""
+    if chat_id is None:
+        raise ValueError("no chat to resolve")
+    peer = await client.resolve_peer(chat_id)
+    if peer is None:
+        raise ValueError(f"could not resolve chat {chat_id}")
+    return peer
+
+
 def esc(value: Any) -> str:
     """HTML-escape any value for rich message text or attributes."""
     return html.escape(str(value), quote=True)
@@ -396,8 +406,8 @@ def listing_to_rich(text: str, *, is_html: bool = False, level: int = 3) -> str:
             continue
         bullet = _BULLET_LINE.match(line)
         numbered = _NUMBERED_LINE.match(line)
-        if (bullet or numbered) and not after:
-            match = bullet or numbered
+        match = bullet or numbered
+        if match and not after:
             if numbered and ordered_start is None and not items:
                 ordered_start = int(numbered["num"])
             items.append(convert(match["item"]))
@@ -535,7 +545,8 @@ def caption_html_to_blocks(caption_html: str) -> str:
         title = first_item if first_kind == "subhead" else lines[0]
         blocks.append(heading(title.replace("<b>", "").replace("</b>", "").rstrip(":"), 3))
         lines = lines[1:]
-    run_kind, run_items = "", []
+    run_kind = ""
+    run_items: list[Any] = []
     for line in [*lines, ""]:
         kind, item = _classify_line(line) if line else ("", None)
         if run_items and kind != run_kind:

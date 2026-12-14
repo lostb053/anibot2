@@ -14,7 +14,7 @@ import aiohttp
 from bs4 import BeautifulSoup
 
 from ... import BOT_NAME, get_session
-from ..google_trans_new import google_new_transError, google_translator
+from ..google_trans_new import GoogleNewTransError, google_translator
 from ..helper import BoundedDict, cache_get, query_anilist_graphql
 from .catalog_queries import GET_TAGS
 
@@ -127,7 +127,7 @@ async def _translate_if_configured(text: str | None) -> str | None:
         return text
     try:
         translated = await asyncio.to_thread(translator.translate, text, lang_tgt=target_lang)
-    except (google_new_transError, ValueError, TypeError, KeyError, IndexError, OSError):
+    except (GoogleNewTransError, ValueError, TypeError, KeyError, IndexError, OSError):
         return text
     if isinstance(translated, list):
         joined = " ".join(str(chunk).strip() for chunk in translated if chunk).strip()

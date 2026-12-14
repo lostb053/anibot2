@@ -240,7 +240,7 @@ def _extract_pronunciation(parsed_root) -> tuple:
     return pronounce_src, pronounce_tgt
 
 
-class google_new_transError(Exception):
+class GoogleNewTransError(Exception):
     """Exception that uses request/response context to present a meaningful error message."""
 
     def __init__(self, msg=None, **kwargs):
@@ -311,7 +311,8 @@ class google_translator:
             "Content-Type": "application/x-www-form-urlencoded;charset=utf-8",
         }
 
-    def _package_rpc(self, text, lang_src="auto", lang_tgt="auto") -> str:
+    @staticmethod
+    def _package_rpc(text, lang_src="auto", lang_tgt="auto") -> str:
         parameter = [[text.strip(), lang_src, lang_tgt, True], [1]]
         escaped_parameter = json.dumps(parameter, separators=(",", ":"))
         rpc = [[[random.choice(_GOOGLE_TTS_RPC), escaped_parameter, None, "generic"]]]
@@ -380,12 +381,12 @@ class google_translator:
             raise
         except requests.exceptions.HTTPError as exc:
             log.debug("%s", exc)
-            raise google_new_transError(translator=self, response=resp) from exc
+            raise GoogleNewTransError(translator=self, response=resp) from exc
         except requests.exceptions.RequestException as exc:
             log.debug("%s", exc)
-            raise google_new_transError(translator=self) from exc
+            raise GoogleNewTransError(translator=self) from exc
         except (KeyError, IndexError, TypeError, ValueError) as exc:
-            raise google_new_transError("Failed to parse translation response") from exc
+            raise GoogleNewTransError("Failed to parse translation response") from exc
         return ""
 
     def detect(self, text):
@@ -423,15 +424,15 @@ class google_translator:
                         parsed_root = list(json.loads(outer[0][2]))
                         detect_lang = parsed_root[0][2]
                     except (KeyError, IndexError, TypeError, ValueError) as exc:
-                        raise google_new_transError(
+                        raise GoogleNewTransError(
                             "Failed to parse language detection response"
                         ) from exc
                     lang_key = str(detect_lang).lower()
                     return [detect_lang, LANGUAGES.get(lang_key, detect_lang)]
         except requests.exceptions.HTTPError as exc:
             log.debug("%s", exc)
-            raise google_new_transError(translator=self, response=resp) from exc
+            raise GoogleNewTransError(translator=self, response=resp) from exc
         except requests.exceptions.RequestException as exc:
             log.debug("%s", exc)
-            raise google_new_transError(translator=self) from exc
+            raise GoogleNewTransError(translator=self) from exc
         return None

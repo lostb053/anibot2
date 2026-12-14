@@ -4,7 +4,6 @@ reverse search, and the optional link-preview refresh job."""
 
 import asyncio
 import html
-import json
 import logging
 import os
 import secrets
@@ -16,7 +15,7 @@ from io import BytesIO
 from os.path import basename
 from time import monotonic, time
 from traceback import format_exc
-from typing import Any
+from typing import Any, cast
 from uuid import uuid4
 
 import aiofiles
@@ -223,6 +222,8 @@ def invalidate_disabled_cmds_cache(chat_id: int | None = None) -> None:
 
 
 _SFW_TTL_CACHE: BoundedDict = BoundedDict(maxsize=2000)
+# Bumped on every toggle or invalidation, so a slow DB read can't overwrite a newer state.
+_SFW_GENERATION = [0]
 
 
 def _chat_id_or_none(chat_id: Any) -> int | None:
@@ -247,8 +248,10 @@ async def is_sfw_chat(chat_id: Any) -> bool:
     cached = _SFW_TTL_CACHE.get(group_id)
     if cached is not None and now < cached[1]:
         return cached[0]
+    generation = _SFW_GENERATION[0]
     filtered = (await SFW_GROUPS.find_one({"_id": group_id})) is not None
-    _SFW_TTL_CACHE[group_id] = (filtered, now + _GUARD_CACHE_TTL)
+    if _SFW_GENERATION[0] == generation:  # no toggle landed while we read
+        _SFW_TTL_CACHE[group_id] = (filtered, monotonic() + _GUARD_CACHE_TTL)
     return filtered
 
 
@@ -256,12 +259,14 @@ def remember_sfw_state(chat_id: Any, filtered: bool) -> None:
     """Store a group's new 18+ filter state right after /settings changes it."""
     group_id = _chat_id_or_none(chat_id)
     if group_id is not None:
+        _SFW_GENERATION[0] += 1
         _SFW_TTL_CACHE[group_id] = (filtered, monotonic() + _GUARD_CACHE_TTL)
 
 
 def invalidate_sfw_cache(chat_id: Any = None) -> None:
     """Forget the cached 18+ filter state for one chat (or all chats if None)."""
     group_id = _chat_id_or_none(chat_id)
+    _SFW_GENERATION[0] += 1
     if group_id is None:
         _SFW_TTL_CACHE.clear()
     else:
@@ -522,6 +527,11 @@ async def _register_group(message: Message) -> None:
     _KNOWN_GROUPS[chat_id] = True
 
 
+def forget_known_group(chat_id: Any) -> None:
+    """Drop a group from the registered-groups cache, so its next command registers it again."""
+    _KNOWN_GROUPS.pop(chat_id, None)
+
+
 async def _spam_blocked(message: Message, user_id: int) -> bool:
     """Count this action toward the spam limit; warn, or ban and return True."""
     if user_id in OWNER:
@@ -637,6 +647,58 @@ async def _run_callback(
     )
 
 
+async def _answer_quietly(cq: CallbackQuery, text: str, *, show_alert: bool, what: str) -> None:
+    """Answer a callback; a failed answer is only worth a debug line."""
+    try:
+        await cq.answer(text, show_alert=show_alert)
+    except RPCError as exc:
+        logger.debug("Failed to answer %s callback: %s", what, exc)
+
+
+def _callback_owner(cb_data: str, user_id: int) -> tuple[str, bool, bool]:
+    """(owner token, pressed by its owner, token is a chat ID) for a callback_data.
+
+    Every callback_data ends in `_<id of who asked>`. A user ID only lets that
+    user press it; a chat ID (negative: channels, supergroups and basic
+    groups) lets whoever /connect-ed that chat.
+    """
+    owner_token = cb_data.rsplit("_", 1)[-1] if "_" in cb_data else ""
+    is_numeric_token = bool(owner_token) and owner_token.removeprefix("-").isdigit()
+    is_channel_query = is_numeric_token and owner_token.startswith("-")
+    is_owner = user_id in OWNER or (is_numeric_token and user_id == int(owner_token))
+    return owner_token, is_owner, is_channel_query
+
+
+async def _non_owner_may_press(cq: CallbackQuery, user_id: int, owner_token: str, is_channel_query: bool) -> bool:
+    """A non-owner may press only a chat's buttons, and only if they /connect-ed that chat."""
+    if not is_channel_query:
+        await _answer_quietly(cq, "Not your query!!!", show_alert=True, what="non-owner")
+        return False
+    if await get_user_from_channel(owner_token) != user_id:
+        await _answer_quietly(
+            cq,
+            "No one can click buttons on queries made by "
+            "channels unless connected with /connect!!!",
+            show_alert=True,
+            what="channel",
+        )
+        return False
+    return True
+
+
+async def _callback_spam_blocked(cq: CallbackQuery, user_id: int) -> bool:
+    """Count the press toward spam limits; warn, or answer and return True once banned."""
+    spam_state = await _record_spam_and_check_ban(user_id)
+    if spam_state == "warn":
+        await _answer_quietly(
+            cq, "Stop spamming bot!!!\nElse you will be blacklisted", show_alert=False, what="spam warning"
+        )
+    elif spam_state == "ban":
+        await _answer_quietly(cq, "You have been blacklisted for spamming!", show_alert=True, what="spam ban")
+        return True
+    return False
+
+
 def check_user(func):
     """Enforce callback ownership, connected-channel access, ban/spam checks, and retries."""
     @wraps(func)
@@ -646,50 +708,11 @@ def check_user(func):
         user_id = cq.from_user.id
         if await is_user_ignored(user_id):
             return
-        cb_data = cq.data or ""
-        # Every callback_data ends in `_<id of who asked>`. A user ID only lets that
-        # user press it; a chat ID (negative: channels, supergroups and basic
-        # groups) lets whoever /connect-ed that chat.
-        owner_token = cb_data.rsplit("_", 1)[-1] if "_" in cb_data else ""
-        is_numeric_token = bool(owner_token) and owner_token.removeprefix("-").isdigit()
-        is_channel_query = is_numeric_token and owner_token.startswith("-")
-        is_owner = user_id in OWNER or (is_numeric_token and user_id == int(owner_token))
-        if not is_owner:
-            if not is_channel_query:
-                try:
-                    await cq.answer("Not your query!!!", show_alert=True)
-                except RPCError as exc:
-                    logger.debug("Failed to answer non-owner callback: %s", exc)
-                return
-            if await get_user_from_channel(owner_token) != user_id:
-                try:
-                    await cq.answer(
-                        "No one can click buttons on queries made by "
-                        "channels unless connected with /connect!!!",
-                        show_alert=True,
-                    )
-                except RPCError as exc:
-                    logger.debug("Failed to answer channel callback: %s", exc)
-                return
-        if user_id not in OWNER:
-            spam_state = await _record_spam_and_check_ban(user_id)
-            if spam_state == "warn":
-                try:
-                    await cq.answer(
-                        "Stop spamming bot!!!\nElse you will be blacklisted",
-                        show_alert=False,
-                    )
-                except RPCError as exc:
-                    logger.debug("Failed to answer spam warning callback: %s", exc)
-            elif spam_state == "ban":
-                try:
-                    await cq.answer(
-                        "You have been blacklisted for spamming!",
-                        show_alert=True,
-                    )
-                except RPCError as exc:
-                    logger.debug("Failed to answer spam ban callback: %s", exc)
-                return
+        owner_token, is_owner, is_channel_query = _callback_owner(cast(str, cq.data or ""), user_id)
+        if not is_owner and not await _non_owner_may_press(cq, user_id, owner_token, is_channel_query):
+            return
+        if user_id not in OWNER and await _callback_spam_blocked(cq, user_id):
+            return
         await _run_callback(
             func,
             cq,
@@ -987,7 +1010,7 @@ async def query_anilist_graphql(
                 continue
             try:
                 data = await resp.json(content_type=None)
-            except (ContentTypeError, json.JSONDecodeError, ValueError):
+            except (ContentTypeError, ValueError):  # ValueError covers JSONDecodeError
                 return {
                     "errors": [
                         {"message": f"AniList API error (HTTP {resp.status})"}
@@ -1092,46 +1115,14 @@ async def clog(
     )
 
     if overflow_text is not None:
-        def _send_overflow():
-            buf = BytesIO(overflow_text.encode("utf-8"))
-            buf.name = "full_log.txt"
-            return anibot.send_document(LOG_CHANNEL_ID, buf)
-
-        await _send_log_with_retry(_send_overflow)
+        await _log_text_file(overflow_text, "full_log.txt")
 
     if msg or cq:
-        chunks = []
-        if msg:
-            chunks.append(str(msg))
-        if cq:
-            chunks.append(str(cq))
-        query_dump = "\n\n\n\n".join(chunks) + "\n\n\n\n"
-
-        def _send_query_dump():
-            buf = BytesIO(query_dump.encode("utf-8"))
-            buf.name = "query_data.txt"
-            return anibot.send_document(LOG_CHANNEL_ID, buf)
-
-        await _send_log_with_retry(_send_query_dump)
+        chunks = [str(update) for update in (msg, cq) if update]
+        await _log_text_file("\n\n\n\n".join(chunks) + "\n\n\n\n", "query_data.txt")
 
     if replied:
-        media = (
-            replied.photo
-            or replied.sticker
-            or replied.animation
-            or replied.video
-        )
-        if media:
-            media_path = None
-            try:
-                media_path = await anibot.download_media(media)
-                if media_path:
-                    await _send_log_with_retry(
-                        lambda: anibot.send_document(LOG_CHANNEL_ID, media_path)
-                    )
-            finally:
-                if media_path and os.path.exists(media_path):
-                    os.remove(media_path)
+        await _log_replied_media(replied)
 
     if file:
         await _send_log_with_retry(
@@ -1139,12 +1130,33 @@ async def clog(
         )
 
     if send_as_file:
-        def _send_extra_file():
-            buf = BytesIO(str(send_as_file).encode("utf-8"))
-            buf.name = "dataInQuestion.txt"
-            return anibot.send_document(LOG_CHANNEL_ID, buf)
+        await _log_text_file(str(send_as_file), "dataInQuestion.txt")
 
-        await _send_log_with_retry(_send_extra_file)
+
+async def _log_text_file(text: str, filename: str) -> None:
+    """Send `text` to the log channel as a document named `filename`."""
+    def _send():
+        buf = BytesIO(text.encode("utf-8"))
+        buf.name = filename
+        return anibot.send_document(LOG_CHANNEL_ID, buf)
+
+    await _send_log_with_retry(_send)
+
+
+async def _log_replied_media(replied: Message) -> None:
+    """Forward the replied photo/sticker/GIF/video to the log channel as a file."""
+    media = replied.photo or replied.sticker or replied.animation or replied.video
+    if not media:
+        return
+    media_path: str | None = None
+    try:
+        downloaded = await anibot.download_media(media)
+        media_path = downloaded if isinstance(downloaded, str) else None
+        if media_path:
+            await _send_log_with_retry(lambda: anibot.send_document(LOG_CHANNEL_ID, media_path))
+    finally:
+        if media_path and os.path.exists(media_path):
+            os.remove(media_path)
 
 
 def _scheduled_buttons(day_idx: int, user: int) -> list:

@@ -153,11 +153,14 @@ async def upload_frame(client: Client, chat_id: int, frame_path: str) -> str | N
     try:
         uploaded = await client.invoke(
             raw.functions.messages.UploadMedia(
-                peer=await client.resolve_peer(chat_id),
+                peer=await rich.input_peer(client, chat_id),
                 media=raw.types.InputMediaUploadedPhoto(file=await client.save_file(frame_path)),
             )
         )
-        photo = Photo._parse(client, getattr(uploaded, "photo", None))
+        raw_photo = getattr(uploaded, "photo", None)
+        if not isinstance(raw_photo, raw.types.Photo):
+            return None
+        photo = Photo._parse(client, raw_photo)
         return photo.file_id if photo else None
     except (RPCError, OSError, ValueError, AttributeError) as exc:
         logger.warning("Could not upload searched frame %s: %s", frame_path, exc)

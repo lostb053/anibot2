@@ -204,6 +204,11 @@ const $ = (sel) => document.querySelector(sel);
 const title = (t) => (t && (t.english || t.romaji || t.native)) || "Unknown";
 const ACRONYMS = { TV: "TV", TV_SHORT: "TV Short", OVA: "OVA", ONA: "ONA" };
 const pretty = (s) => ACRONYMS[s] || (s || "").toLowerCase().replace(/_/g, " ").replace(/^\w/, (c) => c.toUpperCase());
+// "CURRENT" reads as Watching or Reading, depending on the media type.
+function statusName(s, type) {
+  if (s !== "CURRENT") return pretty(s);
+  return type === "MANGA" ? "Reading" : "Watching";
+}
 const haptic = (kind) => { try { tg && tg.HapticFeedback.impactOccurred(kind || "light"); } catch (e) {} };
 function cleanText(raw) {
   // AniList text can carry <br>, <i> and ~!spoiler!~ markers; show plain text only.
@@ -357,14 +362,14 @@ async function runSearch(reset) {
   if (reset) { d.page = 0; d.items = []; }
   // The page only advances once its results land, so a re-rendered "Load more" can't skip one.
   const page = d.page + 1;
-  const body = Object.assign({ type: d.type, page }, d.filters);
+  const body = { type: d.type, page, ...d.filters };
   if (d.search) body.search = d.search;
   if (!d.search && !body.sort && !activeFilterCount(d.filters)) body.sort = "TRENDING_DESC";
   const seq = ++state.searchSeq;
   d.loading = !reset;
   let res;
   try { res = await api("search", body); }
-  catch (err) { if (seq !== state.searchSeq) return false; d.loading = false; throw err; }  // an outdated failure changes nothing
+  catch (err) { if (seq !== state.searchSeq) { return false; } d.loading = false; throw err; }  // an outdated failure changes nothing
   if (seq !== state.searchSeq) return false;  // a newer request owns d.loading
   d.loading = false;
   d.page = page;
@@ -383,7 +388,7 @@ function renderDiscover(view) {
     oninput: (e) => {
       clearTimeout(timer);
       const nav = state.nav;
-      timer = setTimeout(() => { if (nav !== state.nav) return; d.search = e.target.value.trim(); refresh(); }, 350);
+      timer = setTimeout(() => { if (nav !== state.nav) { return; } d.search = e.target.value.trim(); refresh(); }, 350);
     } });
   const n = activeFilterCount(d.filters);
   const filterBtn = h("button", { class: "btn ghost", onclick: openFilters }, "Filters", n ? h("span", { class: "filter-count" }, n) : null);
@@ -470,7 +475,7 @@ function openFilters() {
     sheet.replaceChildren(
       h("div", { class: "grab" }),
       h("div", { class: "row" }, h("div", { class: "grow title" }, "Filters"),
-        h("button", { class: "hint", onclick: () => { for (const k of Object.keys(f)) delete f[k]; close(); d.filters = {}; d.loaded = false; render(); } }, "Reset")),
+        h("button", { class: "hint", onclick: () => { for (const k of Object.keys(f)) { delete f[k]; } close(); d.filters = {}; d.loaded = false; render(); } }, "Reset")),
       h("div", { class: "hint", style: "margin-top:4px" }, "Tap a genre or tag once to require it, twice to exclude it."),
       h("div", { class: "field" }, h("label", {}, "Genres"), h("div", { class: "chips" }, tax.genres.map((g) => tri(g, "genres", "excludeGenres")))),
       h("div", { class: "field" }, h("label", {}, "Tags"), tagSearch, h("div", { style: "margin-top:8px" }, tagBox)),
@@ -497,7 +502,7 @@ async function renderMedia(view, id) {
   const nav = state.nav;
   let m;
   try { m = (await api("media", { id })).media; }
-  catch (err) { if (nav === state.nav) view.replaceChildren(errorBox(err, () => render())); return; }
+  catch (err) { if (nav === state.nav) { view.replaceChildren(errorBox(err, () => render())); } return; }
   if (nav !== state.nav) return;
   const page = h("div", { class: "page" });
   const banner = h("div", { class: blurAdult(m.isAdult) ? "banner nsfw" : "banner", style: m.bannerImage ? `background-image:url("${encodeURI(m.bannerImage)}")` : null });
@@ -650,7 +655,7 @@ function listEditor(m) {
     const statusSel = h("select", { onchange: (e) => (draft.status = e.target.value) },
       h("option", { value: "" }, "Not in list"),
       ["CURRENT", "PLANNING", "COMPLETED", "PAUSED", "DROPPED", "REPEATING"].map((s) =>
-        h("option", { value: s, selected: draft.status === s }, s === "CURRENT" ? (m.type === "MANGA" ? "Reading" : "Watching") : pretty(s))));
+        h("option", { value: s, selected: draft.status === s }, statusName(s, m.type))));
     const save = h("button", { class: "btn", style: "width:100%;margin-top:12px", onclick: async () => {
       if (!draft.status) { toast("Pick a status first"); return; }
       save.disabled = true; progressText.disabled = true; if (remove) remove.disabled = true;
@@ -793,7 +798,7 @@ function renderList(view) {
   const body = h("div");
   const page = h("div", { class: "page" });
   const statuses = ["CURRENT", "PLANNING", "COMPLETED", "PAUSED", "DROPPED", "REPEATING"];
-  const name = (s) => s === "CURRENT" ? (L.type === "MANGA" ? "Reading" : "Watching") : pretty(s);
+  const name = (s) => statusName(s, L.type);
   view.append(page);
   page.append(spinner());
   ensureViewer().then((viewer) => {

@@ -23,6 +23,12 @@ from pyrogram.types import (
 
 from . import rich as _rich
 
+
+def _all_or_none[T](items: list[T | None]) -> list[T] | None:
+    """`items` unchanged if none of them is None, else None."""
+    present = [item for item in items if item is not None]
+    return present if len(present) == len(items) else None
+
 logger = logging.getLogger("anibot.utils.rich")
 
 
@@ -71,10 +77,10 @@ def markup_to_html(reply_markup: Any) -> str | None:
         return None
     html_rows = []
     for row in rows:
-        buttons = [_button_html(button) for button in row]
-        if not buttons:
+        if not row:
             continue
-        if any(button is None for button in buttons):
+        buttons = _all_or_none([_button_html(button) for button in row])
+        if buttons is None:
             return None
         html_rows.append('<tg-button-row align="center">' + "".join(buttons) + "</tg-button-row>")
     return "".join(html_rows) or None
@@ -163,8 +169,8 @@ def raw_rows_to_markup(rows: list[Any]) -> InlineKeyboardMarkup | None:
     so a card can be redrawn with the buttons it had; None if one can't convert."""
     keyboard = []
     for row in rows:
-        buttons = [_button_from_raw(button) for button in getattr(row, "buttons", [])]
-        if any(button is None for button in buttons):
+        buttons = _all_or_none([_button_from_raw(button) for button in getattr(row, "buttons", [])])
+        if buttons is None:
             return None
         keyboard.append(buttons)
     return InlineKeyboardMarkup(keyboard)
@@ -223,7 +229,7 @@ async def swap_buttons(
     try:
         await client.invoke(
             raw.functions.messages.EditMessage(
-                peer=await client.resolve_peer(message.chat.id),
+                peer=await _rich.input_peer(client, getattr(message.chat, "id", None)),
                 id=message.id,
                 rich_message=raw.types.InputRichMessage(
                     blocks=blocks + new_rows,

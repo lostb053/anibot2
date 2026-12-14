@@ -287,41 +287,17 @@ async def get_top_animes(
     effective_sfw = bool(sfw) or await is_sfw_chat(cid)
     is_nsfw = False
 
+    variables: dict[str, Any] = {"page": page_num}
+    if effective_sfw:
+        variables["isAdult"] = False
     if genre_or_tag == "None":
-        all_vars: dict[str, Any] = {"page": page_num}
-        if effective_sfw:
-            all_vars["isAdult"] = False
-        response = await _query_anilist(
-            ALLTOP_QUERY,
-            all_vars,
-            auth=False,
-            user=user,
-        )
         header = "Top animes:\n\n"
-        page_data = (response.get("data") or {}).get("Page") or {}
-        media_items = page_data.get("media") or []
-        if not media_items:
-            return list(_NOT_FOUND)
+        page_data, media_items = await _top_page(ALLTOP_QUERY, variables, user)
     else:
-        variables: dict[str, Any] = {"gnr": genre_or_tag.lower(), "page": page_num}
-        if effective_sfw:
-            variables["isAdult"] = False
-        header = f"Top animes for genre `{genre_or_tag.capitalize()}`:\n\n"
-        response = await _query_anilist(TOP_QUERY, variables, auth=False, user=user)
-        page_data = (response.get("data") or {}).get("Page") or {}
-        media_items = page_data.get("media") or []
-
-        if media_items:
-            is_nsfw = genre_or_tag.lower() == "hentai"
-        else:
-            header = f"Top animes for tag `{genre_or_tag.capitalize()}`:\n\n"
-            response = await _query_anilist(TOPT_QUERY, variables, auth=False, user=user)
-            page_data = (response.get("data") or {}).get("Page") or {}
-            media_items = page_data.get("media") or []
-            if not media_items:
-                return list(_NOT_FOUND)
-            _, _, nsfw_lower_set = await _fetch_tag_catalog()
-            is_nsfw = genre_or_tag.lower() in nsfw_lower_set
+        variables = {"gnr": genre_or_tag.lower(), **variables}
+        header, page_data, media_items, is_nsfw = await _top_by_genre_or_tag(genre_or_tag, variables, user)
+    if not media_items:
+        return list(_NOT_FOUND)
 
     title_lines = [
         f"⚬ {_linked_title_md(item)}"
@@ -334,6 +310,34 @@ async def get_top_animes(
         f"{header}" + "\n".join(title_lines) + f"\n\nTotal available animes: `{total_count}`"
     )
 
+    return [message_text, is_nsfw], _top_nav_markup(genre_or_tag, page_num, page_info, user)
+
+
+async def _top_page(query: str, variables: dict[str, Any], user: int) -> tuple[dict, list]:
+    """(Page object, media list) of one top-anime query."""
+    response = await _query_anilist(query, variables, auth=False, user=user)
+    page_data = (response.get("data") or {}).get("Page") or {}
+    return page_data, page_data.get("media") or []
+
+
+async def _top_by_genre_or_tag(
+    genre_or_tag: str, variables: dict[str, Any], user: int
+) -> tuple[str, dict, list, bool]:
+    """Top anime for a genre, else for a tag of that name: (header, page, media, is_nsfw)."""
+    page_data, media_items = await _top_page(TOP_QUERY, variables, user)
+    if media_items:
+        header = f"Top animes for genre `{genre_or_tag.capitalize()}`:\n\n"
+        return header, page_data, media_items, genre_or_tag.lower() == "hentai"
+    header = f"Top animes for tag `{genre_or_tag.capitalize()}`:\n\n"
+    page_data, media_items = await _top_page(TOPT_QUERY, variables, user)
+    if not media_items:
+        return header, page_data, media_items, False
+    _, _, nsfw_lower_set = await _fetch_tag_catalog()
+    return header, page_data, media_items, genre_or_tag.lower() in nsfw_lower_set
+
+
+def _top_nav_markup(genre_or_tag: str, page_num: int, page_info: dict, user: int) -> InlineKeyboardMarkup | None:
+    """Page buttons for /top, or None when there is only one page."""
     has_next = bool(page_info.get("hasNextPage")) and page_num < MAX_LIST_PAGE
     nav_row = page_nav_row(
         page_num,
@@ -343,8 +347,7 @@ async def get_top_animes(
         f"topanimu_{genre_or_tag}_1_{user}",
         last_page_cb(page_info, lambda n: f"topanimu_{genre_or_tag}_{n}_{user}", MAX_LIST_PAGE),
     )
-    markup = InlineKeyboardMarkup([nav_row]) if nav_row else None
-    return [message_text, is_nsfw], markup
+    return InlineKeyboardMarkup([nav_row]) if nav_row else None
 
 
 async def get_character(
@@ -378,30 +381,7 @@ async def get_character(
     site_url = char_data.get("siteUrl") or f"https://anilist.co/character/{char_id}"
     is_fav = bool(char_data.get("isFavourite"))
 
-    voice_actors: list[str] = []
-    media_edges = ((char_data.get("media") or {}).get("edges")) or []
-    for edge in media_edges:
-        if not isinstance(edge, dict):
-            continue
-        for actor in edge.get("voiceActors") or []:
-            if not isinstance(actor, dict):
-                continue
-            actor_name = (actor.get("name") or {}).get("full")
-            if not actor_name:
-                continue
-            actor_url = actor.get("siteUrl")
-            formatted_actor = f"[{actor_name}]({actor_url})" if actor_url else actor_name
-            if formatted_actor not in voice_actors:
-                voice_actors.append(formatted_actor)
-
-    displayed_vas = voice_actors[:10]
-    if len(displayed_vas) > 1:
-        va_joined = f"{', '.join(displayed_vas[:-1])} and {displayed_vas[-1]}"
-        va_section = f"\n**Voice Actors:** {va_joined}\n"
-    elif len(displayed_vas) == 1:
-        va_section = f"\n**Voice Actors:** {displayed_vas[0]}\n"
-    else:
-        va_section = ""
+    va_section = _voice_actor_section(_character_voice_actors(char_data)[:10])
 
     native_line = f"__{native_name}__\n" if native_name else ""
     fav_line = f"{FAV_LINE}\n" if is_fav else ""
@@ -415,6 +395,41 @@ async def get_character(
     )
     has_next = has_next_value(page_data.get("pageInfo"))
     return image_url, [caption_text, has_next], [char_id, is_fav]
+
+
+def _character_voice_actors(char_data: dict[str, Any]) -> list[str]:
+    """Distinct voice actors across a character's media, as markdown links when possible."""
+    voice_actors: list[str] = []
+    for edge in (char_data.get("media") or {}).get("edges") or []:
+        if not isinstance(edge, dict):
+            continue
+        for actor in edge.get("voiceActors") or []:
+            formatted_actor = _format_voice_actor(actor)
+            if formatted_actor and formatted_actor not in voice_actors:
+                voice_actors.append(formatted_actor)
+    return voice_actors
+
+
+def _format_voice_actor(actor: Any) -> str | None:
+    """`[Name](url)`, or the bare name; None when the actor has no name."""
+    if not isinstance(actor, dict):
+        return None
+    actor_name = (actor.get("name") or {}).get("full")
+    if not actor_name:
+        return None
+    actor_url = actor.get("siteUrl")
+    return f"[{actor_name}]({actor_url})" if actor_url else actor_name
+
+
+def _voice_actor_section(voice_actors: list[str]) -> str:
+    """The card's Voice Actors line ("A, B and C"), or "" when there are none."""
+    if not voice_actors:
+        return ""
+    if len(voice_actors) == 1:
+        joined = voice_actors[0]
+    else:
+        joined = f"{', '.join(voice_actors[:-1])} and {voice_actors[-1]}"
+    return f"\n**Voice Actors:** {joined}\n"
 
 
 def _staff_detail_lines(staff: dict[str, Any], full_name: str) -> list[str]:

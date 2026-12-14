@@ -29,6 +29,7 @@ _INDEX_HTML = Path(__file__).with_name("index.html")
 _RATE_WINDOW_SECONDS = 10.0
 _RATE_MAX_CALLS = 20
 _calls: dict[int, deque[float]] = defaultdict(deque)
+_NOT_LINKED = "Link your AniList account with /auth in the bot first."
 _SWEEP_AT = 1000  # past this many tracked users, forget the ones idle for a full window
 _last_sweep = float("-inf")
 
@@ -437,7 +438,7 @@ async def op_list(body: dict, user_id: int, query: QueryFn, is_linked) -> dict:
     """
     viewer = await _viewer(user_id, query, is_linked)
     if not viewer:
-        raise ApiError("Link your AniList account with /auth in the bot first.", status=401)
+        raise ApiError(_NOT_LINKED, status=401)
     variables: dict[str, Any] = {
         "userId": viewer["id"],
         "type": _choice(body, "type", MEDIA_TYPES, "ANIME"),
@@ -460,7 +461,7 @@ async def op_list(body: dict, user_id: int, query: QueryFn, is_linked) -> dict:
 async def op_save(body: dict, user_id: int, query: QueryFn, is_linked) -> dict:
     """Create or update the linked user's list entry (status, progress, and/or 0-10 score)."""
     if not await is_linked(user_id):
-        raise ApiError("Link your AniList account with /auth in the bot first.", status=401)
+        raise ApiError(_NOT_LINKED, status=401)
     variables: dict[str, Any] = {"mediaId": _int(body, "mediaId", 1, 10**9)}
     status = _choice(body, "status", LIST_STATUSES)
     progress = _int(body, "progress", 0, 100000)
@@ -486,7 +487,7 @@ async def op_save(body: dict, user_id: int, query: QueryFn, is_linked) -> dict:
 async def op_delete(body: dict, user_id: int, query: QueryFn, is_linked) -> dict:
     """Remove one of the linked user's list entries. AniList only lets a token delete its own."""
     if not await is_linked(user_id):
-        raise ApiError("Link your AniList account with /auth in the bot first.", status=401)
+        raise ApiError(_NOT_LINKED, status=401)
     entry_id = _int(body, "entryId", 1, 2**31 - 1)
     if entry_id is None:
         raise ApiError("Invalid entryId")
@@ -612,7 +613,7 @@ def register_routes(
     async def api(request: web.Request) -> web.Response:
         try:
             body = await request.json()
-        except (ValueError, UnicodeDecodeError):
+        except ValueError:  # covers UnicodeDecodeError
             body = None
         status, payload = await handle_api_call(
             request.match_info["op"],

@@ -4,6 +4,7 @@ import asyncio
 import logging
 import os
 from collections import defaultdict
+from functools import partial
 from io import BytesIO
 from traceback import format_exc
 from urllib.parse import urlparse
@@ -25,6 +26,7 @@ LIVECHART_EPISODES_URL = "https://www.livechart.me/feeds/episodes"
 CRUNCHYROLL_RSS_URL = "https://cr-news-api-service.prd.crunchyrollsvc.com/v1/en-US/rss"
 LIVECHART_HEADLINES_URL = "https://www.livechart.me/feeds/headlines"
 MAL_NEWS_RSS_URL = "https://myanimelist.net/rss/news.xml"
+MORE_INFO = "More Info"
 
 AIRING_TITLE_COLL = get_collection("AIRING_TITLE")
 CRUNCHY_TITLE_COLL = get_collection("CRUNCHY_TITLE")
@@ -80,7 +82,7 @@ async def pic_dl(url: str) -> BytesIO | None:
         stream = BytesIO(bytes_data)
         stream.name = get_filename(url)
         return stream
-    except (TimeoutError, aiohttp.ClientError, OSError):
+    except (aiohttp.ClientError, OSError):  # OSError covers TimeoutError
         return None
 
 
@@ -219,7 +221,18 @@ async def _send_text_to_group(
     log_tag: str,
     topic_ids: dict[int, int | None],
 ) -> bool:
-    """Send one feed message to a group with FloodWait/topic retry.
+    """Send one feed message to a group; see `_send_with_topic_retry`."""
+
+    async def send(chat_id: int, thread_id: int | None) -> None:
+        await anibot.send_message(chat_id, text, reply_markup=markup, message_thread_id=thread_id)
+
+    return await _send_with_topic_retry(send, grps_coll, chat_id, log_tag, topic_ids)
+
+
+async def _send_with_topic_retry(
+    send, grps_coll, chat_id: int, log_tag: str, topic_ids: dict[int, int | None]
+) -> bool:
+    """`await send(chat_id=..., thread_id=...)` with FloodWait/topic retry.
 
     `topic_ids` comes from `_load_topic_ids()`; a stale topic is dropped from it
     (and from TOPIC_GROUPS) so later messages in the same broadcast skip it.
@@ -228,12 +241,7 @@ async def _send_text_to_group(
     thread_id = topic_ids.get(chat_id)
     for attempt in range(2):
         try:
-            await anibot.send_message(
-                chat_id,
-                text,
-                reply_markup=markup,
-                message_thread_id=thread_id,
-            )
+            await send(chat_id=chat_id, thread_id=thread_id)
             await asyncio.sleep(1.5)
             return False
         except FloodWait as flood_err:
@@ -308,6 +316,14 @@ async def _send_photo_with_fallback(
         await clog("ANIBOT", image_url, link_log_tag)
 
 
+def _headline_markup(item: dict) -> InlineKeyboardMarkup:
+    """More Info button, plus Source when the item has one."""
+    button_row = [InlineKeyboardButton(MORE_INFO, url=item["info_url"])]
+    if item.get("source_url"):
+        button_row.append(InlineKeyboardButton("Source", url=item["source_url"]))
+    return InlineKeyboardMarkup([button_row])
+
+
 async def _broadcast_photo_headlines(
     grps_coll,
     headlines: list[dict],
@@ -326,66 +342,25 @@ async def _broadcast_photo_headlines(
     try:
         for item in headlines:
             image_url: str = item["image_url"]
-            caption = f"{item['caption']}\n\n{hashtag}"
-            button_row = [InlineKeyboardButton("More Info", url=item["info_url"])]
-            if item.get("source_url"):
-                button_row.append(InlineKeyboardButton("Source", url=item["source_url"]))
-            markup = InlineKeyboardMarkup([button_row])
-
             photo_stream: BytesIO | None = None
             if preload_bytes:
                 photo_stream = await pic_dl(image_url)
                 await asyncio.sleep(1)
 
-            photo_source: BytesIO | str = (
-                photo_stream if photo_stream is not None else (image_url or failed_pic)
+            send = partial(
+                _send_photo_with_fallback,
+                photo_source=photo_stream if photo_stream is not None else (image_url or failed_pic),
+                image_url=image_url,
+                caption=f"{item['caption']}\n\n{hashtag}",
+                markup=_headline_markup(item),
+                link_log_tag=link_log_tag,
             )
             try:
                 for chat_id in group_ids:
                     if chat_id in dead_chats:
                         continue
-                    thread_id = topic_ids.get(chat_id)
-                    for attempt in range(2):
-                        try:
-                            await _send_photo_with_fallback(
-                                chat_id=chat_id,
-                                photo_source=photo_source,
-                                image_url=image_url,
-                                caption=caption,
-                                markup=markup,
-                                thread_id=thread_id,
-                                link_log_tag=link_log_tag,
-                            )
-                            await asyncio.sleep(1.5)
-                            break
-                        except FloodWait as flood_err:
-                            wait_secs = getattr(flood_err, "value", 5) + 1
-                            await asyncio.sleep(wait_secs)
-                            if attempt == 1:
-                                await clog(
-                                    "ANIBOT",
-                                    f"Group: {chat_id} FloodWait exceeded\n\n```{format_exc()}```",
-                                    log_tag,
-                                )
-                        except Exception as exc:
-                            if (
-                                thread_id is not None
-                                and _is_stale_topic_error(exc)
-                                and attempt == 0
-                            ):
-                                await TOPIC_GROUPS.delete_one({"_id": chat_id, "thread_id": thread_id})
-                                thread_id = _forget_stale_topic(topic_ids, chat_id, thread_id)
-                                continue
-                            if _is_dead_chat_error(exc):
-                                await _prune_dead_group(grps_coll, chat_id)
-                                dead_chats.add(chat_id)
-                            else:
-                                await clog(
-                                    "ANIBOT",
-                                    f"Group: {chat_id}\n\n```{format_exc()}```",
-                                    log_tag,
-                                )
-                            break
+                    if await _send_with_topic_retry(send, grps_coll, chat_id, log_tag, topic_ids):
+                        dead_chats.add(chat_id)
             finally:
                 if photo_stream is not None:
                     photo_stream.close()
@@ -448,7 +423,7 @@ async def _process_livechart_episodes(episodes_feed: BeautifulSoup | None) -> No
         await clog("ANIBOT", f"```{format_exc()}```", "RSS")
         return
 
-    await _broadcast_text_feed(AIRING_GROUPS, outgoing_msgs, "More Info", "AIRING")
+    await _broadcast_text_feed(AIRING_GROUPS, outgoing_msgs, MORE_INFO, "AIRING")
     if outgoing_msgs:
         await _update_seed(AIRING_TITLE_COLL, episodes_feed)
 
@@ -545,7 +520,7 @@ async def _process_crunchyroll(crunchyroll_feed: BeautifulSoup | None) -> None:
             preload_bytes=False,
         )
     if text_messages:
-        await _broadcast_text_feed(CRUNCHY_GROUPS, text_messages, "More Info", "CRUNCHYROLL")
+        await _broadcast_text_feed(CRUNCHY_GROUPS, text_messages, MORE_INFO, "CRUNCHYROLL")
     if photo_headlines or text_messages:
         await _update_seed(CRUNCHY_TITLE_COLL, crunchyroll_feed)
 

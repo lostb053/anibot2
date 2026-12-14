@@ -21,10 +21,11 @@ import os
 import re
 import secrets
 import sys
+import tempfile
 import types
 import unittest
 import warnings
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import ClassVar
@@ -122,19 +123,23 @@ def _install_pyrogram_stub() -> None:
     _install_pyrogram_raw()
 
 
+def _raw_getattr_for(cache: dict):
+    """Module __getattr__ that makes (and remembers) a kwargs-only stand-in class per name."""
+
+    def _raw_getattr(attr: str):
+        if attr.startswith("__"):
+            raise AttributeError(attr)
+        return cache.setdefault(attr, type(attr, (), {"__init__": lambda self, **kw: self.__dict__.update(kw)}))
+
+    return _raw_getattr
+
+
 def _install_pyrogram_raw() -> None:
     """Bare `pyrogram.raw` (TL types and functions) so rich_buttons imports offline."""
     _register("pyrogram.raw", types.ModuleType("pyrogram.raw"))
     for sub in ("types", "functions", "functions.messages"):
         module = _register(f"pyrogram.raw.{sub}", types.ModuleType(f"pyrogram.raw.{sub}"))
-        cache: dict = {}
-
-        def _raw_getattr(attr: str, cache=cache):
-            if attr.startswith("__"):
-                raise AttributeError(attr)
-            return cache.setdefault(attr, type(attr, (), {"__init__": lambda self, **kw: self.__dict__.update(kw)}))
-
-        module.__getattr__ = _raw_getattr
+        module.__getattr__ = _raw_getattr_for({})
 
 
 def _install_pyrogram_client() -> None:
@@ -145,7 +150,8 @@ def _install_pyrogram_client() -> None:
             self.name = name
             self.me = None
 
-        def _decorator(self, *args, **kwargs):
+        @staticmethod
+        def _decorator(*args, **kwargs):
             def wrap(func):
                 return func
 
@@ -390,7 +396,8 @@ class TestCoreRuntimeConfig(unittest.TestCase):
         self.assertEqual(norm(" @my_support ", "@fools_club"), "@my_support")
         self.assertEqual(norm("https://t.me/+abc", "@fools_club"), "https://t.me/+abc")
 
-    def _reload_anibot(self, **env):
+    @staticmethod
+    def _reload_anibot(**env):
         import anibot
 
         try:
@@ -564,6 +571,21 @@ class TestProgressButtons(unittest.TestCase):
 
 
 class TestHelperUtilities(unittest.TestCase):
+    def test_clog_sends_text_then_named_files(self):
+        from anibot.utils import helper
+
+        docs = []
+        bot = mock.MagicMock()
+        bot.send_message = mock.AsyncMock()
+        bot.send_document = mock.AsyncMock(side_effect=lambda chat, doc: docs.append((doc.name, doc.getvalue())))
+        with mock.patch.object(helper, "anibot", bot):
+            _drive(helper.clog("x", "y" * 5000, "t", msg="M", cq="C", send_as_file=42))
+        sent = bot.send_message.await_args.kwargs["text"]
+        self.assertTrue(sent.startswith("#X  #T\n\nyyy") and sent.endswith("\n...[truncated]"))
+        self.assertEqual([name for name, _ in docs], ["full_log.txt", "query_data.txt", "dataInQuestion.txt"])
+        self.assertEqual(docs[1][1], b"M\n\n\n\nC\n\n\n\n")
+        self.assertEqual(docs[2][1], b"42")
+
     def test_chunk_lines_respects_budget_and_separator(self):
         from anibot.utils.helper import chunk_lines
 
@@ -859,8 +881,6 @@ class TestOAuthState(unittest.TestCase):
 
     @async_test
     async def test_create_and_consume_once(self):
-        from datetime import datetime
-
         store = {}
 
         async def insert_one(doc):
@@ -987,7 +1007,8 @@ class TestOAuthCodeExchange(unittest.TestCase):
             [f"authok_{doc['_id']}_4242", f"authno_{doc['_id']}_4242"],
         )
 
-    def _confirm_cq(self, data):
+    @staticmethod
+    def _confirm_cq(data):
         cq = mock.MagicMock()
         cq.data = data
         cq.from_user.id = 4242
@@ -1013,8 +1034,6 @@ class TestOAuthCodeExchange(unittest.TestCase):
 
     @async_test
     async def test_cancel_or_stale_button_saves_nothing(self):
-        from datetime import timedelta
-
         fresh = {"_id": "k1", "user": 4242, "token": FAKE_BEARER, "name": "X", "created_at": _utcnow()}
         stale = dict(fresh, created_at=_utcnow() - timedelta(minutes=11))
         for data, doc, expected in (
@@ -1253,7 +1272,8 @@ class TestNewAniListFeatures(unittest.TestCase):
         self.dp = data_parser
         self.anilist = anilist
 
-    def _query(self, payload):
+    @staticmethod
+    def _query(payload):
         return _patch_dp("_query_anilist", mock.AsyncMock(return_value=payload))
 
     @async_test
@@ -1645,6 +1665,38 @@ class TestResourceUse(unittest.TestCase):
         pic_db.find.assert_not_called()
 
     @async_test
+    async def test_headline_delivery_retries_stale_topic_and_prunes_dead_chats(self):
+        from anibot.plugins import livechartme
+
+        class TopicClosed(Exception):
+            pass
+
+        class ChannelPrivate(Exception):
+            pass
+
+        topics, grps, clog = mock.AsyncMock(), mock.AsyncMock(), mock.AsyncMock()
+        with mock.patch.object(livechartme, "TOPIC_GROUPS", topics), \
+                mock.patch.object(livechartme, "clog", clog), \
+                mock.patch.object(livechartme.asyncio, "sleep", mock.AsyncMock()), \
+                mock.patch.object(livechartme, "_STALE_TOPIC_ERRORS", {"TopicClosed"}), \
+                mock.patch.object(livechartme, "_DEAD_CHAT_ERRORS", {"ChannelPrivate"}):
+            # A closed topic: forget it and resend to General once.
+            send, topic_ids = mock.AsyncMock(side_effect=[TopicClosed(), None]), {-1: 7}
+            self.assertFalse(await livechartme._send_with_topic_retry(send, grps, -1, "T", topic_ids))
+            self.assertEqual(send.await_args_list, [mock.call(chat_id=-1, thread_id=7), mock.call(chat_id=-1, thread_id=None)])
+            topics.delete_one.assert_awaited_with({"_id": -1, "thread_id": 7})
+            # A dead chat is pruned and reported; nothing is logged.
+            send = mock.AsyncMock(side_effect=ChannelPrivate())
+            self.assertTrue(await livechartme._send_with_topic_retry(send, grps, -2, "T", {}))
+            self.assertEqual(send.await_count, 1)
+            grps.delete_one.assert_awaited_with({"_id": -2})
+            clog.assert_not_awaited()
+            # Any other error is logged once, without a retry.
+            send = mock.AsyncMock(side_effect=RuntimeError("x"))
+            self.assertFalse(await livechartme._send_with_topic_retry(send, grps, -3, "T", {}))
+            self.assertEqual((send.await_count, clog.await_count), (1, 1))
+
+    @async_test
     async def test_topic_ids_loaded_in_one_query(self):
         from anibot.plugins import livechartme
 
@@ -1700,7 +1752,8 @@ class TestResourceUse(unittest.TestCase):
             def __aiter__(self):
                 return self._gen()
 
-            async def _gen(self):
+            @staticmethod
+            async def _gen():
                 livechartme.note_topic_change(-1001, 9)  # admin re-binds while the scan runs
                 yield {"_id": -1001, "thread_id": 7}
                 yield {"_id": -1002, "thread_id": 4}
@@ -2676,11 +2729,11 @@ class TestDataParserAsync(unittest.TestCase):
 
     @async_test
     async def test_translate_failure_falls_back_to_original(self):
-        from anibot.utils.google_trans_new import google_new_transError
+        from anibot.utils.google_trans_new import GoogleNewTransError
 
         os.environ["PREFERRED_LANGUAGE"] = "es"
         with mock.patch.object(self.dp.asyncio, "to_thread", _inline_to_thread), \
-                mock.patch.object(self.dp.translator, "translate", side_effect=google_new_transError("boom")):
+                mock.patch.object(self.dp.translator, "translate", side_effect=GoogleNewTransError("boom")):
             self.assertEqual(await self.dp._translate_if_configured("Original"), "Original")
 
     @async_test
@@ -2727,7 +2780,8 @@ class _FakeResponse:
     def iter_lines(self, chunk_size=1024):
         return iter(self._lines)
 
-    def raise_for_status(self):
+    @staticmethod
+    def raise_for_status():
         return None
 
 
@@ -2796,6 +2850,34 @@ class TestFavouritesCoverage(unittest.TestCase):
         self.assertEqual(query.await_args.kwargs, {"auth": True, "user": 42})
         self.assertTrue(data["is_fav"])
         self.assertIn(self.dp.catalog.FAV_LINE, data["caption"])
+
+    @async_test
+    async def test_top_falls_back_to_tag_and_character_lists_voice_actors(self):
+        page = {"data": {"Page": {"media": [{"id": 1, "title": {"romaji": "A"}}], "pageInfo": {"total": 1}}}}
+        empty = {"data": {"Page": {"media": []}}}
+        query = mock.AsyncMock(side_effect=[empty, page])
+        with _patch_dp("_query_anilist", query), \
+                mock.patch.object(self.dp.catalog, "_fetch_tag_catalog", mock.AsyncMock(return_value=(None, None, {"nudity"}))), \
+                mock.patch.object(self.dp.catalog, "is_sfw_chat", mock.AsyncMock(return_value=False)):
+            (text, is_nsfw), markup = await self.dp.get_top_animes("Nudity", 1, 9)
+        self.assertTrue(text.startswith("Top animes for tag `Nudity`:"))
+        self.assertTrue(is_nsfw)
+        self.assertIsNone(markup)
+        self.assertEqual([c.args[1] for c in query.await_args_list], [{"gnr": "nudity", "page": 1}] * 2)
+        with _patch_dp("_query_anilist", mock.AsyncMock(return_value=empty)), \
+                mock.patch.object(self.dp.catalog, "is_sfw_chat", mock.AsyncMock(return_value=False)):
+            self.assertEqual(await self.dp.get_top_animes("None", 1, 9), list(self.dp.catalog._NOT_FOUND))
+
+        actor = lambda name, url=None: {"name": {"full": name}, "siteUrl": url}
+        char = {"id": 1, "name": {"full": "N"}, "media": {"edges": [
+            {"voiceActors": [actor("X", "https://x"), actor("Y"), None]},
+            "junk",
+            {"voiceActors": [actor("Y"), {"name": {}}, actor("Z")]},
+        ]}}
+        with _patch_dp("_resolve_cached_query", mock.AsyncMock(return_value="q")), \
+                _patch_dp("_query_anilist", mock.AsyncMock(return_value={"data": {"Page": {"characters": [char]}}})):
+            _, (caption, _), _ = await self.dp.get_character("k", 1)
+        self.assertIn("\n**Voice Actors:** [X](https://x), Y and Z\n", caption)
 
     @async_test
     async def test_character_and_studio_cards_show_favourite_line(self):
@@ -2972,7 +3054,7 @@ class TestGoogleTransNew(unittest.TestCase):
         tr = self.gt.google_translator()
         session = _FakeSession(_FakeResponse([b'[["wrb.fr","MkEWBc","not json",null]]']))
         with mock.patch.object(self.gt.requests, "Session", return_value=session), \
-                self.assertRaises(self.gt.google_new_transError):
+                self.assertRaises(self.gt.GoogleNewTransError):
             tr.translate("Hi", lang_tgt="es")
 
     def test_detect_parses_language(self):
@@ -2982,7 +3064,7 @@ class TestGoogleTransNew(unittest.TestCase):
             self.assertEqual(tr.detect("Hola"), ["ES", "spanish"])
 
     def test_error_message_inference(self):
-        err_cls = self.gt.google_new_transError
+        err_cls = self.gt.GoogleNewTransError
         tts = types.SimpleNamespace(lang_check=False, lang="xx")
         self.assertIn("timeout", err_cls(tts=tts).msg)
         for status, cause in ((403, "Bad token"), (429, "Rate limited"), (503, "Upstream"), (200, "Unsupported")):
@@ -2999,8 +3081,6 @@ class TestGoogleTransNew(unittest.TestCase):
 
 
 def _utcnow():
-    from datetime import datetime
-
     return datetime.now(UTC)
 
 
@@ -3321,6 +3401,21 @@ class TestBotPlugin(unittest.TestCase):
             collection.find_one.assert_awaited_with({"_id": "-4567"})
 
     @async_test
+    async def test_db_cleanup_gone_check_retries_once_after_flood_wait(self):
+        from pyrogram.errors import FloodWait, PeerIdInvalid
+
+        errors = (PeerIdInvalid,)
+        with mock.patch.object(self.bot.asyncio, "sleep", mock.AsyncMock()) as sleep:
+            self.assertTrue(await self.bot._is_gone(mock.AsyncMock(side_effect=PeerIdInvalid()), 1, errors))
+            self.assertFalse(await self.bot._is_gone(mock.AsyncMock(), 1, errors))
+            fetch = mock.AsyncMock(side_effect=[FloodWait(value=3), PeerIdInvalid()])
+            self.assertTrue(await self.bot._is_gone(fetch, 1, errors))
+            fetch = mock.AsyncMock(side_effect=FloodWait(value=3))
+            self.assertFalse(await self.bot._is_gone(fetch, 1, errors))
+        self.assertEqual(fetch.await_count, 2)
+        sleep.assert_awaited_with(8)
+
+    @async_test
     async def test_db_cleanup_keeps_auth_records_out_of_reports(self):
         pending_code, link_token = secrets.token_hex(8), secrets.token_hex(8)
         auth_docs = [
@@ -3432,8 +3527,6 @@ class TestBotPlugin(unittest.TestCase):
 
     @async_test
     async def test_code_deeplink_rejects_stale_pending_record(self):
-        from datetime import timedelta
-
         self.message.reply_text = mock.AsyncMock()
         doc = {"code": "abc", "id": "pending", "owner": 111,
                "created_at": (_utcnow() - timedelta(minutes=11)).replace(tzinfo=None)}
@@ -4047,7 +4140,8 @@ class TestSelfUpdate(unittest.TestCase):
             with mock.patch.object(self.su, "run_in_group", return_value=ok):
                 self.assertTrue(self.su.sync_requirements(repo)[0])
 
-    def _shallow_setup(self, tmp):
+    @staticmethod
+    def _shallow_setup(tmp):
         src, app = Path(tmp, "src"), Path(tmp, "app")
         src.mkdir()
         app.mkdir()
@@ -4541,7 +4635,8 @@ class TestRichMessages(unittest.TestCase):
         forget.assert_awaited_once()
         swap.assert_awaited_with(cq, raw_rows=rows)
 
-    def test_close_never_deletes_a_rich_card_when_picker_state_is_gone(self):
+    @staticmethod
+    def test_close_never_deletes_a_rich_card_when_picker_state_is_gone():
         from anibot.plugins import anilist
 
         message = SimpleNamespace(delete=mock.AsyncMock(), chat=SimpleNamespace(id=-100), id=7)
@@ -4849,6 +4944,20 @@ class TestRichMessages(unittest.TestCase):
         self.assertIn('<img src="tg://photo?id=searched_frame"/>', layout)
         (single,) = saucenao._sauce_rich_layouts(payload, 0, has_frame=True)
         self.assertIn("<summary>Searched image</summary>", single)
+
+    def test_sauce_reads_frames_only_from_the_download_dir(self):
+        from anibot.plugins import saucenao
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp, "downloads")
+            root.mkdir()
+            Path(root, "frame.jpg").write_bytes(b"img")
+            Path(tmp, "secret.txt").write_bytes(b"nope")
+            with mock.patch.object(saucenao, "DOWN_PATH", str(root) + os.sep):
+                self.assertEqual(saucenao._read_file_bytes(str(Path(root, "frame.jpg"))), b"img")
+                for bad in (Path(tmp, "secret.txt"), Path(root, "..", "secret.txt")):
+                    with self.assertRaises(ValueError):
+                        saucenao._read_file_bytes(str(bad))
 
     def test_top_and_browse_titles_link_to_the_bot(self):
         from anibot.utils.data_parser import _core

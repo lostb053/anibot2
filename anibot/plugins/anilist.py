@@ -181,6 +181,12 @@ MEMBER = ChatMemberStatus.MEMBER
 ADMINISTRATOR = ChatMemberStatus.ADMINISTRATOR
 _ADMIN_STATUSES = (ADMINISTRATOR, CHAT_OWNER)
 
+_MORE_INFO = "More Info"
+_QUERY_EXPIRED = "Query Expired!!!\nCreate new one"
+_PROGRESS_LOAD_FAILED = "Could not load progress info."
+_NSFW_MEDIA = "This media is marked 18+ and not allowed in this group"
+_JSON_HEADERS = {"Content-Type": "application/json", "Accept": "application/json"}
+
 setting_text = """
 <b>This allows you to change group settings</b>
 
@@ -350,14 +356,15 @@ def _track_pic_url(photo_url: str | None) -> None:
     The queue is only drained by the USER_SESSION preview-cache job, so skip it
     entirely when no user session is configured to avoid unbounded growth.
     """
-    if (
-        anibot.user_client is not None
-        and photo_url
-        and photo_url not in (failed_pic, "None")
-        and photo_url not in no_pic
-        and photo_url not in PIC_LS
-    ):
+    if anibot.user_client is not None and _is_trackable_pic(photo_url):
         PIC_LS.append(photo_url)
+
+
+def _is_trackable_pic(photo_url: str | None) -> bool:
+    """A real cover URL (not a placeholder) that isn't queued yet."""
+    if not photo_url or photo_url in (failed_pic, "None"):
+        return False
+    return photo_url not in no_pic and photo_url not in PIC_LS
 
 
 async def _card_spoiler(update: Message | CallbackQuery, photo_url: str | None) -> bool:
@@ -715,7 +722,7 @@ async def _refresh_media_message(
             await _edit_media_safe(
                 callback_query,
                 secrets.choice(no_pic),
-                "This material is marked 18+ and not allowed in this group",
+                _NSFW_MEDIA,
                 reply_markup=buttons,
             )
             return
@@ -803,7 +810,7 @@ async def anime_cmd(client: Client, message: Message):
 
     if await is_sfw_chat(chat_id) and _is_result_adult(result):
         await _reply_photo_safe(
-            message, secrets.choice(no_pic), "This anime is marked 18+ and not allowed in this group"
+            message, secrets.choice(no_pic), _NSFW_MEDIA
         )
         return
 
@@ -825,7 +832,7 @@ async def manga_cmd(client: Client, message: Message):
             "Please give a query to search about\n"
             "example: /manga The teasing master Takagi san"
         ),
-        sfw_caption="This manga is marked 18+ and not allowed in this group",
+        sfw_caption=_NSFW_MEDIA,
     )
 
 
@@ -848,7 +855,7 @@ async def anilist_cmd(client: Client, message: Message):
         command_name="anilist",
         media_type="ANIME",
         usage_text="Please give a query to search about\nexample: /anilist rezero",
-        sfw_caption="This anime is marked 18+ and not allowed in this group",
+        sfw_caption=_NSFW_MEDIA,
     )
 
 
@@ -960,7 +967,7 @@ async def airing_cmd(client: Client, message: Message):
             "Please give a query to search about\n"
             "example: /airing Fumetsu no Anata e"
         ),
-        sfw_caption="This anime is marked 18+ and not allowed in this group",
+        sfw_caption=_NSFW_MEDIA,
     )
 
 
@@ -1080,10 +1087,7 @@ async def _exchange_oauth_code(clean_code: str, user_id: int, message: Message) 
         await message.reply_text(_ALREADY_LINKED_TEXT)
         return
 
-    headers = {
-        "Content-Type": "application/json",
-        "Accept": "application/json",
-    }
+    headers = dict(_JSON_HEADERS)
     payload = {
         "grant_type": "authorization_code",
         "client_id": ANILIST_CLIENT,
@@ -1149,8 +1153,7 @@ async def _fetch_viewer_profile(access_token: str) -> dict | None:
             json={"query": _VIEWER_PROFILE_QUERY},
             headers={
                 "Authorization": f"Bearer {access_token}",
-                "Content-Type": "application/json",
-                "Accept": "application/json",
+                **_JSON_HEADERS,
             },
         ) as resp:
             data = await resp.json(content_type=None)
@@ -1337,6 +1340,11 @@ _SCORE_USAGE = (
 )
 
 
+def _is_media_ref(tokens: list[str]) -> bool:
+    """`tokens[1:3]` name a media type and a numeric AniList ID (`anime 154587`)."""
+    return tokens[1].lower() in ("anime", "manga") and tokens[2].isdigit()
+
+
 def _parse_score(raw: str) -> float | None:
     """Parse a 0-10 score with at most one decimal; None if invalid."""
     try:
@@ -1385,11 +1393,7 @@ async def score_cmd(client: Client, message: Message):
         return
     tokens = (message.text or message.caption or "").split()
     score = _parse_score(tokens[3]) if len(tokens) == 4 else None
-    if (
-        score is None
-        or tokens[1].lower() not in ("anime", "manga")
-        or not tokens[2].isdigit()
-    ):
+    if score is None or not _is_media_ref(tokens):
         await message.reply_text(_SCORE_USAGE)
         return
     info = await set_media_score(int(tokens[2]), tokens[1].upper(), score, auth_user_id)
@@ -1455,7 +1459,7 @@ async def page_btn(client: Client, cq: CallbackQuery):
     _, media_type, query_key, page_str, auth_str, user_str = (cq.data or "").split("_")
     chat_id = (cq.message.chat.id if cq.message else cq.from_user.id)
     if await _ensure_cached_query(media_type, query_key) is None:
-        await cq.answer("Query Expired!!!\nCreate new one", show_alert=True)
+        await cq.answer(_QUERY_EXPIRED, show_alert=True)
         return
 
     page_num = int(page_str)
@@ -1501,7 +1505,7 @@ async def page_btn(client: Client, cq: CallbackQuery):
         await _edit_media_safe(
             cq,
             secrets.choice(no_pic),
-            "This material is marked 18+ and not allowed in this group",
+            _NSFW_MEDIA,
             reply_markup=sfw_buttons,
         )
         await cq.answer()
@@ -1531,7 +1535,7 @@ async def studio_pg_btn(client: Client, cq: CallbackQuery):
     """Paginate `/studio` search results."""
     _, page_str, query_key, auth_str, user_str = (cq.data or "").split("_")
     if await _ensure_cached_query("STUDIO", query_key) is None:
-        await cq.answer("Query Expired!!!\nCreate new one", show_alert=True)
+        await cq.answer(_QUERY_EXPIRED, show_alert=True)
         return
 
     is_authorized = auth_str == "True"
@@ -1609,7 +1613,7 @@ async def anime_btn(client: Client, cq: CallbackQuery):
         return
     if await is_sfw_chat(chat_id) and _is_result_adult(result):
         await cq.answer(
-            "This anime is marked 18+ and not allowed in this group",
+            _NSFW_MEDIA,
             show_alert=True,
         )
         return
@@ -1782,7 +1786,7 @@ async def toggle_favourites_btn(
         and len(parts) >= 6
         and await _ensure_cached_query(media_type, parts[3]) is None
     ):
-        await cq.answer("Query Expired!!!\nCreate new one", show_alert=True)
+        await cq.answer(_QUERY_EXPIRED, show_alert=True)
         return
 
     media_id = int(parts[2])
@@ -1878,8 +1882,7 @@ async def browse_btn(client: Client, cq: CallbackQuery):
         active_label = selected_tab.capitalize()
         if any(
             btn.text == active_label and btn.style == ButtonStyle.PRIMARY
-            for row in existing_markup.inline_keyboard
-            for btn in row
+            for btn in _iter_buttons(existing_markup)
         ):
             await cq.answer()
             return
@@ -1932,7 +1935,7 @@ async def update_anilist_btn(client: Client, cq: CallbackQuery):
     if len(parts) in (7, 8):
         key_idx = 4 if len(parts) == 7 else 5
         if await _ensure_cached_query(media_type, parts[key_idx]) is None:
-            await cq.answer("Query Expired!!!\nCreate new one", show_alert=True)
+            await cq.answer(_QUERY_EXPIRED, show_alert=True)
             return
 
     media_id = int(parts[3])
@@ -2005,11 +2008,13 @@ def _parse_info_callback(data: str) -> dict[str, Any]:
 
 def _info_request_error(cq: CallbackQuery, action: str, category: str) -> str | None:
     """Return an alert for an extra-info request this handler can't serve, else None."""
-    if category != "ANI" and (category != "CHAR" or action != "desc"):
-        return "Invalid detail request."
-    if category == "ANI" and (cq.message is None or cq.message.chat is None):
-        return "Open these details from the original anime message."
-    return None
+    if category == "ANI":
+        if cq.message is None or cq.message.chat is None:
+            return "Open these details from the original anime message."
+        return None
+    if category == "CHAR" and action == "desc":
+        return None
+    return "Invalid detail request."
 
 
 def _trim_outside_spoiler(text: str, limit: int) -> str:
@@ -2036,7 +2041,7 @@ def _fit_info_text(
             buttons.append(
                 [
                     InlineKeyboardButton(
-                        text="More Info",
+                        text=_MORE_INFO,
                         url=f"https://t.me/{_bot_username()}/?start=des_{category}_{media_id}_{action}",
                     )
                 ]
@@ -2064,7 +2069,7 @@ def _fit_info_text(
             buttons.append(
                 [
                     InlineKeyboardButton(
-                        text="More Info",
+                        text=_MORE_INFO,
                         url=f"https://t.me/{bot_username}/?start=des_{category}_{media_id}_{action}",
                     )
                 ]
@@ -2472,7 +2477,7 @@ def _staff_buttons(
             )
         )
     if site_url:
-        links_row.append(InlineKeyboardButton("More Info", url=site_url))
+        links_row.append(InlineKeyboardButton(_MORE_INFO, url=site_url))
     if links_row:
         rows.append(links_row)
     pages_row = page_nav_row(
@@ -2563,13 +2568,12 @@ async def _show_staff_view(
         await cq.answer("No data found.", show_alert=True)
         return False
 
-    view_text = (
-        staff_data["media_text"]
-        if view_name == "media"
-        else staff_data["char_text"]
-        if view_name == "char"
-        else staff_data["caption"]
-    )
+    if view_name == "media":
+        view_text = staff_data["media_text"]
+    elif view_name == "char":
+        view_text = staff_data["char_text"]
+    else:
+        view_text = staff_data["caption"]
     buttons = _staff_buttons(
         query_key,
         view_name,
@@ -2782,12 +2786,7 @@ async def progress_cmd(client: Client, message: Message):
         return
 
     tokens = (message.text or message.caption or "").split()
-    if (
-        len(tokens) != 4
-        or tokens[1].lower() not in ("anime", "manga")
-        or not tokens[2].isdigit()
-        or not tokens[3].lstrip("-").isdigit()
-    ):
+    if len(tokens) != 4 or not _is_media_ref(tokens) or not tokens[3].lstrip("-").isdigit():
         await message.reply_text(
             "Usage: `/progress <anime|manga> <AniList ID> <number>`\n"
             "Example: `/progress anime 154587 5`"
@@ -2828,7 +2827,7 @@ async def progress_menu_cb(client: Client, cq: CallbackQuery):
 
     progress_info = await get_media_progress(media_id, media_type, auth_user_id)
     if not progress_info:
-        await cq.answer("Could not load progress info.", show_alert=True)
+        await cq.answer(_PROGRESS_LOAD_FAILED, show_alert=True)
         return
 
     info = {**progress_info, "type": media_type}
@@ -2871,7 +2870,7 @@ async def _step_card_progress(
         auth_user_id = await _resolve_auth_user(display_user_id, cq.from_user.id)
         progress_info = await get_media_progress(media_id, media_type, auth_user_id)
         if not progress_info:
-            await cq.answer("Could not load progress info.", show_alert=True)
+            await cq.answer(_PROGRESS_LOAD_FAILED, show_alert=True)
             return True
         info = {**progress_info, "type": media_type}
     picker, pending = _progress_picker(info, pending, media_type, media_id, display_user_id)
@@ -2893,13 +2892,18 @@ async def _fetch_card_by_id(
     return (result[0], result[1][0], result[2]) if len(result) > 2 else None
 
 
+def _iter_buttons(markup: InlineKeyboardMarkup):
+    """Every button of `markup`, row by row."""
+    for row in markup.inline_keyboard:
+        yield from row
+
+
 def _card_list_key(markup: InlineKeyboardMarkup) -> tuple[str | None, int | None]:
     """The search key and page a card's buttons carry (from its `fav_` button)."""
-    for row in markup.inline_keyboard:
-        for button in row:
-            parts = (button.callback_data or "").split("_")
-            if parts[0] == "fav" and len(parts) >= 6 and parts[-2].isdigit():
-                return "_".join(parts[3:-2]), int(parts[-2])
+    for button in _iter_buttons(markup):
+        parts = (button.callback_data or "").split("_")
+        if parts[0] == "fav" and len(parts) >= 6 and parts[-2].isdigit():
+            return "_".join(parts[3:-2]), int(parts[-2])
     return None, None
 
 
@@ -2929,11 +2933,7 @@ async def _redraw_saved_card(
     if markup is None or media_type not in ("ANIME", "MANGA") or not cq.message:
         return False
     # A card opened from search results has a compact title line (and `page_` buttons).
-    search_card = any(
-        (button.callback_data or "").startswith("page_")
-        for row in markup.inline_keyboard
-        for button in row
-    )
+    search_card = any((button.callback_data or "").startswith("page_") for button in _iter_buttons(markup))
     auth_user_id = await _resolve_auth_user(display_user_id, cq.from_user.id)
     card = await _fetch_card_by_id(media_type, media_id, auth_user_id, search_card)
     if card is None:
@@ -2942,7 +2942,7 @@ async def _redraw_saved_card(
     if str(meta[-1]) == "True" and await is_sfw_chat(cq.message.chat.id):
         # Filter NSFW was turned on while the picker was open.
         await _edit_media_safe(
-            cq, secrets.choice(no_pic), "This material is marked 18+ and not allowed in this group"
+            cq, secrets.choice(no_pic), _NSFW_MEDIA
         )
         return True
     markup = _with_fresh_auth_row(markup, media_type, display_user_id, meta)
@@ -3014,7 +3014,7 @@ async def progress_btn_cb(client: Client, cq: CallbackQuery):
         auth_user_id = await _resolve_auth_user(display_user_id, cq.from_user.id)
         progress_info = await get_media_progress(media_id, media_type, auth_user_id)
         if not progress_info:
-            await cq.answer("Could not load progress info.", show_alert=True)
+            await cq.answer(_PROGRESS_LOAD_FAILED, show_alert=True)
             return
         limit = progress_limit(progress_info)
         if limit is not None:
@@ -3458,6 +3458,21 @@ def _inline_progress_rows(item: dict, media_type: str) -> list[tuple[str, str]]:
     return rows
 
 
+def _media_inline_rows(
+    item: dict, media_type: str, summary: tuple[str, str, str], genres: str
+) -> list[tuple[str, str]]:
+    """Details table of an inline media card; `summary` is (format, score, status)."""
+    fmt, score, status = summary
+    rows = [("AniList ID", rich.code(item.get("id")))]
+    if media_type == "ANIME" and item.get("idMal"):
+        rows.append(("MAL ID", rich.code(item["idMal"])))
+    rows += [("Type", rich.esc(fmt)), ("Score", rich.esc(score)), ("Status", rich.esc(status))]
+    rows += _inline_progress_rows(item, media_type)
+    if genres:
+        rows.append(("Genres", rich.esc(genres)))
+    return rows
+
+
 def _media_inline_article(item: dict, media_type: str, bot_handle: str) -> InlineQueryResultArticle:
     """Build one inline result card for an anime or manga search hit."""
     media_id = item.get("id")
@@ -3483,18 +3498,11 @@ def _media_inline_article(item: dict, media_type: str, bot_handle: str) -> Inlin
     if synopsis:
         lines.append(f"\n<i>{synopsis}</i>")
 
-    rows = [("AniList ID", rich.code(media_id))]
-    if media_type == "ANIME" and item.get("idMal"):
-        rows.append(("MAL ID", rich.code(item["idMal"])))
-    rows += [("Type", rich.esc(fmt)), ("Score", rich.esc(score)), ("Status", rich.esc(status))]
-    rows += _inline_progress_rows(item, media_type)
-    if genres:
-        rows.append(("Genres", rich.esc(genres)))
     rich_html = _inline_rich_card(
         banner_url,
         rich.esc(f"{flag} {romaji}".strip()),
         [rich.esc(english) if english and english != romaji else None, rich.esc(native) if native else None],
-        rows,
+        _media_inline_rows(item, media_type, (fmt, score, status), genres),
         synopsis,
     )
 
@@ -3690,6 +3698,15 @@ async def _inline_search_staff(search_arg: str) -> list[InlineQueryResultArticle
     return [_staff_inline_article(person) for person in staff_items if person]
 
 
+def _user_profile_url(markup, anilist_uid: int | None, username: str) -> str:
+    """The card's last URL button, else a profile link built from the ID or name."""
+    if isinstance(markup, InlineKeyboardMarkup):
+        urls = [btn.url for btn in _iter_buttons(markup) if getattr(btn, "url", None)]
+        if urls:
+            return urls[-1]
+    return f"https://anilist.co/user/{anilist_uid if anilist_uid is not None else username}"
+
+
 async def _inline_user_card(
     mode: str, username: str, caller_id: int
 ) -> list[InlineQueryResultArticle]:
@@ -3719,16 +3736,7 @@ async def _inline_user_card(
 
     card_url, stats_md, orig_markup = result
     anilist_uid = _extract_anilist_uid_from_card_url(card_url)
-    profile_url = (
-        f"https://anilist.co/user/{anilist_uid}"
-        if anilist_uid is not None
-        else f"https://anilist.co/user/{username}"
-    )
-    if isinstance(orig_markup, InlineKeyboardMarkup):
-        for row in orig_markup.inline_keyboard:
-            for btn in row:
-                if getattr(btn, "url", None):
-                    profile_url = btn.url
+    profile_url = _user_profile_url(orig_markup, anilist_uid, username)
 
     html_body = (
         f'<a href="{html.escape(card_url, quote=True)}">&#8203;</a>'

@@ -20,7 +20,7 @@ from pyrogram.types import (
     Message,
 )
 
-from .. import SAUCENAO_API_KEY, get_session
+from .. import DOWN_PATH, SAUCENAO_API_KEY, get_session
 from ..utils import rich
 from ..utils.frames import (
     FRAME_MEDIA_ID,
@@ -51,8 +51,12 @@ MAX_SAUCE_FRAMES = 3
 
 
 def _read_file_bytes(file_path: str) -> bytes:
-    """Read raw image bytes from disk for upload."""
-    with open(file_path, "rb") as fp:
+    """Read raw image bytes for upload; only files inside DOWN_PATH are allowed."""
+    root = os.path.realpath(DOWN_PATH)
+    path = os.path.realpath(file_path)
+    if os.path.commonpath((root, path)) != root:
+        raise ValueError(f"refusing to read outside {DOWN_PATH}: {file_path!r}")
+    with open(path, "rb") as fp:
         return fp.read()
 
 
@@ -254,7 +258,7 @@ async def _query_saucenao(file_path: str) -> dict | None:
                 return None
             data = await resp.json(content_type=None)
             return data if isinstance(data, dict) else None
-    except (TimeoutError, aiohttp.ClientError, ValueError, OSError):
+    except (aiohttp.ClientError, ValueError, OSError):  # OSError covers TimeoutError
         return None
 
 

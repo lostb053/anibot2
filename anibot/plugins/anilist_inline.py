@@ -31,12 +31,12 @@ from ..utils.helper import (
     ordinal_suffix,
     query_anilist_graphql,
 )
-from .anilist import (
+from .anilist import _iter_buttons
+from .anilist_common import (
     _bot_username,
     _build_start_link_markup,
     _extract_anilist_uid_from_card_url,
     _is_user_authorized,
-    _iter_buttons,
 )
 
 # ---------------------------------------------------------------------------

@@ -184,7 +184,7 @@ def nav_row(
 
 def page_nav_row(
     page: int,
-    has_next: bool,
+    has_next: bool | int,
     prev_cb: str,
     next_cb: str,
     first_cb: str | None = None,

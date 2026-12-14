@@ -336,7 +336,8 @@ def _drive(coro):
     try:
         coro.send(None)
     except StopIteration as stop:
-        return stop.value
+        # Same as stop.value; static analysers infer .value as None and flag unpacking.
+        return stop.args[0] if stop.args else None
     coro.close()
     raise AssertionError("coroutine suspended on real I/O; mock the awaited call")
 
@@ -4933,12 +4934,12 @@ class TestRichMessages(unittest.TestCase):
         self.assertTrue(rich_html.startswith('<img src="https://img.anili.st/media/154587"/><h3>'))
         self.assertIn("<tr><td><b>MAL ID</b></td><td><code>52991</code></td></tr>", rich_html)
         self.assertIn("<details><summary><b>Synopsis</b></summary><p>An elf <br>mage.</p></details>", rich_html)
-        self.assertIn("Frieren", article._plain_content.message_text)
+        self.assertIn("Frieren", article.plain_fallback[0].message_text)
 
         with mock.patch.object(self.rich, "RICH_ENABLED", False):
             plain_article = anilist._media_inline_article(item, "ANIME", "bot")
         self.assertNotIsInstance(plain_article.input_message_content, anilist.InputRichMessageContent)
-        self.assertFalse(hasattr(plain_article, "_plain_content"))
+        self.assertFalse(hasattr(plain_article, "plain_fallback"))
 
     def test_user_stats_become_one_table_per_section(self):
         from anibot.plugins import anilist
@@ -5135,9 +5136,9 @@ class TestRichMessages(unittest.TestCase):
             '<tg-button-row align="center"><tg-button type="switch_inline_query_current_chat" query="anime ">'
             "Search</tg-button></tg-button-row>",
         )
-        self.assertEqual(self.rich._with_buttons(["<p>x</p>"], markup), (["<p>x</p>" + html_out], None))
+        self.assertEqual(self.rich.with_buttons(["<p>x</p>"], markup), (["<p>x</p>" + html_out], None))
         with mock.patch.object(self.rich, "RICH_BUTTONS", False):
-            self.assertEqual(self.rich._with_buttons(["<p>x</p>"], markup), (["<p>x</p>"], markup))
+            self.assertEqual(self.rich.with_buttons(["<p>x</p>"], markup), (["<p>x</p>"], markup))
         self.assertIsNone(self.rich.markup_to_html(None))
 
         message = mock.MagicMock()

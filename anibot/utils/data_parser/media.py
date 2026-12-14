@@ -99,7 +99,7 @@ async def get_additional_info(
         variables["page"] = max(1, int(page))
 
     is_media = category == "ANI"
-    query = _MEDIA_SECTION_QUERIES.get(section, REL_INFO_QUERY) if is_media else DESC_INFO_QUERY
+    query = _MEDIA_SECTION_QUERIES.get(section or "", REL_INFO_QUERY) if is_media else DESC_INFO_QUERY
     response = await _query_anilist(query, variables, auth=auth, user=user)
     raw_data = response.get("data") or {}
     entity_data = (raw_data.get("Media") if is_media else raw_data.get("Character")) or {}
@@ -133,8 +133,9 @@ def _extract_relations(
     ui_labels: dict[str, str],
 ) -> tuple[str, int | str, str, int | str]:
     """Extract first anime prequel and sequel lines and IDs from relation edges."""
-    prequel_line, prequel_id = "", "None"
-    sequel_line, sequel_id = "", "None"
+    prequel_line, sequel_line = "", ""
+    prequel_id: int | str = "None"
+    sequel_id: int | str = "None"
     for edge in edges:
         if not isinstance(edge, dict):
             continue
@@ -143,7 +144,9 @@ def _extract_relations(
             continue
         rel_type = edge.get("relationType")
         rel_title = _pick_title(node.get("title"), prefer_english=True)
-        node_id = node.get("id") if node.get("id") is not None else "None"
+        node_id = node.get("id")
+        if node_id is None:
+            node_id = "None"
         if rel_type == "PREQUEL" and prequel_id == "None":
             prequel_line = f"**{ui_labels['prequel']}:** `{rel_title}`\n"
             prequel_id = node_id

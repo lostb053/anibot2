@@ -16,6 +16,7 @@ from ..utils.helper import (
     BoundedDict,
     cache_get,
     cache_set,
+    callback_text,
     extract_user_id,
     on_button,
     on_command,
@@ -123,7 +124,7 @@ async def fillers_cmd(client: Client, message: Message):
 @on_button(r"^fill_(.*)")
 async def filler_btn(client: Client, cq: CallbackQuery):
     """Display filler breakdown for a selected anime from the search list."""
-    parts = (cq.data or "").split("_")
+    parts = callback_text(cq).split("_")
     if len(parts) < 3:
         return await cq.answer("Invalid callback data.", show_alert=True)
 

@@ -240,7 +240,7 @@ def _fallback_kwargs(
     return kwargs
 
 
-def _with_buttons(
+def with_buttons(
     variants: list[str], reply_markup: Any
 ) -> tuple[list[str], InlineKeyboardMarkup | None]:
     """Move the keyboard into each layout when possible, else keep it under the message."""
@@ -269,7 +269,7 @@ async def try_reply_rich(
 
     `html_text` may list several layouts (e.g. with a video block, then without it).
     """
-    variants, reply_markup = _with_buttons(_variants(html_text), reply_markup)
+    variants, reply_markup = with_buttons(_variants(html_text), reply_markup)
     for variant in variants:
         try:
             sent = await message.reply_rich(_rich(variant, media), reply_markup=reply_markup)
@@ -296,7 +296,7 @@ async def try_edit_rich(
     An edit that changes nothing counts as done.
     """
     edit = target.edit_message_text if isinstance(target, CallbackQuery) else target.edit_text
-    variants, reply_markup = _with_buttons(_variants(html_text), reply_markup)
+    variants, reply_markup = with_buttons(_variants(html_text), reply_markup)
     for variant in variants:
         try:
             await edit(rich_message=_rich(variant, media), reply_markup=reply_markup)

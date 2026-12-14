@@ -82,7 +82,7 @@ async def extract_frames(
     downloaded = await client.download_media(
         replied, file_name=os.path.join(DOWN_PATH, f"{rand_key()}_{replied.id}")
     )
-    if not downloaded or not os.path.exists(downloaded):
+    if not isinstance(downloaded, str) or not os.path.exists(downloaded):
         await _show_failure(status_msg, "Failed to download media.")
         return []
 

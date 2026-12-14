@@ -226,6 +226,22 @@ _SFW_TTL_CACHE: BoundedDict = BoundedDict(maxsize=2000)
 _SFW_GENERATION = [0]
 
 
+def chat_id_of(message: Any) -> int:
+    """`message.chat.id`: Telegram always sends it, kurigram only types it as optional."""
+    return cast(int, message.chat.id)
+
+
+def callback_chat_id(cq: Any) -> int:
+    """Chat of a callback's message, or the presser's id for inline-message callbacks."""
+    return chat_id_of(cq.message) if cq.message else cq.from_user.id
+
+
+def callback_text(cq: Any) -> str:
+    """A callback query's data as text ("" when it has none)."""
+    data = getattr(cq, "data", None) or ""
+    return data if isinstance(data, str) else data.decode("utf-8", "replace")
+
+
 def _chat_id_or_none(chat_id: Any) -> int | None:
     try:
         return int(chat_id) if chat_id is not None else None
@@ -577,7 +593,7 @@ async def _command_disabled_here(message: Message, raw_cmd: str) -> bool:
         return False
     matched_cmd = matched_command(message) or raw_cmd
     check_cmd = "connect" if matched_cmd in ("disconnect", "connected") else matched_cmd
-    return bool(check_cmd) and await is_cmd_disabled(message.chat.id, check_cmd)
+    return bool(check_cmd) and await is_cmd_disabled(chat_id_of(message), check_cmd)
 
 
 def _secret_command_name(func, raw_cmd: str) -> str:
@@ -596,7 +612,7 @@ def control_user(func):
     async def wrapper(client, message: Message):
         if getattr(message, "chat", None) is None:
             return
-        chat_id = message.chat.id
+        chat_id = chat_id_of(message)
         await _register_group(message)
         user_id = extract_user_id(message)
         if await is_user_ignored(user_id):
@@ -640,7 +656,7 @@ async def _run_callback(
     )
     await _execute_with_retry(
         lambda: func(active_client, cq),
-        f"Callback:\n{cq.data or ''}",
+        f"Callback:\n{callback_text(cq)}",
         log_tag,
         cq=cq,
         replied=reply_msg,
@@ -708,7 +724,7 @@ def check_user(func):
         user_id = cq.from_user.id
         if await is_user_ignored(user_id):
             return
-        owner_token, is_owner, is_channel_query = _callback_owner(cast(str, cq.data or ""), user_id)
+        owner_token, is_owner, is_channel_query = _callback_owner(callback_text(cq), user_id)
         if not is_owner and not await _non_owner_may_press(cq, user_id, owner_token, is_channel_query):
             return
         if user_id not in OWNER and await _callback_spam_blocked(cq, user_id):
@@ -729,7 +745,7 @@ def check_user(func):
 # ---------------------------------------------------------------------------
 
 # Chat/user restrictions for `on_command(..., only=...)`.
-OWNER_ONLY = filters.user(OWNER)
+OWNER_ONLY = filters.user(cast(list[int | str], OWNER))
 PRIVATE_ONLY = filters.private
 NOT_PRIVATE = ~filters.private  # groups, supergroups and channels
 
@@ -916,7 +932,7 @@ async def media_to_image(
 
 
 async def take_screen_shot(
-    video_file: str, duration: int, path: str = ""
+    video_file: str, duration: float, path: str = ""
 ) -> str | None:
     """Extract a single frame from a video/animation using ffmpeg."""
     logger.debug(
@@ -959,8 +975,8 @@ def extract_user_id(message: Message) -> int:
     if getattr(message, "from_user", None):
         return message.from_user.id
     if getattr(message, "sender_chat", None):
-        return message.sender_chat.id
-    return message.chat.id
+        return cast(int, message.sender_chat.id)
+    return chat_id_of(message)
 
 
 async def resolve_users(message: Message) -> tuple[int, int]:
@@ -1159,7 +1175,7 @@ async def _log_replied_media(replied: Message) -> None:
             os.remove(media_path)
 
 
-def _scheduled_buttons(day_idx: int, user: int) -> list:
+def _scheduled_buttons(day_idx: int, user: int | str) -> list:
     """Previous/next weekday buttons for the airing schedule (Monday=0 .. Sunday=6)."""
     has_prev, has_next = day_idx > 0, day_idx < 6
     row = nav_row(
@@ -1171,7 +1187,7 @@ def _scheduled_buttons(day_idx: int, user: int) -> list:
     return [row] if row else []
 
 
-def _relation_buttons(result: list, auth: bool, user: int) -> list:
+def _relation_buttons(result: list | tuple, auth: bool, user: int | str) -> list:
     """Prequel/Sequel buttons from `get_anime`'s result[3] and result[4] media IDs."""
 
     def related_cb(idx: int) -> str | None:
@@ -1184,7 +1200,7 @@ def _relation_buttons(result: list, auth: bool, user: int) -> list:
 
 
 def _pagination_buttons(
-    media: str, query_suffix: str, list_page: int, has_next: bool | int, auth: bool, user: int
+    media: str, query_suffix: str, list_page: int, has_next: bool | int, auth: bool, user: int | str
 ) -> list:
     """«/Prev/Next/» buttons for a paginated search result (`page_` callbacks).
 
@@ -1206,8 +1222,8 @@ def _pagination_buttons(
 
 def get_btns(
     media: str,
-    user: int,
-    result: list,
+    user: int | str,
+    result: list | tuple,
     list_query: str | None = None,
     list_page: int | None = None,
     auth: bool = False,
@@ -1300,7 +1316,7 @@ def get_btns(
 
 def get_auth_btns(
     media: str,
-    user: int,
+    user: int | str,
     data: list,
     list_query: str | None = None,
     list_page: int | None = None,
@@ -1456,9 +1472,12 @@ async def _user_call(coro_factory: Callable[[], Any]):
                 raise
 
 
-async def _files_differ(first_path: str | None, second_path: str | None) -> bool:
+async def _files_differ(first_path: Any, second_path: Any) -> bool:
     """True if both downloads exist and their bytes differ."""
-    if not (first_path and second_path and os.path.exists(first_path) and os.path.exists(second_path)):
+    if not (
+        isinstance(first_path, str) and isinstance(second_path, str)
+        and os.path.exists(first_path) and os.path.exists(second_path)
+    ):
         return False
     async with aiofiles.open(first_path, "rb") as first_file:
         first_bytes = await first_file.read()

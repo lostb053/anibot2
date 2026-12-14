@@ -150,26 +150,28 @@ def note_topic_change(chat_id: int, thread_id: int | None) -> None:
         topic_ids[chat_id] = thread_id
 
 
-async def _ensure_seed(coll, feed: BeautifulSoup | None, with_guid: bool = True) -> bool:
+async def _last_seen_mark(coll, feed: BeautifulSoup | None, with_guid: bool = True) -> dict | None:
     """Seed the last-seen marker on first run so historical RSS items are not spammed.
 
     Each *_TITLE collection holds a single "high-water mark" document: the newest
     item already broadcast, stored as the serialized `<title>` (as `_id`) and
     `<guid>` tags. Feeds list newest first, so processors walk items until they
-    reach that mark. Returns True when a mark already existed (safe to process).
+    reach that mark. Returns the mark when one already existed (safe to process),
+    else None.
     """
     if feed is None:
-        return False
-    if await coll.find_one() is not None:
-        return True
+        return None
+    existing = await coll.find_one()
+    if existing is not None:
+        return existing
     first_item = feed.find("item")
     if not first_item:
-        return False
+        return None
     seed_doc = {"_id": str(first_item.find("title"))}
     if with_guid:
         seed_doc["guid"] = str(first_item.find("guid"))
     await coll.insert_one(seed_doc)
-    return False
+    return None
 
 
 async def _update_seed(coll, feed: BeautifulSoup) -> None:
@@ -414,9 +416,9 @@ def _episode_messages(raw_entries: list[tuple[list[str], str]]) -> list[tuple[st
 
 async def _process_livechart_episodes(episodes_feed: BeautifulSoup | None) -> None:
     """Broadcast LiveChart.me episodes aired since the last run to AIRING_GROUPS."""
-    if not await _ensure_seed(AIRING_TITLE_COLL, episodes_feed):
+    last_seen = await _last_seen_mark(AIRING_TITLE_COLL, episodes_feed)
+    if last_seen is None or episodes_feed is None:
         return
-    last_seen = await AIRING_TITLE_COLL.find_one()
     try:
         outgoing_msgs = _episode_messages(_new_episode_entries(episodes_feed, last_seen))
     except Exception:
@@ -477,9 +479,9 @@ def _crunchyroll_entry(item, title_tag, link_tag, guid_tag) -> tuple[str, str, s
 
 async def _process_crunchyroll(crunchyroll_feed: BeautifulSoup | None) -> None:
     """Process Crunchyroll News RSS items and broadcast to subscribed CRUNCHY_GROUPS."""
-    if not await _ensure_seed(CRUNCHY_TITLE_COLL, crunchyroll_feed):
+    last_seen = await _last_seen_mark(CRUNCHY_TITLE_COLL, crunchyroll_feed)
+    if last_seen is None or crunchyroll_feed is None:
         return
-    last_seen = await CRUNCHY_TITLE_COLL.find_one()
     photo_headlines: list[dict] = []
     text_messages: list[tuple[str, str]] = []
 
@@ -533,9 +535,9 @@ async def _collect_livechart_headlines(
     An item whose guid matches the stored mark was edited after it was sent: it is
     re-sent once with an [UPDATED] prefix, and the walk stops there.
     """
-    if not await _ensure_seed(HEADLINES_TITLE_COLL, lc_headlines_feed):
+    last_seen = await _last_seen_mark(HEADLINES_TITLE_COLL, lc_headlines_feed)
+    if last_seen is None or lc_headlines_feed is None:
         return []
-    last_seen = await HEADLINES_TITLE_COLL.find_one()
     headlines: list[dict] = []
     try:
         for item in lc_headlines_feed.find_all("item"):
@@ -571,9 +573,9 @@ async def _collect_mal_headlines(
     mal_headlines_feed: BeautifulSoup | None,
 ) -> list[dict]:
     """Return unseen MyAnimeList news items as photo items for `_broadcast_photo_headlines`."""
-    if not await _ensure_seed(MAL_HEADLINES_TITLE_COLL, mal_headlines_feed):
+    last_seen = await _last_seen_mark(MAL_HEADLINES_TITLE_COLL, mal_headlines_feed)
+    if last_seen is None or mal_headlines_feed is None:
         return []
-    last_seen = await MAL_HEADLINES_TITLE_COLL.find_one()
     headlines: list[dict] = []
     try:
         for item in mal_headlines_feed.find_all("item"):

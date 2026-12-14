@@ -3,6 +3,7 @@
 import asyncio
 import os
 from contextlib import suppress
+from typing import cast
 
 import aiohttp
 from aiohttp import FormData
@@ -34,6 +35,8 @@ from ..utils.helper import (
     BoundedDict,
     cache_get,
     cache_set,
+    callback_text,
+    chat_id_of,
     extract_user_id,
     nsfw_spoiler,
     on_button,
@@ -248,7 +251,7 @@ async def _query_saucenao(file_path: str) -> dict | None:
             image_bytes,
             filename=os.path.basename(file_path),
         )
-        params = {
+        params: dict[str, str | int] = {
             "api_key": SAUCENAO_API_KEY,
             "output_type": 2,
             "numres": 5,
@@ -274,7 +277,7 @@ async def sauce_cmd(client: Client, message: Message):
             "Reply to an image, sticker, or GIF to search SauceNAO."
         )
 
-    status_msg = await message.reply_text("Searching SauceNAO...")
+    status_msg = cast(Message, await message.reply_text("Searching SauceNAO..."))
     frame_paths: list[str] = []
     payloads: list[dict] = []
     frame_ids: list[str | None] = []
@@ -292,7 +295,7 @@ async def sauce_cmd(client: Client, message: Message):
             remaining = ((last_payload or {}).get("header") or {}).get("short_remaining")
             if last_payload is None or remaining in (0, "0"):
                 break  # rate limited or unreachable: keep what we have
-        frame_ids = await upload_frames(client, message.chat.id, matched_paths)
+        frame_ids = await upload_frames(client, chat_id_of(message), matched_paths)
     finally:
         for frame_path in frame_paths:
             if os.path.exists(frame_path):
@@ -399,7 +402,7 @@ async def _load_sauce_frames(cache_key: str) -> list | None:
 @on_button(r"^sauce_(.*)")
 async def sauce_cb(client: Client, cq: CallbackQuery):
     """Paginate through cached SauceNAO matches."""
-    parsed = _parse_sauce_callback(cq.data)
+    parsed = _parse_sauce_callback(callback_text(cq))
     if not parsed:
         return await cq.answer("Invalid callback data.", show_alert=True)
 

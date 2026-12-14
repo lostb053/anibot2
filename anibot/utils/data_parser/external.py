@@ -294,6 +294,9 @@ async def parse_filler(filler_id: str) -> dict[str, str | None]:
         }
 
     total_ep = positional_ranges[0] if len(positional_ranges) >= 1 else None
+    mixed_ep: str | None
+    filler_ep: str | None
+    ac_ep: str | None
     if len(positional_ranges) == 2:
         mixed_ep, filler_ep, ac_ep = None, positional_ranges[1], None
     else:

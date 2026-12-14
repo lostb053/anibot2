@@ -16,7 +16,7 @@ class HanabiClient(Client):
 
     def _display_name(self) -> str:
         me = getattr(self, "me", None)
-        return (
+        return str(
             getattr(me, "first_name", None)
             or getattr(me, "username", None)
             or getattr(self, "name", "anibot")

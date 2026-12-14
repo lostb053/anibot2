@@ -12,6 +12,7 @@ import traceback
 from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any, cast
 
 import aiohttp
 from natsort import natsorted
@@ -70,6 +71,8 @@ from ..utils.helper import (
     PRIVATE_ONLY,
     SFW_GROUPS,
     USER_RATE_LIMITS,
+    callback_text,
+    chat_id_of,
     chunk_lines,
     clear_guard_caches,
     clog,
@@ -219,7 +222,7 @@ async def _is_chat_owner(client: Client, chat_id: int, user_id: int) -> bool:
 @on_command("disable", "enable", only=NOT_PRIVATE)
 async def toggle_command_cmd(client: Client, message: Message):
     """Enable or disable specific bot commands in a group chat."""
-    chat_id = message.chat.id
+    chat_id = chat_id_of(message)
     if not await _is_chat_admin(client, chat_id, message):
         return
 
@@ -815,7 +818,7 @@ async def _connect_one(client: Client, message: Message, chat_id: str, user_id: 
     title = await _chat_title(client, chat_id, message)
     if not await _is_chat_owner(client, int(chat_id), user_id):
         return f"`{chat_id}`: not connected. You must own it, and I must be an admin there."
-    fields = {"usr": user_id, "ownership_verified": True}
+    fields: dict[str, Any] = {"usr": user_id, "ownership_verified": True}
     if title:
         fields["title"] = title[:64]
     # Telegram confirmed the requester owns the chat now, so their link
@@ -933,7 +936,7 @@ async def connected_cmd(client: Client, message: Message):
 @on_button(r"^help_(.*)")
 async def help_dicc_parser(client: Client, cq: CallbackQuery):
     """Show help text for a selected category."""
-    parts = (cq.data or "").split("_")
+    parts = callback_text(cq).split("_")
     if len(parts) < 3:
         await cq.answer()
         return
@@ -953,7 +956,7 @@ async def help_dicc_parser(client: Client, cq: CallbackQuery):
 async def help_list_parser(client: Client, cq: CallbackQuery):
     """Return to the main help category keyboard."""
     await cq.answer()
-    user_id = (cq.data or "").split("_")[-1]
+    user_id = callback_text(cq).split("_")[-1]
     buttons = help_btns(user_id)
     await rich.edit_rich(cq, _help_intro_rich_html(), _HELP_INTRO_TEXT, reply_markup=buttons)
 
@@ -981,7 +984,7 @@ _STATS_REPO = "lostb053/anibot2"
 async def stats_(client: Client, message: Message):
     """Report database collection counts, GitHub repo metrics, and bot latency."""
     start_ts = time.perf_counter()
-    status_msg = await message.reply_text("Collecting Stats!!!")
+    status_msg = cast(Message, await message.reply_text("Collecting Stats!!!"))
     ping_ms = (time.perf_counter() - start_ts) * 1000
 
     (
@@ -1092,7 +1095,7 @@ async def stats_(client: Client, message: Message):
 @on_command("settopic", only=NOT_PRIVATE)
 async def set_topic_cmd(client: Client, message: Message):
     """Bind or clear forum topic for scheduled feed notifications."""
-    chat_id = message.chat.id
+    chat_id = chat_id_of(message)
     if not await _is_chat_admin(client, chat_id, message):
         return await message.reply_text("Only group admins can configure feed topics.")
 
@@ -1484,10 +1487,11 @@ async def migrate_group_settings(old_id: int, new_id: int) -> int:
 @anibot.on_message(filters.migrate_to_chat_id | filters.migrate_from_chat_id, group=-1)
 async def group_migrated(client: Client, message: Message):
     """Carry /settings, disabled commands and feeds over when a group becomes a supergroup."""
+    chat_id = chat_id_of(message)
     if message.migrate_to_chat_id:
-        old_id, new_id = message.chat.id, message.migrate_to_chat_id
+        old_id, new_id = chat_id, message.migrate_to_chat_id
     else:
-        old_id, new_id = message.migrate_from_chat_id, message.chat.id
+        old_id, new_id = message.migrate_from_chat_id or 0, chat_id
     moved = await migrate_group_settings(int(old_id), int(new_id))
     if moved:
         with suppress(RPCError):

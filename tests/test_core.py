@@ -3658,27 +3658,37 @@ class TestSourceHygiene(unittest.TestCase):
                         problems.append(f"{py_file.name}:{node.lineno} {target} lacks {alias.name}")
         self.assertEqual(problems, [])
 
+    @staticmethod
+    def _loaded_names(tree) -> set[str]:
+        """Every name a module reads, plus the strings listed in its __all__."""
+        loads = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
+        loads |= {n.value.id for n in ast.walk(tree) if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name)}
+        for node in tree.body:
+            if isinstance(node, ast.Assign) and any(
+                isinstance(t, ast.Name) and t.id == "__all__" for t in node.targets
+            ):
+                loads |= {
+                    c.value for c in ast.walk(node.value)
+                    if isinstance(c, ast.Constant) and isinstance(c.value, str)
+                }
+        return loads
+
+    @staticmethod
+    def _imported_names(node) -> list[str]:
+        if isinstance(node, ast.Import):
+            return [a.asname or a.name.split(".")[0] for a in node.names]
+        if isinstance(node, ast.ImportFrom) and node.module != "__future__":
+            return [a.asname or a.name for a in node.names if a.name != "*"]
+        return []
+
     def test_no_unused_imports(self):
         problems = []
         for py_file, (_, tree) in self.sources.items():
-            loads = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
-            loads |= {n.value.id for n in ast.walk(tree) if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name)}
-            for node in tree.body:
-                if isinstance(node, ast.Assign) and any(
-                    isinstance(t, ast.Name) and t.id == "__all__" for t in node.targets
-                ):
-                    loads |= {
-                        c.value for c in ast.walk(node.value)
-                        if isinstance(c, ast.Constant) and isinstance(c.value, str)
-                    }
+            loads = self._loaded_names(tree)
             for node in ast.walk(tree):
-                if isinstance(node, ast.Import):
-                    names = [a.asname or a.name.split(".")[0] for a in node.names]
-                elif isinstance(node, ast.ImportFrom) and node.module != "__future__":
-                    names = [a.asname or a.name for a in node.names if a.name != "*"]
-                else:
-                    continue
-                problems.extend(f"{py_file.name}:{node.lineno} {n}" for n in names if n not in loads)
+                problems.extend(
+                    f"{py_file.name}:{node.lineno} {n}" for n in self._imported_names(node) if n not in loads
+                )
         self.assertEqual(problems, [])
 
     def _callback_patterns(self) -> list[tuple[str, int, str]]:
@@ -4606,6 +4616,15 @@ class TestRichMessages(unittest.TestCase):
         patcher = mock.patch.object(rich, "RICH_ENABLED", True)
         patcher.start()
         self.addCleanup(patcher.stop)
+
+    def test_input_peer_raises_value_error_when_the_chat_cannot_resolve(self):
+        client = SimpleNamespace(resolve_peer=mock.AsyncMock(side_effect=["peer", None]))
+        self.assertEqual(_drive(self.rich.input_peer(client, 5)), "peer")
+        with self.assertRaises(ValueError):
+            _drive(self.rich.input_peer(client, 5))
+        with self.assertRaises(ValueError):
+            _drive(self.rich.input_peer(client, None))
+        self.assertEqual(client.resolve_peer.await_count, 2)
 
     def test_adult_cards_blur_their_media(self):
         from anibot.utils.data_parser import _core

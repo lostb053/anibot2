@@ -215,24 +215,13 @@ def _format_airing_status(
     return f"{bullet}**{ui_labels['status']}:** `{status}{eps_suffix}`"
 
 
-async def _format_anime_card(
+def _anime_optional_lines(
     media_data: dict[str, Any],
-    auth: bool,
-    compact_name: bool = False,
-):
-    """Build the formatted caption, banner URL, metadata list, and prequel/sequel IDs for an anime."""
-    media_id = media_data.get("id")
-    mal_id = media_data.get("idMal") or "N/A"
-    media_format = media_data.get("format") or "N/A"
-    duration = media_data.get("duration")
-    country_flag = country_to_flag(media_data.get("countryOfOrigin"))
-    source = media_data.get("source") or "N/A"
-    is_adult = bool(media_data.get("isAdult"))
-    site_url = media_data.get("siteUrl") or f"https://anilist.co/anime/{media_id}"
+    bullet: str,
+    ui_labels: dict[str, str],
+) -> tuple[str, str, str, str]:
+    """The score, tags, genres and duration lines of an anime card ("" when absent)."""
     score = media_data.get("averageScore")
-
-    bullet, ui_labels = CARD_BULLET, CARD_LABELS
-
     score_line = f"\n{bullet}**{ui_labels['score']}:** `{score}%` 🌟" if score is not None else ""
     tag_names = [
         str(tag["name"])
@@ -243,6 +232,40 @@ async def _format_anime_card(
 
     genres = [str(g) for g in (media_data.get("genres") or []) if g]
     genres_line = f"\n{bullet}**{ui_labels['genres']}:** `{', '.join(genres)}`" if genres else ""
+
+    duration = media_data.get("duration")
+    duration_line = (
+        f"\n{bullet}**{ui_labels['duration']}:** `{duration} min/ep`"
+        if duration is not None
+        else ""
+    )
+    return score_line, tags_line, genres_line, duration_line
+
+
+def _trailer_link(trailer: Any) -> str:
+    """An HTML link to a YouTube trailer, or "N/A"."""
+    if isinstance(trailer, dict) and trailer.get("site") == "youtube" and trailer.get("id"):
+        return f"<a href='https://youtu.be/{trailer['id']}'>Trailer</a>"
+    return "N/A"
+
+
+async def _format_anime_card(
+    media_data: dict[str, Any],
+    auth: bool,
+    compact_name: bool = False,
+):
+    """Build the formatted caption, banner URL, metadata list, and prequel/sequel IDs for an anime."""
+    media_id = media_data.get("id")
+    mal_id = media_data.get("idMal") or "N/A"
+    media_format = media_data.get("format") or "N/A"
+    country_flag = country_to_flag(media_data.get("countryOfOrigin"))
+    source = media_data.get("source") or "N/A"
+    is_adult = bool(media_data.get("isAdult"))
+    site_url = media_data.get("siteUrl") or f"https://anilist.co/anime/{media_id}"
+
+    bullet, ui_labels = CARD_BULLET, CARD_LABELS
+
+    score_line, tags_line, genres_line, duration_line = _anime_optional_lines(media_data, bullet, ui_labels)
 
     is_fav = bool(media_data.get("isFavourite"))
     fav_suffix = ", ❤️" if is_fav else ""
@@ -259,19 +282,9 @@ async def _format_anime_card(
     )
     bot_user = _bot_username()
     synopsis_url = f"https://t.me/{bot_user}/?start=des_ANI_{media_id}_desc"
-    duration_line = (
-        f"\n{bullet}**{ui_labels['duration']}:** `{duration} min/ep`"
-        if duration is not None
-        else ""
-    )
     status_air = _format_airing_status(media_data, bullet, ui_labels)
 
-    trailer = media_data.get("trailer")
-    trailer_link = (
-        f"<a href='https://youtu.be/{trailer['id']}'>Trailer</a>"
-        if isinstance(trailer, dict) and trailer.get("site") == "youtube" and trailer.get("id")
-        else "N/A"
-    )
+    trailer_link = _trailer_link(media_data.get("trailer"))
     banner_url = f"https://img.anili.st/media/{media_id}"
 
     try:
@@ -364,6 +377,47 @@ async def get_anilist(
     return banner_url, [caption, has_next], meta
 
 
+async def _card_variables(
+    cache_db: Any,
+    kind: str,
+    qdb: str,
+    page: int | str,
+    media_id: int | None,
+) -> dict[str, Any] | None:
+    """Query variables for one title by ID, or for a page of a cached search (None if it expired)."""
+    if media_id is not None:  # one title by ID (a card redrawn after a list change)
+        return {"id": int(media_id), "page": 1}
+    search_term = await _resolve_cached_query(cache_db, qdb, kind)
+    if not search_term:
+        return None
+    return {"search": search_term, "page": max(1, int(page))}
+
+
+def _or_na(value: Any) -> Any:
+    """The value itself, or "N/A" when it is None (0 stays 0)."""
+    return value if value is not None else "N/A"
+
+
+async def _manga_description(raw_description: Any, media_id: Any) -> tuple[str, str]:
+    """(description cut to 500 chars and translated if configured, "more info" link if it was cut)."""
+    description, was_truncated = _clean_description(
+        raw_description,
+        max_length=500,
+        code_safe=True,
+    )
+    more_info_link = (
+        # AniList shares Media(id) across ANIME and MANGA, so `des_ANI_` resolves both cleanly.
+        f"[Click for more info](https://t.me/{_bot_username()}/?start=des_ANI_{media_id}_desc)"
+        if was_truncated
+        else ""
+    )
+    if description:
+        translated = await _translate_if_configured(description)
+        if translated:
+            description = translated.replace("`", "'")
+    return description, more_info_link
+
+
 async def get_manga(
     qdb: str,
     page: int | str,
@@ -373,13 +427,9 @@ async def get_manga(
     media_id: int | None = None,
 ):
     """Fetch paginated manga search results with sanitized description and user list metadata."""
-    if media_id is not None:  # one title by ID (a card redrawn after a list change)
-        variables: dict[str, Any] = {"id": int(media_id), "page": 1}
-    else:
-        search_term = await _resolve_cached_query(MANGA_DB, qdb, "manga")
-        if not search_term:
-            return list(_NOT_FOUND)
-        variables = {"search": search_term, "page": max(1, int(page))}
+    variables = await _card_variables(MANGA_DB, "manga", qdb, page, media_id)
+    if variables is None:
+        return list(_NOT_FOUND)
 
     response = await _query_anilist(
         MANGA_QUERY,
@@ -395,9 +445,9 @@ async def get_manga(
     manga = media_list[0]
     media_id = manga.get("id")
     status = manga.get("status") or "N/A"
-    volumes = manga.get("volumes") if manga.get("volumes") is not None else "N/A"
-    chapters = manga.get("chapters") if manga.get("chapters") is not None else "N/A"
-    score = manga.get("averageScore") if manga.get("averageScore") is not None else "N/A"
+    volumes = _or_na(manga.get("volumes"))
+    chapters = _or_na(manga.get("chapters"))
+    score = _or_na(manga.get("averageScore"))
     site_url = manga.get("siteUrl") or f"https://anilist.co/manga/{media_id}"
     media_format = manga.get("format") or "N/A"
     source = manga.get("source") or "N/A"
@@ -405,21 +455,7 @@ async def get_manga(
     is_fav = bool(manga.get("isFavourite"))
     is_adult = bool(manga.get("isAdult"))
 
-    description, was_truncated = _clean_description(
-        manga.get("description"),
-        max_length=500,
-        code_safe=True,
-    )
-    more_info_link = (
-        # AniList shares Media(id) across ANIME and MANGA, so `des_ANI_` resolves both cleanly.
-        f"[Click for more info](https://t.me/{_bot_username()}/?start=des_ANI_{media_id}_desc)"
-        if was_truncated
-        else ""
-    )
-    if description:
-        translated = await _translate_if_configured(description)
-        if translated:
-            description = translated.replace("`", "'")
+    description, more_info_link = await _manga_description(manga.get("description"), media_id)
 
     bullet, ui_labels = CARD_BULLET, CARD_LABELS
 

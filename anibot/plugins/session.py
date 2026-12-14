@@ -264,26 +264,17 @@ async def _restart() -> None:
             logger.exception("Restart after a session change failed")
 
 
-@anibot.on_message(login_reply_filter & OWNER_ONLY & filters.text, group=-1)
-async def login_reply(client: Client, message: Message):
-    """Read the owner's answers while a /generatesession login is running."""
-    user_id = message.from_user.id
-    state = _LOGINS.get(user_id)
-    text = (message.text or "").strip()
-    if state is None:
+async def _cancel_login(message: Message, user_id: int, state: LoginState) -> None:
+    """Answer /cancel: end the login, unless the session is already being saved."""
+    if state.committing:
+        await message.reply_text("Too late to cancel: the session is already being saved.")
         return
-    if _is_cancel(text):
-        if state.committing:
-            await message.reply_text("Too late to cancel: the session is already being saved.")
-            message.stop_propagation()
-            return
-        await _end_login(user_id, state)
-        await message.reply_text("Session login cancelled.")
-        message.stop_propagation()
-        return
-    if text.startswith(tuple(TRIGGERS)) and state.step != STEP_2FA:
-        return  # another command: let its own handler run. A password may start with / or !.
-    # Secrets: delete the answer before doing anything else with it.
+    await _end_login(user_id, state)
+    await message.reply_text("Session login cancelled.")
+
+
+async def _delete_answer(message: Message, user_id: int, state: LoginState) -> bool:
+    """Delete the owner's answer; if that fails, stop the login and say so. True if deleted."""
     try:
         await message.delete()
     except Exception:
@@ -292,17 +283,25 @@ async def login_reply(client: Client, message: Message):
             "I could not delete your last message, so I stopped the login. Delete it yourself, "
             "and if it was the password, consider changing it."
         )
-        message.stop_propagation()
-        return
-    state.expires = time.monotonic() + LOGIN_TIMEOUT
-    try:
-        if state.step == STEP_PHONE:
-            await _handle_phone(message, state, text)
-        elif state.step == STEP_CODE:
-            if await _handle_code(message, state, text):
-                await _save_session(message, state)
-        elif state.step == STEP_2FA and await _handle_password(message, state, message.text or ""):
+        return False
+    return True
+
+
+async def _advance_login(message: Message, state: LoginState, text: str) -> None:
+    """Handle the answer for the current step, saving the session once logged in."""
+    if state.step == STEP_PHONE:
+        await _handle_phone(message, state, text)
+    elif state.step == STEP_CODE:
+        if await _handle_code(message, state, text):
             await _save_session(message, state)
+    elif state.step == STEP_2FA and await _handle_password(message, state, message.text or ""):
+        await _save_session(message, state)
+
+
+async def _run_login_step(message: Message, user_id: int, state: LoginState, text: str) -> None:
+    """Run one login step; any Telegram, network or database error stops the login."""
+    try:
+        await _advance_login(message, state, text)
     except FloodWait as exc:
         await _end_login(user_id, state)
         await message.reply_text(f"Telegram asks to wait {exc.value} seconds before trying again. Login stopped.")
@@ -314,4 +313,26 @@ async def login_reply(client: Client, message: Message):
         logger.warning("Session login failed: %s", type(exc).__name__)
         await _end_login(user_id, state)
         await message.reply_text("Login failed. Send /generatesession to try again.")
+
+
+@anibot.on_message(login_reply_filter & OWNER_ONLY & filters.text, group=-1)
+async def login_reply(client: Client, message: Message):
+    """Read the owner's answers while a /generatesession login is running."""
+    user_id = message.from_user.id
+    state = _LOGINS.get(user_id)
+    text = (message.text or "").strip()
+    if state is None:
+        return
+    if _is_cancel(text):
+        await _cancel_login(message, user_id, state)
+        message.stop_propagation()
+        return
+    if text.startswith(tuple(TRIGGERS)) and state.step != STEP_2FA:
+        return  # another command: let its own handler run. A password may start with / or !.
+    # Secrets: delete the answer before doing anything else with it.
+    if not await _delete_answer(message, user_id, state):
+        message.stop_propagation()
+        return
+    state.expires = time.monotonic() + LOGIN_TIMEOUT
+    await _run_login_step(message, user_id, state, text)
     message.stop_propagation()

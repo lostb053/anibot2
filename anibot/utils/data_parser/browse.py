@@ -133,6 +133,27 @@ async def get_browse(
     return heading + "\n".join(anime_lines[:20])
 
 
+def _airing_user_entry(anime: dict[str, Any], auth: bool) -> tuple[bool, int | str, str]:
+    """(in list, list entry ID, USER DATA line) for the signed-in user's list entry."""
+    if auth:
+        list_entry = anime.get("mediaListEntry")
+        if isinstance(list_entry, dict):
+            user_data_line = f"**USER DATA:** `{list_entry.get('status') or 'UNKNOWN'}`\n"
+            return True, list_entry.get("id", ""), user_data_line
+    return False, "", ""
+
+
+def _airing_countdown_line(next_airing: Any) -> str:
+    """The "Airing Episode N in ..." line, or "" when nothing is scheduled."""
+    if not isinstance(next_airing, dict):
+        return ""
+    seconds_left = max(0, int(next_airing.get("timeUntilAiring") or 0))
+    episode = next_airing.get("episode") or "?"
+    ordinal = ordinal_suffix(episode)
+    countdown = format_countdown(seconds_left) or "Airing now"
+    return f"Airing Episode `{episode}{ordinal}` in `{countdown}`"
+
+
 async def get_airing(
     query: str,
     page: int | str,
@@ -169,30 +190,15 @@ async def get_airing(
     is_fav = bool(anime.get("isFavourite"))
     is_adult = bool(anime.get("isAdult"))
 
-    in_list = False
-    list_entry_id: int | str = ""
-    user_data_line = ""
-    if auth:
-        list_entry = anime.get("mediaListEntry")
-        if isinstance(list_entry, dict):
-            in_list = True
-            list_entry_id = list_entry.get("id", "")
-            user_data_line = f"**USER DATA:** `{list_entry.get('status') or 'UNKNOWN'}`\n"
+    in_list, list_entry_id, user_data_line = _airing_user_entry(anime, auth)
 
     caption = (
         f"[{country_flag}] **{title}**\n\n"
         f"**ID:** `{media_id}`\n"
         f"**Status:** `{status}`\n"
         f"{user_data_line}"
+        f"{_airing_countdown_line(anime.get('nextAiringEpisode'))}"
     )
-
-    next_airing = anime.get("nextAiringEpisode")
-    if isinstance(next_airing, dict):
-        seconds_left = max(0, int(next_airing.get("timeUntilAiring") or 0))
-        episode = next_airing.get("episode") or "?"
-        ordinal = ordinal_suffix(episode)
-        countdown = format_countdown(seconds_left) or "Airing now"
-        caption += f"Airing Episode `{episode}{ordinal}` in `{countdown}`"
 
     site_url = anime.get("siteUrl") or f"https://anilist.co/anime/{media_id}"
     has_next = has_next_value(page_data.get("pageInfo"))
@@ -220,19 +226,13 @@ def _archive_line(idx: int, media: dict[str, Any], bot_username: str | None) -> 
     return f"{idx}. [{title}]({deep_link}){suffix}"
 
 
-async def get_archive(
-    season: str,
-    year: int,
-    page: int = 1,
-    sfw: bool = False,
-    cid: int | None = None,
-) -> tuple[str | None, dict[str, Any] | None]:
-    """Fetch seasonal anime archive page sorted by popularity."""
-    page_num = max(1, min(5, int(page)))
-    year_num = int(year)
-    season_name = str(season).upper()
-    effective_sfw = bool(sfw) or await is_sfw_chat(cid)
-
+async def _fetch_archive_page(
+    page_num: int,
+    season_name: str,
+    year_num: int,
+    effective_sfw: bool,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """(Page data, media dicts) for one archive page; SFW drops adult entries."""
     variables: dict[str, Any] = {
         "page": page_num,
         "season": season_name,
@@ -252,6 +252,23 @@ async def get_archive(
     ]
     if effective_sfw:
         media_items = [item for item in media_items if not item.get("isAdult")]
+    return page_data, media_items
+
+
+async def get_archive(
+    season: str,
+    year: int,
+    page: int = 1,
+    sfw: bool = False,
+    cid: int | None = None,
+) -> tuple[str | None, dict[str, Any] | None]:
+    """Fetch seasonal anime archive page sorted by popularity."""
+    page_num = max(1, min(5, int(page)))
+    year_num = int(year)
+    season_name = str(season).upper()
+    effective_sfw = bool(sfw) or await is_sfw_chat(cid)
+
+    page_data, media_items = await _fetch_archive_page(page_num, season_name, year_num, effective_sfw)
     if not media_items:
         return None, None
 

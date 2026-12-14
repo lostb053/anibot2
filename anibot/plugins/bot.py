@@ -720,8 +720,10 @@ def _owner_help_rich_html() -> str:
         ("/git", "Set the repo, branch and token for updates. In my PM only"),
         (
             "/generatesession",
-            "Log in the user account for link previews; <code>status</code> or "
-            "<code>clear</code> manage it. In my PM only",
+            (
+                "Log in the user account for link previews; <code>status</code> or "
+                "<code>clear</code> manage it. In my PM only"
+            ),
         ),
     ]
     return rich.join(

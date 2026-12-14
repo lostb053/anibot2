@@ -12,7 +12,6 @@ from traceback import format_exc
 from typing import cast
 
 import aiohttp
-import tracemoepy
 from pyrogram import Client
 from pyrogram.errors import (
     MessageNotModified,
@@ -27,6 +26,7 @@ from pyrogram.types import (
     InputRichMessageMedia,
     Message,
 )
+from tracemoepy.async_trace import AsyncTrace
 from tracemoepy.errors import ServerError
 
 from .. import BOT_NAME, get_session
@@ -206,7 +206,7 @@ async def _search_frames(frame_paths: list[str]) -> list[list[dict]]:
 async def _search_frames_with_paths(frame_paths: list[str]) -> list[tuple[str, list[dict]]]:
     """Like `_search_frames`, but keeps which frame file each result list came from."""
     session = await get_session()
-    tracemoe = tracemoepy.AsyncTrace(session=session)
+    tracemoe = AsyncTrace(session=session)
     frames_results: list[tuple[str, list[dict]]] = []
     for frame_path in frame_paths:
         try:
@@ -289,29 +289,10 @@ def _card_url(anilist_id: int) -> str:
     return f"https://anilist.co/anime/{anilist_id}"
 
 
-def _trace_rich_layouts(
-    entry: dict,
-    *,
-    is_nsfw_blocked: bool,
-    page_idx: int,
-    total_results: int,
-    frame_idx: int,
-    total_frames: int,
-    has_frame: bool,
-    spoiler: bool = False,
-) -> list[str]:
-    """Rich HTML for one match: with the preview clip first, then without it as a fallback."""
-    if is_nsfw_blocked:
-        body = rich.join(
-            rich.image(secrets.choice(no_pic)),
-            rich.paragraph(rich.esc(_NSFW_NOTICE)),
-        )
-        return [body]
-
+def _trace_titles(entry: dict) -> tuple[int | None, str, list[str]]:
+    """(AniList ID, display title, other titles) of a trace.moe match."""
     anilist_info = entry.get("anilist")
     anilist_id: int | None = None
-    # `spoiler` (an 18+ match, "Spoiler NSFW" on) blurs the clip. The searched frame is
-    # the user's own and never is.
     if isinstance(anilist_info, dict):
         anilist_id = anilist_info.get("id")
         titles = anilist_info.get("title") or {}
@@ -325,7 +306,11 @@ def _trace_rich_layouts(
         native = romaji = None
 
     alt_titles = [alt for alt in dict.fromkeys((romaji, native)) if alt and alt != title]
+    return anilist_id, title, alt_titles
 
+
+def _trace_rows(entry: dict, anilist_id: int | None) -> list[tuple[str, str]]:
+    """The AniList / Episode / Scene / Similarity rows of a trace.moe match."""
     try:
         similarity = f"{float(entry.get('similarity', 0)) * 100:.2f}%"
     except (TypeError, ValueError):
@@ -345,6 +330,32 @@ def _trace_rich_layouts(
     if scene:
         rows.append(("Scene", rich.esc(scene)))
     rows.append(("Similarity", rich.esc(similarity)))
+    return rows
+
+
+def _trace_rich_layouts(
+    entry: dict,
+    *,
+    is_nsfw_blocked: bool,
+    page_idx: int,
+    total_results: int,
+    frame_idx: int,
+    total_frames: int,
+    has_frame: bool,
+    spoiler: bool = False,
+) -> list[str]:
+    """Rich HTML for one match: with the preview clip first, then without it as a fallback."""
+    if is_nsfw_blocked:
+        body = rich.join(
+            rich.image(secrets.choice(no_pic)),
+            rich.paragraph(rich.esc(_NSFW_NOTICE)),
+        )
+        return [body]
+
+    # `spoiler` (an 18+ match, "Spoiler NSFW" on) blurs the clip. The searched frame is
+    # the user's own and never is.
+    anilist_id, title, alt_titles = _trace_titles(entry)
+    rows = _trace_rows(entry, anilist_id)
 
     match_line = f"Match {page_idx + 1} of {total_results} · trace.moe"
     frame_block = (
@@ -419,6 +430,66 @@ async def _send_trace_rich(
     return sent is not None
 
 
+def _remove_files(paths: list[str]) -> None:
+    """Delete temporary frame files, ignoring ones already gone."""
+    for fp in paths:
+        if fp and os.path.exists(fp):
+            with suppress(OSError):
+                os.remove(fp)
+
+
+async def _search_replied_media(
+    client: Client,
+    message: Message,
+    status_msg: Message,
+    replied: Message,
+    chat_id: int,
+) -> tuple[list[list[dict]], list[str | None]] | None:
+    """(results per frame, uploaded frame IDs), or None once the user has been told why not.
+
+    Frame files are always removed. A failed frame extraction is re-raised after the status
+    message says so, so control_user reports the traceback to LOG_CHANNEL_ID.
+    """
+    frame_paths: list[str] = []
+    try:
+        try:
+            frame_paths = await _extract_frames(client, message, status_msg, replied)
+        except Exception:
+            with suppress(RPCError):
+                await status_msg.edit_text("Failed to process this media. Try again later.")
+            raise  # control_user reports the traceback to LOG_CHANNEL_ID
+        if not frame_paths:
+            return None
+
+        try:
+            matched = await _search_frames_with_paths(frame_paths)
+            frames_results = [results for _, results in matched]
+            frame_ids = await _upload_frames(client, chat_id, [path for path, _ in matched])
+        except (TimeoutError, aiohttp.ClientError):
+            await status_msg.edit_text(
+                "Request to trace.moe timed out.\n\n"
+                "Trying again in 2-3 minutes might just fix this."
+            )
+            return None
+        except Exception:
+            await _report_trace_failure(status_msg, replied, "Reverse search failed")
+            return None
+    finally:
+        _remove_files(frame_paths)
+    return frames_results, frame_ids
+
+
+async def _cache_trace_results(frames_results: list[list[dict]], frame_ids: list[str | None]) -> str:
+    """Store the results (and any uploaded frames) under a new cache key for the buttons."""
+    cache_key = rand_key()
+    TRACE_MOE[cache_key] = frames_results
+    await cache_set(f"tracemoe:{cache_key}", frames_results)
+    if any(frame_ids):
+        TRACE_FRAMES[cache_key] = frame_ids
+        await cache_set(f"tracemoe_frames:{cache_key}", frame_ids)
+    return cache_key
+
+
 @on_command("reverse")
 async def reverse_search_cmd(client: Client, message: Message):
     """Reverse search anime clips, GIFs, stickers, or screenshots via trace.moe."""
@@ -433,37 +504,10 @@ async def reverse_search_cmd(client: Client, message: Message):
             await status_msg.delete()
         return
 
-    frame_paths: list[str] = []
-    frames_results: list[list[dict]] = []
-    frame_ids: list[str | None] = []
-    try:
-        try:
-            frame_paths = await _extract_frames(client, message, status_msg, replied)
-        except Exception:
-            with suppress(RPCError):
-                await status_msg.edit_text("Failed to process this media. Try again later.")
-            raise  # control_user reports the traceback to LOG_CHANNEL_ID
-        if not frame_paths:
-            return
-
-        try:
-            matched = await _search_frames_with_paths(frame_paths)
-            frames_results = [results for _, results in matched]
-            frame_ids = await _upload_frames(client, chat_id, [path for path, _ in matched])
-        except (TimeoutError, aiohttp.ClientError):
-            await status_msg.edit_text(
-                "Request to trace.moe timed out.\n\n"
-                "Trying again in 2-3 minutes might just fix this."
-            )
-            return
-        except Exception:
-            await _report_trace_failure(status_msg, replied, "Reverse search failed")
-            return
-    finally:
-        for fp in frame_paths:
-            if fp and os.path.exists(fp):
-                with suppress(OSError):
-                    os.remove(fp)
+    searched = await _search_replied_media(client, message, status_msg, replied, chat_id)
+    if searched is None:
+        return
+    frames_results, frame_ids = searched
 
     if not frames_results:
         await status_msg.edit_text("No matching anime scene found!!!")
@@ -477,12 +521,7 @@ async def reverse_search_cmd(client: Client, message: Message):
     is_nsfw_blocked = await _is_blocked_nsfw(chat_id, anilist_id, inline_adult)
     spoil = not is_nsfw_blocked and await _match_spoiler(message, anilist_id, inline_adult)
 
-    cache_key = rand_key()
-    TRACE_MOE[cache_key] = frames_results
-    await cache_set(f"tracemoe:{cache_key}", frames_results)
-    if any(frame_ids):
-        TRACE_FRAMES[cache_key] = frame_ids
-        await cache_set(f"tracemoe_frames:{cache_key}", frame_ids)
+    cache_key = await _cache_trace_results(frames_results, frame_ids)
 
     markup = _build_trace_buttons(
         anilist_id=anilist_id,

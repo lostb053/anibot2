@@ -320,6 +320,8 @@ def _install_simple_stubs() -> None:
     if _missing("tracemoepy"):
         tracemoepy = _register("tracemoepy", types.ModuleType("tracemoepy"))
         tracemoepy.AsyncTrace = mock.MagicMock(name="AsyncTrace")
+        async_trace_mod = _register("tracemoepy.async_trace", types.ModuleType("tracemoepy.async_trace"))
+        async_trace_mod.AsyncTrace = tracemoepy.AsyncTrace
         errors_mod = _register("tracemoepy.errors", types.ModuleType("tracemoepy.errors"))
         errors_mod.ServerError = type("ServerError", (Exception,), {})
 
@@ -1622,7 +1624,7 @@ class TestTraceMoeFrames(unittest.TestCase):
             {"result": []},                            # frame 3: no match
         ])
         with mock.patch.object(tm, "get_session", mock.AsyncMock()), \
-                mock.patch.object(tm.tracemoepy, "AsyncTrace", return_value=tracer):
+                mock.patch.object(tm, "AsyncTrace", return_value=tracer):
             self.assertEqual(_drive(tm._search_frames(["f1", "f2", "f3"])), [[{"a": 1}]])
 
     def test_frame_timestamps_scale_with_duration(self):

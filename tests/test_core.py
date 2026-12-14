@@ -783,7 +783,6 @@ class TestHelperUtilities(unittest.TestCase):
     @unittest.skipUnless(os.name == "posix", "uses POSIX process groups and shell sleep")
     def test_term_timeout_stops_the_whole_process_group(self):
         import asyncio
-        import tempfile
 
         from anibot.plugins import bot
 
@@ -1180,7 +1179,6 @@ class TestMediaToImage(unittest.TestCase):
     """Pin every branch of helper.media_to_image (download, sticker/video conversion, failures)."""
 
     def setUp(self):
-        import tempfile
 
         from anibot.utils import helper
 
@@ -3416,6 +3414,21 @@ class TestBotPlugin(unittest.TestCase):
         self.assertNotIn(-100, helper._SFW_TTL_CACHE)
 
     @async_test
+    async def test_slow_sfw_read_does_not_overwrite_a_newer_toggle(self):
+        from anibot.utils import helper
+
+        helper.invalidate_sfw_cache(-101)
+
+        async def slow_find_one(_doc):
+            helper.remember_sfw_state(-101, True)  # an admin turns the filter on mid-read
+
+        sfw = mock.MagicMock(find_one=mock.AsyncMock(side_effect=slow_find_one))
+        with mock.patch.object(helper, "SFW_GROUPS", sfw):
+            self.assertFalse(await helper.is_sfw_chat(-101))
+            self.assertTrue(await helper.is_sfw_chat(-101))
+        helper.invalidate_sfw_cache(-101)
+
+    @async_test
     async def test_db_cleanup_gone_check_retries_once_after_flood_wait(self):
         from pyrogram.errors import FloodWait, PeerIdInvalid
 
@@ -4100,7 +4113,6 @@ class TestSelfUpdate(unittest.TestCase):
         self.assertNotIn("GIT_CONFIG_COUNT", self.su.git_auth_env(""))
 
     def test_pull_into_folder_without_git_then_update(self):
-        import tempfile
 
         with tempfile.TemporaryDirectory() as tmp:
             src, app = Path(tmp, "src"), Path(tmp, "app")
@@ -4132,7 +4144,6 @@ class TestSelfUpdate(unittest.TestCase):
             self.assertEqual(Path(app, "f.txt").read_text(), "local edit")
 
     def test_requirements_reinstall_only_when_changed(self):
-        import tempfile
 
         with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"VIRTUAL_ENV": tmp}):
             repo = Path(tmp)
@@ -4168,7 +4179,6 @@ class TestSelfUpdate(unittest.TestCase):
         return src, app
 
     def test_fresh_checkout_drops_files_the_repo_deleted(self):
-        import tempfile
 
         with tempfile.TemporaryDirectory() as tmp:
             src, app = self._shallow_setup(tmp)
@@ -4182,7 +4192,6 @@ class TestSelfUpdate(unittest.TestCase):
             self.assertTrue(Path(app, "data.txt").exists())
 
     def test_shallow_checkout_keeps_local_commit(self):
-        import tempfile
 
         with tempfile.TemporaryDirectory() as tmp:
             src, app = self._shallow_setup(tmp)
@@ -4196,7 +4205,6 @@ class TestSelfUpdate(unittest.TestCase):
             self.assertEqual(Path(app, "anibot", "kept.py").read_text(), "local work")
 
     def test_refused_update_can_run_once_the_edit_is_gone(self):
-        import tempfile
 
         with tempfile.TemporaryDirectory() as tmp:
             src, app = self._shallow_setup(tmp)
@@ -4212,7 +4220,6 @@ class TestSelfUpdate(unittest.TestCase):
             self.assertEqual(Path(app, "anibot", "kept.py").read_text(), "two")
 
     def test_failed_install_rolls_back_and_next_run_retries(self):
-        import tempfile
 
         with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
             os.environ, {"VIRTUAL_ENV": tmp, "GIT_TOKEN": "", "GIT_BRANCH": "main", "AUTO_UPDATE": "true"}
@@ -4248,7 +4255,6 @@ class TestSelfUpdate(unittest.TestCase):
                 self.assertEqual(Path(app, "requirements.txt").read_text(), "a\nb\n")
 
     def test_failed_first_install_restores_the_image_code(self):
-        import tempfile
 
         with tempfile.TemporaryDirectory() as tmp:
             src, app = self._shallow_setup(tmp)
@@ -4265,7 +4271,6 @@ class TestSelfUpdate(unittest.TestCase):
             self.assertTrue(self.su.Updater(app, "", "", "main").pull()[0])
 
     def test_inherited_git_dir_is_ignored(self):
-        import tempfile
 
         with tempfile.TemporaryDirectory() as tmp:
             src, app = self._shallow_setup(tmp)
@@ -4278,7 +4283,6 @@ class TestSelfUpdate(unittest.TestCase):
             self.assertEqual(Path(app, "anibot", "kept.py").read_text(), "one")
 
     def test_branch_names_are_validated(self):
-        import tempfile
 
         with tempfile.TemporaryDirectory() as tmp:
             src, app = self._shallow_setup(tmp)
@@ -4287,7 +4291,6 @@ class TestSelfUpdate(unittest.TestCase):
                     self.su.Updater(app, "", f"file://{src}", bad).pull()
 
     def test_bad_branch_leaves_folder_alone_and_retry_keeps_baseline(self):
-        import tempfile
 
         with tempfile.TemporaryDirectory() as tmp:
             src, app = Path(tmp, "src"), Path(tmp, "app")
@@ -4311,7 +4314,6 @@ class TestSelfUpdate(unittest.TestCase):
             self.assertEqual(Path(app, "f.txt").read_text(), "image")
 
     def test_baseline_without_its_ref_still_counts_as_ours(self):
-        import tempfile
 
         with tempfile.TemporaryDirectory() as tmp:
             src, app = self._shallow_setup(tmp)
@@ -4328,7 +4330,6 @@ class TestSelfUpdate(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "reads /proc")
     def test_timeout_kills_the_whole_process_group(self):
-        import tempfile
 
         with tempfile.TemporaryDirectory() as tmp:
             pid_file = Path(tmp, "child.pid")
@@ -4346,7 +4347,6 @@ class TestSelfUpdate(unittest.TestCase):
     def test_outer_killpg_on_the_updater_also_stops_pip(self):
         import signal
         import subprocess
-        import tempfile
         import time
 
         with tempfile.TemporaryDirectory() as tmp:

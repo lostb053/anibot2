@@ -222,6 +222,8 @@ def invalidate_disabled_cmds_cache(chat_id: int | None = None) -> None:
 
 
 _SFW_TTL_CACHE: BoundedDict = BoundedDict(maxsize=2000)
+# Bumped on every toggle or invalidation, so a slow DB read can't overwrite a newer state.
+_SFW_GENERATION = [0]
 
 
 def _chat_id_or_none(chat_id: Any) -> int | None:
@@ -246,8 +248,10 @@ async def is_sfw_chat(chat_id: Any) -> bool:
     cached = _SFW_TTL_CACHE.get(group_id)
     if cached is not None and now < cached[1]:
         return cached[0]
+    generation = _SFW_GENERATION[0]
     filtered = (await SFW_GROUPS.find_one({"_id": group_id})) is not None
-    _SFW_TTL_CACHE[group_id] = (filtered, now + _GUARD_CACHE_TTL)
+    if _SFW_GENERATION[0] == generation:  # no toggle landed while we read
+        _SFW_TTL_CACHE[group_id] = (filtered, monotonic() + _GUARD_CACHE_TTL)
     return filtered
 
 
@@ -255,12 +259,14 @@ def remember_sfw_state(chat_id: Any, filtered: bool) -> None:
     """Store a group's new 18+ filter state right after /settings changes it."""
     group_id = _chat_id_or_none(chat_id)
     if group_id is not None:
+        _SFW_GENERATION[0] += 1
         _SFW_TTL_CACHE[group_id] = (filtered, monotonic() + _GUARD_CACHE_TTL)
 
 
 def invalidate_sfw_cache(chat_id: Any = None) -> None:
     """Forget the cached 18+ filter state for one chat (or all chats if None)."""
     group_id = _chat_id_or_none(chat_id)
+    _SFW_GENERATION[0] += 1
     if group_id is None:
         _SFW_TTL_CACHE.clear()
     else:

@@ -9,6 +9,7 @@ import os
 import secrets
 from contextlib import suppress
 from traceback import format_exc
+from typing import cast
 
 import aiohttp
 import tracemoepy
@@ -23,6 +24,7 @@ from pyrogram.types import (
     InlineKeyboardMarkup,
     InputMediaPhoto,
     InputMediaVideo,
+    InputRichMessageMedia,
     Message,
 )
 from tracemoepy.errors import ServerError
@@ -40,6 +42,8 @@ from ..utils.helper import (
     BoundedDict,
     cache_get,
     cache_set,
+    callback_text,
+    chat_id_of,
     clog,
     extract_user_id,
     is_sfw_chat,
@@ -418,9 +422,9 @@ async def _send_trace_rich(
 @on_command("reverse")
 async def reverse_search_cmd(client: Client, message: Message):
     """Reverse search anime clips, GIFs, stickers, or screenshots via trace.moe."""
-    chat_id = message.chat.id
+    chat_id = chat_id_of(message)
     user_id = extract_user_id(message)
-    status_msg = await message.reply_text("Reverse searching the given media")
+    status_msg = cast(Message, await message.reply_text("Reverse searching the given media"))
     replied = message.reply_to_message
     if not replied:
         await status_msg.edit_text("Reply to some media !")
@@ -561,7 +565,7 @@ def _trace_media_item(
 @on_button(r"^tracech_(.*)")
 async def tracemoe_btn(client: Client, cq: CallbackQuery):
     """Paginate through cached trace.moe search matches."""
-    parsed = _parse_trace_callback(cq.data)
+    parsed = _parse_trace_callback(callback_text(cq))
     if parsed is None:
         return await cq.answer("Invalid callback data.", show_alert=True)
     page_str, frame_str, cache_key, user_id = parsed
@@ -586,7 +590,7 @@ async def tracemoe_btn(client: Client, cq: CallbackQuery):
         return await cq.answer("No more results available.", show_alert=True)
 
     caption, anilist_id, preview_url, inline_adult = _extract_entry_details(results[page_idx])
-    chat_id = cq.message.chat.id if cq.message and cq.message.chat else 0
+    chat_id = (cq.message.chat.id if cq.message and cq.message.chat else None) or 0
     is_nsfw_blocked = await _is_blocked_nsfw(chat_id, anilist_id, inline_adult)
     spoil = not is_nsfw_blocked and await _match_spoiler(cq, anilist_id, inline_adult)
     caption = (
@@ -615,14 +619,35 @@ async def tracemoe_btn(client: Client, cq: CallbackQuery):
             has_frame=media is not None,
             spoiler=spoil,
         )
-        if not await rich.try_edit_rich(cq, layouts, reply_markup=markup, media=media):
-            await rich.edit_rich(cq, [], caption, reply_markup=markup)
+        await _edit_trace_rich(cq, layouts, caption, markup, media)
         return await cq.answer()
 
     media_item = _trace_media_item(
         is_nsfw_blocked, preview_url, caption, spoiler=spoil
     )
+    await _edit_trace_media(cq, media_item, caption, markup)
+    await cq.answer()
 
+
+async def _edit_trace_rich(
+    cq: CallbackQuery,
+    layouts: list[str],
+    caption: str,
+    markup: InlineKeyboardMarkup,
+    media: list[InputRichMessageMedia] | None,
+) -> None:
+    """Redraw a rich trace card, or fall back to a plain rich text edit."""
+    if not await rich.try_edit_rich(cq, layouts, reply_markup=markup, media=media):
+        await rich.edit_rich(cq, [], caption, reply_markup=markup)
+
+
+async def _edit_trace_media(
+    cq: CallbackQuery,
+    media_item: InputMediaPhoto | InputMediaVideo,
+    caption: str,
+    markup: InlineKeyboardMarkup,
+) -> None:
+    """Swap the card's photo for the new match, falling back to the failed picture."""
     try:
         await cq.edit_message_media(media_item, reply_markup=markup)
     except URL_MEDIA_ERRORS:
@@ -633,5 +658,3 @@ async def tracemoe_btn(client: Client, cq: CallbackQuery):
             )
     except MessageNotModified:
         pass
-
-    await cq.answer()

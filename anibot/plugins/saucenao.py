@@ -3,6 +3,7 @@
 import asyncio
 import os
 from contextlib import suppress
+from typing import cast
 
 import aiohttp
 from aiohttp import FormData
@@ -20,7 +21,7 @@ from pyrogram.types import (
     Message,
 )
 
-from .. import SAUCENAO_API_KEY, get_session
+from .. import DOWN_PATH, SAUCENAO_API_KEY, get_session
 from ..utils import rich
 from ..utils.frames import (
     FRAME_MEDIA_ID,
@@ -34,6 +35,8 @@ from ..utils.helper import (
     BoundedDict,
     cache_get,
     cache_set,
+    callback_text,
+    chat_id_of,
     extract_user_id,
     nsfw_spoiler,
     on_button,
@@ -51,8 +54,12 @@ MAX_SAUCE_FRAMES = 3
 
 
 def _read_file_bytes(file_path: str) -> bytes:
-    """Read raw image bytes from disk for upload."""
-    with open(file_path, "rb") as fp:
+    """Read raw image bytes for upload; only files inside DOWN_PATH are allowed."""
+    root = os.path.realpath(DOWN_PATH)
+    path = os.path.realpath(file_path)
+    if os.path.commonpath((root, path)) != root:
+        raise ValueError(f"refusing to read outside {DOWN_PATH}: {file_path!r}")
+    with open(path, "rb") as fp:
         return fp.read()
 
 
@@ -244,7 +251,7 @@ async def _query_saucenao(file_path: str) -> dict | None:
             image_bytes,
             filename=os.path.basename(file_path),
         )
-        params = {
+        params: dict[str, str | int] = {
             "api_key": SAUCENAO_API_KEY,
             "output_type": 2,
             "numres": 5,
@@ -254,8 +261,42 @@ async def _query_saucenao(file_path: str) -> dict | None:
                 return None
             data = await resp.json(content_type=None)
             return data if isinstance(data, dict) else None
-    except (TimeoutError, aiohttp.ClientError, ValueError, OSError):
+    except (aiohttp.ClientError, ValueError, OSError):  # OSError covers TimeoutError
         return None
+
+
+async def _search_sauce_frames(frame_paths: list[str]) -> tuple[list[dict], list[str], dict | None]:
+    """Query SauceNAO frame by frame: (payloads with results, their frames, the last payload).
+
+    Stops early when SauceNAO is unreachable or the short-term quota runs out.
+    """
+    payloads: list[dict] = []
+    matched_paths: list[str] = []
+    last_payload: dict | None = None
+    for frame_path in _pick_sauce_frames(frame_paths):
+        last_payload = await _query_saucenao(frame_path)
+        if last_payload and last_payload.get("results"):
+            payloads.append(last_payload)
+            matched_paths.append(frame_path)
+        remaining = ((last_payload or {}).get("header") or {}).get("short_remaining")
+        if last_payload is None or remaining in (0, "0"):
+            break  # rate limited or unreachable: keep what we have
+    return payloads, matched_paths, last_payload
+
+
+def _remove_files(paths: list[str]) -> None:
+    for path in paths:
+        if os.path.exists(path):
+            with suppress(OSError):
+                os.remove(path)
+
+
+def _sauce_error_text(last_payload: dict | None) -> str:
+    """What to tell the user when no frame matched: SauceNAO's own error if it sent one."""
+    api_err = ((last_payload or {}).get("header") or {}).get("message")
+    if api_err:
+        return f"SauceNAO error: {api_err}"
+    return "No SauceNAO results found (or rate limit reached)."
 
 
 @on_command("sauce")
@@ -270,7 +311,7 @@ async def sauce_cmd(client: Client, message: Message):
             "Reply to an image, sticker, or GIF to search SauceNAO."
         )
 
-    status_msg = await message.reply_text("Searching SauceNAO...")
+    status_msg = cast(Message, await message.reply_text("Searching SauceNAO..."))
     frame_paths: list[str] = []
     payloads: list[dict] = []
     frame_ids: list[str | None] = []
@@ -279,30 +320,13 @@ async def sauce_cmd(client: Client, message: Message):
         frame_paths = await extract_frames(client, message, status_msg, replied)
         if not frame_paths:
             return  # the status message now says what failed
-        matched_paths: list[str] = []
-        for frame_path in _pick_sauce_frames(frame_paths):
-            last_payload = await _query_saucenao(frame_path)
-            if last_payload and last_payload.get("results"):
-                payloads.append(last_payload)
-                matched_paths.append(frame_path)
-            remaining = ((last_payload or {}).get("header") or {}).get("short_remaining")
-            if last_payload is None or remaining in (0, "0"):
-                break  # rate limited or unreachable: keep what we have
-        frame_ids = await upload_frames(client, message.chat.id, matched_paths)
+        payloads, matched_paths, last_payload = await _search_sauce_frames(frame_paths)
+        frame_ids = await upload_frames(client, chat_id_of(message), matched_paths)
     finally:
-        for frame_path in frame_paths:
-            if os.path.exists(frame_path):
-                with suppress(OSError):
-                    os.remove(frame_path)
+        _remove_files(frame_paths)
 
     if not payloads:
-        api_err = ((last_payload or {}).get("header") or {}).get("message")
-        err_text = (
-            f"SauceNAO error: {api_err}"
-            if api_err
-            else "No SauceNAO results found (or rate limit reached)."
-        )
-        return await status_msg.edit_text(err_text)
+        return await status_msg.edit_text(_sauce_error_text(last_payload))
 
     user_id = extract_user_id(message)
     cache_key = rand_key()
@@ -395,7 +419,7 @@ async def _load_sauce_frames(cache_key: str) -> list | None:
 @on_button(r"^sauce_(.*)")
 async def sauce_cb(client: Client, cq: CallbackQuery):
     """Paginate through cached SauceNAO matches."""
-    parsed = _parse_sauce_callback(cq.data)
+    parsed = _parse_sauce_callback(callback_text(cq))
     if not parsed:
         return await cq.answer("Invalid callback data.", show_alert=True)
 

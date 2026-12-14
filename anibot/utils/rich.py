@@ -17,7 +17,7 @@ import html
 import logging
 import os
 import re
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from contextlib import suppress
 from typing import Any
 
@@ -41,6 +41,16 @@ RICH_BUTTONS = os.environ.get("RICH_BUTTONS", "true").strip().lower() not in _OF
 
 # Telegram's documented rich message limit is 32768 characters; leave headroom for markup.
 RICH_TEXT_BUDGET = 30000
+
+
+async def input_peer(client: Any, chat_id: int | str | None) -> Any:
+    """The raw InputPeer for `chat_id`, for raw API calls; ValueError if it can't resolve."""
+    if chat_id is None:
+        raise ValueError("no chat to resolve")
+    peer = await client.resolve_peer(chat_id)
+    if peer is None:
+        raise ValueError(f"could not resolve chat {chat_id}")
+    return peer
 
 
 def esc(value: Any) -> str:
@@ -230,7 +240,7 @@ def _fallback_kwargs(
     return kwargs
 
 
-def _with_buttons(
+def with_buttons(
     variants: list[str], reply_markup: Any
 ) -> tuple[list[str], InlineKeyboardMarkup | None]:
     """Move the keyboard into each layout when possible, else keep it under the message."""
@@ -259,7 +269,7 @@ async def try_reply_rich(
 
     `html_text` may list several layouts (e.g. with a video block, then without it).
     """
-    variants, reply_markup = _with_buttons(_variants(html_text), reply_markup)
+    variants, reply_markup = with_buttons(_variants(html_text), reply_markup)
     for variant in variants:
         try:
             sent = await message.reply_rich(_rich(variant, media), reply_markup=reply_markup)
@@ -286,7 +296,7 @@ async def try_edit_rich(
     An edit that changes nothing counts as done.
     """
     edit = target.edit_message_text if isinstance(target, CallbackQuery) else target.edit_text
-    variants, reply_markup = _with_buttons(_variants(html_text), reply_markup)
+    variants, reply_markup = with_buttons(_variants(html_text), reply_markup)
     for variant in variants:
         try:
             await edit(rich_message=_rich(variant, media), reply_markup=reply_markup)
@@ -371,6 +381,31 @@ _BULLET_LINE = re.compile(r"^[•⚬▸➤]\s*(?P<item>.+)$")
 _NUMBERED_LINE = re.compile(r"^(?P<num>\d+)\.\s+(?P<item>.+)$")
 
 
+def _split_listing(
+    lines: list[str], convert: Callable[[str], str]
+) -> tuple[list[str], list[str], int | None, list[str]]:
+    """(lines before the list, list items, first number of a numbered list, lines after it)."""
+    items: list[str] = []
+    ordered_start: int | None = None
+    before: list[str] = []
+    after: list[str] = []
+    for line in lines:
+        if not line:
+            continue
+        bullet = _BULLET_LINE.match(line)
+        numbered = _NUMBERED_LINE.match(line)
+        match = bullet or numbered
+        if match and not after:
+            if numbered and ordered_start is None and not items:
+                ordered_start = int(numbered["num"])
+            items.append(convert(match["item"]))
+        elif items:
+            after.append(convert(line))
+        else:
+            before.append(convert(line))
+    return before, items, ordered_start, after
+
+
 def listing_to_rich(text: str, *, is_html: bool = False, level: int = 3) -> str:
     """Turn a bot listing into a heading, a bullet/numbered list and a footer.
 
@@ -387,24 +422,7 @@ def listing_to_rich(text: str, *, is_html: bool = False, level: int = 3) -> str:
     for tag in ("<b>", "</b>"):
         title_html = title_html.replace(tag, "")
 
-    items: list[str] = []
-    ordered_start: int | None = None
-    before: list[str] = []
-    after: list[str] = []
-    for line in lines[1:]:
-        if not line:
-            continue
-        bullet = _BULLET_LINE.match(line)
-        numbered = _NUMBERED_LINE.match(line)
-        if (bullet or numbered) and not after:
-            match = bullet or numbered
-            if numbered and ordered_start is None and not items:
-                ordered_start = int(numbered["num"])
-            items.append(convert(match["item"]))
-        elif items:
-            after.append(convert(line))
-        else:
-            before.append(convert(line))
+    before, items, ordered_start, after = _split_listing(lines[1:], convert)
     return join(
         heading(title_html, level),
         *(paragraph(line) for line in before),
@@ -456,7 +474,8 @@ async def caption_to_html(caption: str, parse_mode: ParseMode | None = None) -> 
     entities = [
         entity
         for entity in [
-            await MessageEntity._parse(None, raw_entity, {})
+            # kurigram has no public parser for raw entities.
+            await MessageEntity._parse(None, raw_entity, {})  # skipcq: PYL-W0212
             for raw_entity in parsed.get("entities") or []
         ]
         if entity is not None
@@ -535,7 +554,8 @@ def caption_html_to_blocks(caption_html: str) -> str:
         title = first_item if first_kind == "subhead" else lines[0]
         blocks.append(heading(title.replace("<b>", "").replace("</b>", "").rstrip(":"), 3))
         lines = lines[1:]
-    run_kind, run_items = "", []
+    run_kind = ""
+    run_items: list[Any] = []
     for line in [*lines, ""]:
         kind, item = _classify_line(line) if line else ("", None)
         if run_items and kind != run_kind:

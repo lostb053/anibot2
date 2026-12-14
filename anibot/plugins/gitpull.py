@@ -15,7 +15,7 @@ from pyrogram.enums import ParseMode
 from pyrogram.errors import MessageNotModified, RPCError
 from pyrogram.types import Message
 
-from .. import BOT_NAME, OWNER, TRIGGERS, anibot
+from .. import BOT_NAME, TRIGGERS, anibot
 from ..client import HanabiClient
 from ..utils.bot_config import GIT_DOC_ID, get_config, set_config, unset_config
 from ..utils.helper import OWNER_ONLY, PRIVATE_ONLY, on_command
@@ -74,7 +74,7 @@ async def run_self_update() -> tuple[int, str]:
 
 
 @anibot.on_message(
-    filters.user(OWNER)
+    OWNER_ONLY
     & filters.command(
         ["gitpull", f"gitpull{BOT_NAME}", "restart", f"restart{BOT_NAME}"],
         prefixes=TRIGGERS,

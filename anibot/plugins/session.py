@@ -26,7 +26,7 @@ from pyrogram.errors import (
 )
 from pyrogram.types import Message
 
-from .. import API_HASH, API_ID, OWNER, TRIGGERS, anibot
+from .. import API_HASH, API_ID, TRIGGERS, anibot
 from ..utils.bot_config import USER_SESSION_DOC_ID, get_config, set_config, unset_config
 from ..utils.helper import OWNER_ONLY, PRIVATE_ONLY, on_command
 from .gitpull import _UPDATE_LOCK
@@ -99,6 +99,7 @@ async def _end_login(user_id: int, expected: LoginState | None = None) -> None:
     With `expected`, only that login is ended: a newer /generatesession that replaced it
     in the meantime stays untouched.
     """
+    state: LoginState | None
     if expected is not None and _LOGINS.get(user_id) is not expected:
         state = expected
     else:
@@ -263,7 +264,7 @@ async def _restart() -> None:
             logger.exception("Restart after a session change failed")
 
 
-@anibot.on_message(login_reply_filter & filters.user(OWNER) & filters.text, group=-1)
+@anibot.on_message(login_reply_filter & OWNER_ONLY & filters.text, group=-1)
 async def login_reply(client: Client, message: Message):
     """Read the owner's answers while a /generatesession login is running."""
     user_id = message.from_user.id

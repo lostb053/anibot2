@@ -240,7 +240,7 @@ def _extract_pronunciation(parsed_root) -> tuple:
     return pronounce_src, pronounce_tgt
 
 
-class google_new_transError(Exception):
+class GoogleNewTransError(Exception):
     """Exception that uses request/response context to present a meaningful error message."""
 
     def __init__(self, msg=None, **kwargs):
@@ -277,6 +277,39 @@ class google_new_transError(Exception):
         return f"{premise}. Probable cause: {cause}"
 
 
+_NO_TRANSLATION = object()  # this response line holds no translation; keep reading
+
+
+def _translation_from_line(decoded_line: str, pronounce: bool):
+    """The translation in one "MkEWBc" response line, or _NO_TRANSLATION.
+
+    Returns the text (or sentences), or [text, src_pronunciation, tgt_pronunciation]
+    when `pronounce` is set. Malformed data raises KeyError/IndexError/TypeError/ValueError.
+    """
+    outer = list(json.loads(decoded_line))
+    parsed_root = list(json.loads(outer[0][2]))
+    translations = parsed_root[1][0]
+    if len(translations) == 1:
+        if len(translations[0]) <= 5:
+            literal = translations[0][0]
+            return [literal, None, None] if pronounce else literal
+        chunks = [
+            item[0].strip()
+            for item in translations[0][5] or []
+            if item and isinstance(item[0], str)
+        ]
+        translate_text = (" ".join(chunks) + " ") if chunks else ""
+        if not pronounce:
+            return translate_text
+        return [translate_text, *_extract_pronunciation(parsed_root)]
+    if len(translations) == 2:
+        sentences = [item[0] for item in translations if item]
+        if not pronounce:
+            return sentences
+        return [sentences, *_extract_pronunciation(parsed_root)]
+    return _NO_TRANSLATION
+
+
 class google_translator:
     """Google Translate Web RPC client supporting 108 languages (see LANGUAGES)."""
 
@@ -311,7 +344,8 @@ class google_translator:
             "Content-Type": "application/x-www-form-urlencoded;charset=utf-8",
         }
 
-    def _package_rpc(self, text, lang_src="auto", lang_tgt="auto") -> str:
+    @staticmethod
+    def _package_rpc(text, lang_src="auto", lang_tgt="auto") -> str:
         parameter = [[text.strip(), lang_src, lang_tgt, True], [1]]
         escaped_parameter = json.dumps(parameter, separators=(",", ":"))
         rpc = [[[random.choice(_GOOGLE_TTS_RPC), escaped_parameter, None, "generic"]]]
@@ -349,43 +383,19 @@ class google_translator:
                     decoded_line = raw_line.decode("utf-8", errors="replace")
                     if "MkEWBc" not in decoded_line:
                         continue
-                    outer = list(json.loads(decoded_line))
-                    parsed_root = list(json.loads(outer[0][2]))
-                    translations = parsed_root[1][0]
-                    if len(translations) == 1:
-                        if len(translations[0]) > 5:
-                            sentences = translations[0][5] or []
-                        else:
-                            literal = translations[0][0]
-                            if not pronounce:
-                                return literal
-                            return [literal, None, None]
-                        chunks = [
-                            item[0].strip()
-                            for item in sentences
-                            if item and isinstance(item[0], str)
-                        ]
-                        translate_text = (" ".join(chunks) + " ") if chunks else ""
-                        if not pronounce:
-                            return translate_text
-                        p_src, p_tgt = _extract_pronunciation(parsed_root)
-                        return [translate_text, p_src, p_tgt]
-                    if len(translations) == 2:
-                        sentences = [item[0] for item in translations if item]
-                        if not pronounce:
-                            return sentences
-                        p_src, p_tgt = _extract_pronunciation(parsed_root)
-                        return [sentences, p_src, p_tgt]
+                    result = _translation_from_line(decoded_line, pronounce)
+                    if result is not _NO_TRANSLATION:
+                        return result
         except requests.exceptions.ConnectTimeout:
             raise
         except requests.exceptions.HTTPError as exc:
             log.debug("%s", exc)
-            raise google_new_transError(translator=self, response=resp) from exc
+            raise GoogleNewTransError(translator=self, response=resp) from exc
         except requests.exceptions.RequestException as exc:
             log.debug("%s", exc)
-            raise google_new_transError(translator=self) from exc
+            raise GoogleNewTransError(translator=self) from exc
         except (KeyError, IndexError, TypeError, ValueError) as exc:
-            raise google_new_transError("Failed to parse translation response") from exc
+            raise GoogleNewTransError("Failed to parse translation response") from exc
         return ""
 
     def detect(self, text):
@@ -423,15 +433,15 @@ class google_translator:
                         parsed_root = list(json.loads(outer[0][2]))
                         detect_lang = parsed_root[0][2]
                     except (KeyError, IndexError, TypeError, ValueError) as exc:
-                        raise google_new_transError(
+                        raise GoogleNewTransError(
                             "Failed to parse language detection response"
                         ) from exc
                     lang_key = str(detect_lang).lower()
                     return [detect_lang, LANGUAGES.get(lang_key, detect_lang)]
         except requests.exceptions.HTTPError as exc:
             log.debug("%s", exc)
-            raise google_new_transError(translator=self, response=resp) from exc
+            raise GoogleNewTransError(translator=self, response=resp) from exc
         except requests.exceptions.RequestException as exc:
             log.debug("%s", exc)
-            raise google_new_transError(translator=self) from exc
+            raise GoogleNewTransError(translator=self) from exc
         return None

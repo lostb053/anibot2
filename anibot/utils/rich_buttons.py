@@ -23,6 +23,12 @@ from pyrogram.types import (
 
 from . import rich as _rich
 
+
+def _all_or_none[T](items: list[T | None]) -> list[T] | None:
+    """`items` unchanged if none of them is None, else None."""
+    present = [item for item in items if item is not None]
+    return present if len(present) == len(items) else None
+
 logger = logging.getLogger("anibot.utils.rich")
 
 
@@ -31,6 +37,17 @@ def _style_name(button: Any) -> str | None:
     style = getattr(button, "style", None)
     name = str(getattr(style, "name", style) or "").lower()
     return name if name in ("primary", "success", "danger") else None
+
+
+def _raw_style(style_name: str | None) -> Any:
+    """The raw RichButtonStyle for a `_style_name` result (None for an uncoloured button)."""
+    if style_name == "primary":
+        return raw.types.RichButtonStyle(bg_primary=True)
+    if style_name == "success":
+        return raw.types.RichButtonStyle(bg_success=True)
+    if style_name == "danger":
+        return raw.types.RichButtonStyle(bg_danger=True)
+    return None
 
 
 def _button_html(button: Any) -> str | None:
@@ -71,10 +88,10 @@ def markup_to_html(reply_markup: Any) -> str | None:
         return None
     html_rows = []
     for row in rows:
-        buttons = [_button_html(button) for button in row]
-        if not buttons:
+        if not row:
             continue
-        if any(button is None for button in buttons):
+        buttons = _all_or_none([_button_html(button) for button in row])
+        if buttons is None:
             return None
         html_rows.append('<tg-button-row align="center">' + "".join(buttons) + "</tg-button-row>")
     return "".join(html_rows) or None
@@ -123,7 +140,7 @@ def markup_to_raw_rows(reply_markup: Any) -> list[Any] | None:
                 raw.types.PageButton(
                     text=raw.types.TextPlain(text=str(getattr(button, "text", "") or "")),
                     type=button_type,
-                    style=raw.types.RichButtonStyle(**{f"bg_{style_name}": True}) if style_name else None,
+                    style=_raw_style(style_name),
                 )
             )
         if buttons:
@@ -163,8 +180,8 @@ def raw_rows_to_markup(rows: list[Any]) -> InlineKeyboardMarkup | None:
     so a card can be redrawn with the buttons it had; None if one can't convert."""
     keyboard = []
     for row in rows:
-        buttons = [_button_from_raw(button) for button in getattr(row, "buttons", [])]
-        if any(button is None for button in buttons):
+        buttons = _all_or_none([_button_from_raw(button) for button in getattr(row, "buttons", [])])
+        if buttons is None:
             return None
         keyboard.append(buttons)
     return InlineKeyboardMarkup(keyboard)
@@ -200,7 +217,8 @@ async def swap_buttons(
     message = cq.message
     if not _rich.RICH_BUTTONS or message is None or not _rich.is_rich(message):
         return None
-    client = message._client
+    # The client that received this message; kurigram exposes it only as `_client`.
+    client = message._client  # skipcq: PYL-W0212
     try:
         # Read it fresh from Telegram (not the client's cache, which may predate an edit).
         fresh = await client.get_messages(chat_id=message.chat.id, message_ids=message.id)
@@ -223,7 +241,7 @@ async def swap_buttons(
     try:
         await client.invoke(
             raw.functions.messages.EditMessage(
-                peer=await client.resolve_peer(message.chat.id),
+                peer=await _rich.input_peer(client, getattr(message.chat, "id", None)),
                 id=message.id,
                 rich_message=raw.types.InputRichMessage(
                     blocks=blocks + new_rows,

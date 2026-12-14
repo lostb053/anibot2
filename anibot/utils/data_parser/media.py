@@ -75,6 +75,22 @@ def _related_series(media_data: dict[str, Any], sfw: bool = False) -> str:
     return "\n".join(relation_lines) + "\n" if relation_lines else "No related series found."
 
 
+async def _description_section(
+    entity_data: dict[str, Any], media_pic: str | None
+) -> tuple[str, str | None, None]:
+    """The "desc" section: the media banner (or character image) and the translated synopsis."""
+    cleaned_desc, _ = _clean_description(entity_data.get("description"))
+    synopsis: str | None = cleaned_desc if cleaned_desc else None
+    if synopsis:
+        synopsis = await _translate_if_configured(synopsis)
+    image_url = (
+        media_pic
+        if media_pic is not None
+        else ((entity_data.get("image") or {}).get("large") or _FALLBACK_IMAGE_URL)
+    )
+    return image_url, synopsis, None
+
+
 async def get_additional_info(
     entity_id: int | str,
     category: str,
@@ -99,7 +115,7 @@ async def get_additional_info(
         variables["page"] = max(1, int(page))
 
     is_media = category == "ANI"
-    query = _MEDIA_SECTION_QUERIES.get(section, REL_INFO_QUERY) if is_media else DESC_INFO_QUERY
+    query = _MEDIA_SECTION_QUERIES.get(section or "", REL_INFO_QUERY) if is_media else DESC_INFO_QUERY
     response = await _query_anilist(query, variables, auth=auth, user=user)
     raw_data = response.get("data") or {}
     entity_data = (raw_data.get("Media") if is_media else raw_data.get("Character")) or {}
@@ -110,16 +126,7 @@ async def get_additional_info(
         remember_adult_media(entity_id, entity_data["isAdult"])
 
     if section == "desc":
-        cleaned_desc, _ = _clean_description(entity_data.get("description"))
-        synopsis: str | None = cleaned_desc if cleaned_desc else None
-        if synopsis:
-            synopsis = await _translate_if_configured(synopsis)
-        image_url = (
-            media_pic
-            if is_media
-            else ((entity_data.get("image") or {}).get("large") or _FALLBACK_IMAGE_URL)
-        )
-        return image_url, synopsis, None
+        return await _description_section(entity_data, media_pic if is_media else None)
 
     if section == "char":
         cast_text, page_info = _cast_list(entity_data)
@@ -133,8 +140,9 @@ def _extract_relations(
     ui_labels: dict[str, str],
 ) -> tuple[str, int | str, str, int | str]:
     """Extract first anime prequel and sequel lines and IDs from relation edges."""
-    prequel_line, prequel_id = "", "None"
-    sequel_line, sequel_id = "", "None"
+    prequel_line, sequel_line = "", ""
+    prequel_id: int | str = "None"
+    sequel_id: int | str = "None"
     for edge in edges:
         if not isinstance(edge, dict):
             continue
@@ -143,7 +151,9 @@ def _extract_relations(
             continue
         rel_type = edge.get("relationType")
         rel_title = _pick_title(node.get("title"), prefer_english=True)
-        node_id = node.get("id") if node.get("id") is not None else "None"
+        node_id = node.get("id")
+        if node_id is None:
+            node_id = "None"
         if rel_type == "PREQUEL" and prequel_id == "None":
             prequel_line = f"**{ui_labels['prequel']}:** `{rel_title}`\n"
             prequel_id = node_id

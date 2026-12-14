@@ -1,6 +1,7 @@
 """Weekday airing schedule plugin (AniList airing schedules; the module name predates the switch)."""
 
 from contextlib import suppress
+from typing import cast
 
 import aiohttp
 from pyrogram import Client
@@ -9,21 +10,16 @@ from pyrogram.errors import MessageNotModified
 from pyrogram.types import CallbackQuery, LinkPreviewOptions, Message
 
 from ..utils import rich
+from ..utils.buttons import get_btns
 from ..utils.data_parser import get_scheduled_rich
-from ..utils.helper import (
-    extract_user_id,
-    get_btns,
-    on_button,
-    on_command,
-    truncate_text,
-)
+from ..utils.helper import callback_text, extract_user_id, on_button, on_command, truncate_text
 from ..utils.tg import edit_text_safe
 
 
 @on_command("schedule")
 async def get_scheduled_cmd(client: Client, message: Message):
     """Fetch scheduled anime for today with weekday navigation buttons."""
-    status_msg = await message.reply_text("<code>Fetching Scheduled Animes</code>")
+    status_msg = cast(Message, await message.reply_text("<code>Fetching Scheduled Animes</code>"))
     user_id = extract_user_id(message)
     try:
         schedule_rich, schedule_text, weekday_idx = await get_scheduled_rich()
@@ -49,7 +45,7 @@ async def get_scheduled_cmd(client: Client, message: Message):
 @on_button(r"^sched_(.*)")
 async def schedule_cb(client: Client, cq: CallbackQuery):
     """Switch the displayed airing schedule to another weekday."""
-    parts = (cq.data or "").split("_")
+    parts = callback_text(cq).split("_")
     if len(parts) < 3:
         return await cq.answer("Invalid schedule callback.", show_alert=True)
 

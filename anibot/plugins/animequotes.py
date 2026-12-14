@@ -13,6 +13,7 @@ from pyrogram.types import (
 from .. import get_session
 from ..utils import rich
 from ..utils.helper import (
+    callback_text,
     extract_user_id,
     on_button,
     on_command,
@@ -96,7 +97,7 @@ async def quote(client: Client, message: Message):
 @on_button(r"^quoteref_(.*)")
 async def quote_btn(client: Client, cq: CallbackQuery):
     """Refresh the displayed anime quote in place."""
-    user_id = (cq.data or "").split("_")[-1]
+    user_id = callback_text(cq).split("_")[-1]
     quote_data = await _fetch_quote()
     if not quote_data:
         return await cq.answer(

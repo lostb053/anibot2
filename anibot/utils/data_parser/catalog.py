@@ -211,20 +211,29 @@ async def get_taxonomy_rich(kind: str, want_nsfw: bool = False) -> str | None:
     """
     data = (await get_taxonomy_response()).get("data") or {}
     if kind == "genres":
-        genres = [str(genre) for genre in data.get("GenreCollection") or [] if genre]
-        if not genres:
-            return None
-        rows = [genres[idx : idx + 3] for idx in range(0, len(genres), 3)]
-        cells = "".join(
-            "<tr>" + "".join(f"<td><code>{html.escape(name)}</code></td>" for name in row) + "</tr>"
-            for row in rows
-        )
-        return (
-            f"<h3>🎭 AniList genres ({len(genres)})</h3>"
-            f"<table bordered compact>{cells}</table>"
-            "<footer>Use one with /top, e.g. <code>/top Romance</code></footer>"
-        )
+        return _genres_rich(data)
+    return _tags_rich(data, want_nsfw)
 
+
+def _genres_rich(data: dict) -> str | None:
+    """AniList genres as a three-column table, or None when there are none."""
+    genres = [str(genre) for genre in data.get("GenreCollection") or [] if genre]
+    if not genres:
+        return None
+    rows = [genres[idx : idx + 3] for idx in range(0, len(genres), 3)]
+    cells = "".join(
+        "<tr>" + "".join(f"<td><code>{html.escape(name)}</code></td>" for name in row) + "</tr>"
+        for row in rows
+    )
+    return (
+        f"<h3>🎭 AniList genres ({len(genres)})</h3>"
+        f"<table bordered compact>{cells}</table>"
+        "<footer>Use one with /top, e.g. <code>/top Romance</code></footer>"
+    )
+
+
+def _tag_groups(data: dict, want_nsfw: bool) -> tuple[dict[str, dict[str, list[str]]], int]:
+    """Tag names grouped by top category and subcategory, and how many there are."""
     groups: dict[str, dict[str, list[str]]] = {}
     total = 0
     for entry in data.get("MediaTagCollection") or []:
@@ -235,6 +244,12 @@ async def get_taxonomy_rich(kind: str, want_nsfw: bool = False) -> str | None:
         top, _, sub = str(entry.get("category") or "Other").partition("-")
         groups.setdefault(top, {}).setdefault(sub, []).append(str(entry["name"]))
         total += 1
+    return groups, total
+
+
+def _tags_rich(data: dict, want_nsfw: bool) -> str | None:
+    """Tags in one collapsible section per category, or None when there are none."""
+    groups, total = _tag_groups(data, want_nsfw)
     if not total:
         return None
 
@@ -287,41 +302,17 @@ async def get_top_animes(
     effective_sfw = bool(sfw) or await is_sfw_chat(cid)
     is_nsfw = False
 
+    variables: dict[str, Any] = {"page": page_num}
+    if effective_sfw:
+        variables["isAdult"] = False
     if genre_or_tag == "None":
-        all_vars: dict[str, Any] = {"page": page_num}
-        if effective_sfw:
-            all_vars["isAdult"] = False
-        response = await _query_anilist(
-            ALLTOP_QUERY,
-            all_vars,
-            auth=False,
-            user=user,
-        )
         header = "Top animes:\n\n"
-        page_data = (response.get("data") or {}).get("Page") or {}
-        media_items = page_data.get("media") or []
-        if not media_items:
-            return list(_NOT_FOUND)
+        page_data, media_items = await _top_page(ALLTOP_QUERY, variables, user)
     else:
-        variables: dict[str, Any] = {"gnr": genre_or_tag.lower(), "page": page_num}
-        if effective_sfw:
-            variables["isAdult"] = False
-        header = f"Top animes for genre `{genre_or_tag.capitalize()}`:\n\n"
-        response = await _query_anilist(TOP_QUERY, variables, auth=False, user=user)
-        page_data = (response.get("data") or {}).get("Page") or {}
-        media_items = page_data.get("media") or []
-
-        if media_items:
-            is_nsfw = genre_or_tag.lower() == "hentai"
-        else:
-            header = f"Top animes for tag `{genre_or_tag.capitalize()}`:\n\n"
-            response = await _query_anilist(TOPT_QUERY, variables, auth=False, user=user)
-            page_data = (response.get("data") or {}).get("Page") or {}
-            media_items = page_data.get("media") or []
-            if not media_items:
-                return list(_NOT_FOUND)
-            _, _, nsfw_lower_set = await _fetch_tag_catalog()
-            is_nsfw = genre_or_tag.lower() in nsfw_lower_set
+        variables = {"gnr": genre_or_tag.lower(), **variables}
+        header, page_data, media_items, is_nsfw = await _top_by_genre_or_tag(genre_or_tag, variables, user)
+    if not media_items:
+        return list(_NOT_FOUND)
 
     title_lines = [
         f"⚬ {_linked_title_md(item)}"
@@ -334,6 +325,34 @@ async def get_top_animes(
         f"{header}" + "\n".join(title_lines) + f"\n\nTotal available animes: `{total_count}`"
     )
 
+    return [message_text, is_nsfw], _top_nav_markup(genre_or_tag, page_num, page_info, user)
+
+
+async def _top_page(query: str, variables: dict[str, Any], user: int) -> tuple[dict, list]:
+    """(Page object, media list) of one top-anime query."""
+    response = await _query_anilist(query, variables, auth=False, user=user)
+    page_data = (response.get("data") or {}).get("Page") or {}
+    return page_data, page_data.get("media") or []
+
+
+async def _top_by_genre_or_tag(
+    genre_or_tag: str, variables: dict[str, Any], user: int
+) -> tuple[str, dict, list, bool]:
+    """Top anime for a genre, else for a tag of that name: (header, page, media, is_nsfw)."""
+    page_data, media_items = await _top_page(TOP_QUERY, variables, user)
+    if media_items:
+        header = f"Top animes for genre `{genre_or_tag.capitalize()}`:\n\n"
+        return header, page_data, media_items, genre_or_tag.lower() == "hentai"
+    header = f"Top animes for tag `{genre_or_tag.capitalize()}`:\n\n"
+    page_data, media_items = await _top_page(TOPT_QUERY, variables, user)
+    if not media_items:
+        return header, page_data, media_items, False
+    _, _, nsfw_lower_set = await _fetch_tag_catalog()
+    return header, page_data, media_items, genre_or_tag.lower() in nsfw_lower_set
+
+
+def _top_nav_markup(genre_or_tag: str, page_num: int, page_info: dict, user: int) -> InlineKeyboardMarkup | None:
+    """Page buttons for /top, or None when there is only one page."""
     has_next = bool(page_info.get("hasNextPage")) and page_num < MAX_LIST_PAGE
     nav_row = page_nav_row(
         page_num,
@@ -343,8 +362,7 @@ async def get_top_animes(
         f"topanimu_{genre_or_tag}_1_{user}",
         last_page_cb(page_info, lambda n: f"topanimu_{genre_or_tag}_{n}_{user}", MAX_LIST_PAGE),
     )
-    markup = InlineKeyboardMarkup([nav_row]) if nav_row else None
-    return [message_text, is_nsfw], markup
+    return InlineKeyboardMarkup([nav_row]) if nav_row else None
 
 
 async def get_character(
@@ -378,30 +396,7 @@ async def get_character(
     site_url = char_data.get("siteUrl") or f"https://anilist.co/character/{char_id}"
     is_fav = bool(char_data.get("isFavourite"))
 
-    voice_actors: list[str] = []
-    media_edges = ((char_data.get("media") or {}).get("edges")) or []
-    for edge in media_edges:
-        if not isinstance(edge, dict):
-            continue
-        for actor in edge.get("voiceActors") or []:
-            if not isinstance(actor, dict):
-                continue
-            actor_name = (actor.get("name") or {}).get("full")
-            if not actor_name:
-                continue
-            actor_url = actor.get("siteUrl")
-            formatted_actor = f"[{actor_name}]({actor_url})" if actor_url else actor_name
-            if formatted_actor not in voice_actors:
-                voice_actors.append(formatted_actor)
-
-    displayed_vas = voice_actors[:10]
-    if len(displayed_vas) > 1:
-        va_joined = f"{', '.join(displayed_vas[:-1])} and {displayed_vas[-1]}"
-        va_section = f"\n**Voice Actors:** {va_joined}\n"
-    elif len(displayed_vas) == 1:
-        va_section = f"\n**Voice Actors:** {displayed_vas[0]}\n"
-    else:
-        va_section = ""
+    va_section = _voice_actor_section(_character_voice_actors(char_data)[:10])
 
     native_line = f"__{native_name}__\n" if native_name else ""
     fav_line = f"{FAV_LINE}\n" if is_fav else ""
@@ -415,6 +410,41 @@ async def get_character(
     )
     has_next = has_next_value(page_data.get("pageInfo"))
     return image_url, [caption_text, has_next], [char_id, is_fav]
+
+
+def _character_voice_actors(char_data: dict[str, Any]) -> list[str]:
+    """Distinct voice actors across a character's media, as markdown links when possible."""
+    voice_actors: list[str] = []
+    for edge in (char_data.get("media") or {}).get("edges") or []:
+        if not isinstance(edge, dict):
+            continue
+        for actor in edge.get("voiceActors") or []:
+            formatted_actor = _format_voice_actor(actor)
+            if formatted_actor and formatted_actor not in voice_actors:
+                voice_actors.append(formatted_actor)
+    return voice_actors
+
+
+def _format_voice_actor(actor: Any) -> str | None:
+    """`[Name](url)`, or the bare name; None when the actor has no name."""
+    if not isinstance(actor, dict):
+        return None
+    actor_name = (actor.get("name") or {}).get("full")
+    if not actor_name:
+        return None
+    actor_url = actor.get("siteUrl")
+    return f"[{actor_name}]({actor_url})" if actor_url else actor_name
+
+
+def _voice_actor_section(voice_actors: list[str]) -> str:
+    """The card's Voice Actors line ("A, B and C"), or "" when there are none."""
+    if not voice_actors:
+        return ""
+    if len(voice_actors) == 1:
+        joined = voice_actors[0]
+    else:
+        joined = f"{', '.join(voice_actors[:-1])} and {voice_actors[-1]}"
+    return f"\n**Voice Actors:** {joined}\n"
 
 
 def _staff_detail_lines(staff: dict[str, Any], full_name: str) -> list[str]:
@@ -540,6 +570,23 @@ async def get_staff(
     }
 
 
+def _streaming_lines(links: list) -> list[str]:
+    """One "• site (language)" link line per enabled streaming site, first URL wins."""
+    lines: list[str] = []
+    seen_urls: set[str] = set()
+    for link in links:
+        if not isinstance(link, dict) or link.get("type") != "STREAMING" or link.get("isDisabled"):
+            continue
+        url = link.get("url")
+        if not url or url in seen_urls:
+            continue
+        seen_urls.add(url)
+        language = f" ({html.escape(link['language'])})" if link.get("language") else ""
+        site = html.escape(link.get("site") or "Link")
+        lines.append(f'• <a href="{html.escape(url, quote=True)}">{site}</a>{language}')
+    return lines
+
+
 async def get_watch_links(id_: int | str) -> str:
     """List official streaming sites AniList records for an anime (HTML)."""
     media_id = _safe_int(id_)
@@ -556,25 +603,33 @@ async def get_watch_links(id_: int | str) -> str:
     title = html.escape(_pick_title(media_data.get("title"), prefer_english=True))
     site_url = media_data.get("siteUrl") or f"https://anilist.co/anime/{media_id}"
 
-    lines: list[str] = []
-    seen_urls: set[str] = set()
-    for link in media_data.get("externalLinks") or []:
-        if not isinstance(link, dict) or link.get("type") != "STREAMING" or link.get("isDisabled"):
-            continue
-        url = link.get("url")
-        if not url or url in seen_urls:
-            continue
-        seen_urls.add(url)
-        language = f" ({html.escape(link['language'])})" if link.get("language") else ""
-        site = html.escape(link.get("site") or "Link")
-        lines.append(f'• <a href="{html.escape(url, quote=True)}">{site}</a>{language}')
-
+    lines = _streaming_lines(media_data.get("externalLinks") or [])
     if not lines:
         return (
             f"No official streaming links are listed on AniList for <b>{title}</b>.\n"
             f'<a href="{html.escape(site_url, quote=True)}">AniList page</a>'
         )
     return f"<b>Where to watch {title}</b>\n\n" + "\n".join(lines)
+
+
+def _birthday_line(char: Any, bot_user: str, sfw: bool) -> str | None:
+    """One birthday character as a linked line, or None to skip it (bad data, or 18+ when sfw)."""
+    if not isinstance(char, dict) or not char.get("id"):
+        return None
+    nodes = ((char.get("media") or {}).get("nodes")) or []
+    top_media = nodes[0] if nodes and isinstance(nodes[0], dict) else {}
+    if sfw and top_media.get("isAdult"):
+        return None
+    name = html.escape((char.get("name") or {}).get("full") or "Unknown")
+    char_url = (
+        f"https://t.me/{bot_user}?start=char_{char['id']}"
+        if bot_user
+        else f"https://anilist.co/character/{char['id']}"
+    )
+    show = _pick_title(top_media.get("title"), prefer_english=True) if top_media else ""
+    show_part = f" — <i>{html.escape(show)}</i>" if show else ""
+    favourites = char.get("favourites") or 0
+    return f'• <a href="{html.escape(char_url, quote=True)}">{name}</a>{show_part} (❤ {favourites:,})'
 
 
 async def get_birthday_characters(sfw: bool = False) -> str:
@@ -586,24 +641,7 @@ async def get_birthday_characters(sfw: bool = False) -> str:
         return f"Couldn't load today's birthdays: {html.escape(error)}"
     characters = (page or {}).get("characters") or []
     bot_user = _bot_username()
-    lines: list[str] = []
-    for char in characters:
-        if not isinstance(char, dict) or not char.get("id"):
-            continue
-        nodes = ((char.get("media") or {}).get("nodes")) or []
-        top_media = nodes[0] if nodes and isinstance(nodes[0], dict) else {}
-        if sfw and top_media.get("isAdult"):
-            continue
-        name = html.escape((char.get("name") or {}).get("full") or "Unknown")
-        char_url = (
-            f"https://t.me/{bot_user}?start=char_{char['id']}"
-            if bot_user
-            else f"https://anilist.co/character/{char['id']}"
-        )
-        show = _pick_title(top_media.get("title"), prefer_english=True) if top_media else ""
-        show_part = f" — <i>{html.escape(show)}</i>" if show else ""
-        favourites = char.get("favourites") or 0
-        lines.append(f'• <a href="{html.escape(char_url, quote=True)}">{name}</a>{show_part} (❤ {favourites:,})')
+    lines = [line for char in characters if (line := _birthday_line(char, bot_user, sfw))]
     if not lines:
         return "No character birthdays found for today."
     return "🎂 <b>Characters born today</b>\n\n" + "\n".join(lines)

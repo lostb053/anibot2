@@ -106,7 +106,10 @@ def _patch_anilist(name, new=mock.DEFAULT, **kwargs):
     from anibot.plugins import anilist, anilist_common, anilist_inline
 
     modules = (anilist, anilist_common, anilist_inline)
-    original = next(getattr(module, name) for module in modules if hasattr(module, name))
+    try:
+        original = next(getattr(module, name) for module in modules if hasattr(module, name))
+    except StopIteration:
+        raise AttributeError(f"no AniList plugin module has {name!r}") from None
     if new is mock.DEFAULT:
         factory = mock.AsyncMock if inspect.iscoroutinefunction(original) else mock.MagicMock
         new = factory(**kwargs)
@@ -358,7 +361,7 @@ def _drive(coro):
         coro.send(None)
     except StopIteration as stop:
         # Same as stop.value; static analysers infer .value as None and flag unpacking.
-        return stop.args[0] if stop.args else None
+        return next(iter(stop.args), None)
     coro.close()
     raise AssertionError("coroutine suspended on real I/O; mock the awaited call")
 

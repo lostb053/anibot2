@@ -3401,6 +3401,21 @@ class TestBotPlugin(unittest.TestCase):
             collection.find_one.assert_awaited_with({"_id": "-4567"})
 
     @async_test
+    async def test_purged_group_starts_clean_if_the_bot_is_re_added(self):
+        from anibot.utils import helper
+
+        helper._KNOWN_GROUPS[-100] = True
+        helper.remember_sfw_state(-100, True)
+        names = ("SFW_GROUPS", "NSFW_UNSPOILED_GROUPS", "DISABLED_CMDS", "AIRING_GROUPS", "HEADLINES_GROUPS",
+                 "MAL_HEADLINES_GROUPS", "CRUNCHY_GROUPS", "TOPIC_GROUPS", "GROUPS")
+        with contextlib.ExitStack() as stack:
+            for name in names:
+                stack.enter_context(mock.patch.object(self.bot, name, mock.AsyncMock()))
+            await self.bot._purge_group(-100)
+        self.assertNotIn(-100, helper._KNOWN_GROUPS)
+        self.assertNotIn(-100, helper._SFW_TTL_CACHE)
+
+    @async_test
     async def test_db_cleanup_gone_check_retries_once_after_flood_wait(self):
         from pyrogram.errors import FloodWait, PeerIdInvalid
 

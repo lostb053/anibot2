@@ -73,6 +73,7 @@ from ..utils.helper import (
     chunk_lines,
     clear_guard_caches,
     clog,
+    forget_known_group,
     get_btns,
     get_thread_id,
     invalidate_disabled_cmds_cache,
@@ -321,6 +322,7 @@ async def _purge_group(group_id) -> None:
     still lists this group on the next run.
     """
     await SFW_GROUPS.delete_one({"_id": int(group_id)})
+    invalidate_sfw_cache(group_id)
     await NSFW_UNSPOILED_GROUPS.delete_one({"_id": int(group_id)})
     invalidate_spoiler_cache(group_id)
     await DISABLED_CMDS.delete_one({"_id": group_id})
@@ -331,6 +333,7 @@ async def _purge_group(group_id) -> None:
     await CRUNCHY_GROUPS.delete_one({"_id": group_id})
     await TOPIC_GROUPS.delete_one({"_id": group_id})
     await GROUPS.delete_one({"_id": group_id})
+    forget_known_group(group_id)
 
 
 @on_command("dbcleanup", only=OWNER_ONLY)

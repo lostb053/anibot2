@@ -521,6 +521,11 @@ async def _register_group(message: Message) -> None:
     _KNOWN_GROUPS[chat_id] = True
 
 
+def forget_known_group(chat_id: Any) -> None:
+    """Drop a group from the registered-groups cache, so its next command registers it again."""
+    _KNOWN_GROUPS.pop(chat_id, None)
+
+
 async def _spam_blocked(message: Message, user_id: int) -> bool:
     """Count this action toward the spam limit; warn, or ban and return True."""
     if user_id in OWNER:

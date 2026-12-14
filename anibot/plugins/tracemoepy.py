@@ -24,6 +24,7 @@ from pyrogram.types import (
     InlineKeyboardMarkup,
     InputMediaPhoto,
     InputMediaVideo,
+    InputRichMessageMedia,
     Message,
 )
 from tracemoepy.errors import ServerError
@@ -618,14 +619,35 @@ async def tracemoe_btn(client: Client, cq: CallbackQuery):
             has_frame=media is not None,
             spoiler=spoil,
         )
-        if not await rich.try_edit_rich(cq, layouts, reply_markup=markup, media=media):
-            await rich.edit_rich(cq, [], caption, reply_markup=markup)
+        await _edit_trace_rich(cq, layouts, caption, markup, media)
         return await cq.answer()
 
     media_item = _trace_media_item(
         is_nsfw_blocked, preview_url, caption, spoiler=spoil
     )
+    await _edit_trace_media(cq, media_item, caption, markup)
+    await cq.answer()
 
+
+async def _edit_trace_rich(
+    cq: CallbackQuery,
+    layouts: list[str],
+    caption: str,
+    markup: InlineKeyboardMarkup,
+    media: list[InputRichMessageMedia] | None,
+) -> None:
+    """Redraw a rich trace card, or fall back to a plain rich text edit."""
+    if not await rich.try_edit_rich(cq, layouts, reply_markup=markup, media=media):
+        await rich.edit_rich(cq, [], caption, reply_markup=markup)
+
+
+async def _edit_trace_media(
+    cq: CallbackQuery,
+    media_item: InputMediaPhoto | InputMediaVideo,
+    caption: str,
+    markup: InlineKeyboardMarkup,
+) -> None:
+    """Swap the card's photo for the new match, falling back to the failed picture."""
     try:
         await cq.edit_message_media(media_item, reply_markup=markup)
     except URL_MEDIA_ERRORS:
@@ -636,5 +658,3 @@ async def tracemoe_btn(client: Client, cq: CallbackQuery):
             )
     except MessageNotModified:
         pass
-
-    await cq.answer()

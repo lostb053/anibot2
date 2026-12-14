@@ -500,6 +500,14 @@ def _external_links_rich(media_data: dict[str, Any], kind: str = "anime") -> str
     if not seen:  # only the AniList/MAL pair: not worth a section
         return None
 
+    body = _external_links_body(streaming, others)
+    count = len(streaming) + len(others)
+    return f"<details><summary><b>🔗 External links</b> · {count}</summary>{body}</details>"
+
+
+def _external_links_body(streaming: list[str], others: list[tuple[str, str]]) -> str:
+    """Where to watch button rows and the Other links table of the External links section."""
+
     def _table(header: tuple[str, str], rows: list[tuple[str, str]]) -> str:
         cells = "".join(f"<tr><td>{a}</td><td>{b}</td></tr>" for a, b in rows)
         head = f"<tr><th>{header[0]}</th><th>{header[1]}</th></tr>"
@@ -515,5 +523,4 @@ def _external_links_rich(media_data: dict[str, Any], kind: str = "anime") -> str
         body += "<h4>📺 Where to watch</h4>" + rows
     if others:
         body += "<h4>🌐 Other links</h4>" + _table(("Site", "Type"), others)
-    count = len(streaming) + len(others)
-    return f"<details><summary><b>🔗 External links</b> · {count}</summary>{body}</details>"
+    return body

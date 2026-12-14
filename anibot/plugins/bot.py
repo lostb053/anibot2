@@ -602,7 +602,7 @@ async def _register_new_group(message: Message, chat_id: int) -> None:
 @on_command("start")
 async def start_(client: Client, message: Message):
     """Handle /start in private chats (including deep links) and groups."""
-    chat_id = message.chat.id
+    chat_id = chat_id_of(message)
     is_private = message.chat.type == ChatType.PRIVATE
     user_id = (message.from_user.id if message.from_user else 0)
 

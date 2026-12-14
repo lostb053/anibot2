@@ -569,6 +569,42 @@ async def _handle_start_deeplink(
     return False
 
 
+async def _register_new_user(message: Message, user_id: int) -> None:
+    """Save a first-time /start user and log them to the log channel."""
+    from_user = message.from_user
+    user_title = (
+        (from_user.username or from_user.first_name)
+        if from_user
+        else str(user_id)
+    ) or str(user_id)
+    await USERS.insert_one({"id": user_id, "user": user_title})
+    safe_title = html.escape(user_title)
+    await clog(
+        "ANIBOT",
+        (
+            "New User started bot\n\n"
+            f'<a href="tg://user?id={user_id}">{safe_title}</a>\n'
+            f"ID: <code>{user_id}</code>"
+        ),
+        "NEW_USER",
+    )
+
+
+async def _register_new_group(message: Message, chat_id: int) -> None:
+    """Save a group the bot was just started in and log it to the log channel."""
+    group_title = (
+        getattr(message.chat, "username", None)
+        or getattr(message.chat, "title", None)
+        or str(chat_id)
+    )
+    await GROUPS.insert_one({"_id": chat_id, "grp": group_title})
+    await clog(
+        "ANIBOT",
+        f"Bot added to a new group\n\n{group_title}\nID: `{chat_id}`",
+        "NEW_GROUP",
+    )
+
+
 @on_command("start")
 async def start_(client: Client, message: Message):
     """Handle /start in private chats (including deep links) and groups."""
@@ -578,23 +614,7 @@ async def start_(client: Client, message: Message):
 
     if is_private and user_id:
         if user_id not in OWNER and not await USERS.find_one({"id": user_id}):
-            from_user = message.from_user
-            user_title = (
-                (from_user.username or from_user.first_name)
-                if from_user
-                else str(user_id)
-            ) or str(user_id)
-            await USERS.insert_one({"id": user_id, "user": user_title})
-            safe_title = html.escape(user_title)
-            await clog(
-                "ANIBOT",
-                (
-                    "New User started bot\n\n"
-                    f'<a href="tg://user?id={user_id}">{safe_title}</a>\n'
-                    f"ID: <code>{user_id}</code>"
-                ),
-                "NEW_USER",
-            )
+            await _register_new_user(message, user_id)
 
         tokens = (message.text or message.caption or "").split(None, 1)
         if len(tokens) > 1:
@@ -616,17 +636,7 @@ async def start_(client: Client, message: Message):
         )
     else:
         if not await GROUPS.find_one({"_id": chat_id}):
-            group_title = (
-                getattr(message.chat, "username", None)
-                or getattr(message.chat, "title", None)
-                or str(chat_id)
-            )
-            await GROUPS.insert_one({"_id": chat_id, "grp": group_title})
-            await clog(
-                "ANIBOT",
-                f"Bot added to a new group\n\n{group_title}\nID: `{chat_id}`",
-                "NEW_GROUP",
-            )
+            await _register_new_group(message, chat_id)
         await message.reply_text("Bot seems online!!!")
 
 
@@ -1312,6 +1322,30 @@ def _sudo_allowed() -> bool:
     return os.environ.get("ALLOW_SUDO", "").strip().lower() in ("1", "true", "yes", "on")
 
 
+async def _send_term_output(message: Message, stdout_bytes: bytes, stderr_bytes: bytes) -> None:
+    """Reply with a command's combined output: inline, as a file when too long, or "No Output"."""
+    stdout_text = stdout_bytes.decode("utf-8", errors="replace").strip()
+    stderr_text = stderr_bytes.decode("utf-8", errors="replace").strip()
+    combined_parts = [chunk for chunk in (stdout_text, stderr_text) if chunk]
+    output = "\n".join(combined_parts)
+
+    if not output:
+        await message.reply_text("**Output:**\n`No Output`")
+        return
+
+    formatted_html = f"<b>Output:</b>\n<pre>{html.escape(output)}</pre>"
+    if len(formatted_html) > 4096:
+        with io.BytesIO(output.encode("utf-8")) as out_buf:
+            out_buf.name = "output.txt"
+            await message.reply_document(
+                document=out_buf,
+                caption="`Output file`",
+            )
+        return
+
+    await message.reply_text(formatted_html, parse_mode=ParseMode.HTML)
+
+
 @on_command("term", "termwait", only=OWNER_ONLY)
 async def terminal(_client: Client, message: Message):
     """Execute shell command asynchronously (60s timeout for /term; unbounded for /termwait)."""
@@ -1367,26 +1401,7 @@ async def terminal(_client: Client, message: Message):
         )
         return
 
-    stdout_text = stdout_bytes.decode("utf-8", errors="replace").strip()
-    stderr_text = stderr_bytes.decode("utf-8", errors="replace").strip()
-    combined_parts = [chunk for chunk in (stdout_text, stderr_text) if chunk]
-    output = "\n".join(combined_parts)
-
-    if not output:
-        await message.reply_text("**Output:**\n`No Output`")
-        return
-
-    formatted_html = f"<b>Output:</b>\n<pre>{html.escape(output)}</pre>"
-    if len(formatted_html) > 4096:
-        with io.BytesIO(output.encode("utf-8")) as out_buf:
-            out_buf.name = "output.txt"
-            await message.reply_document(
-                document=out_buf,
-                caption="`Output file`",
-            )
-        return
-
-    await message.reply_text(formatted_html, parse_mode=ParseMode.HTML)
+    await _send_term_output(message, stdout_bytes, stderr_bytes)
 
 
 def _resolve_target_user_id(message: Message) -> int | None:

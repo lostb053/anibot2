@@ -3472,17 +3472,26 @@ def _media_inline_rows(
     return rows
 
 
-def _media_inline_article(item: dict, media_type: str, bot_handle: str) -> InlineQueryResultArticle:
-    """Build one inline result card for an anime or manga search hit."""
-    media_id = item.get("id")
-    titles = item.get("title") or {}
+def _inline_titles(titles: dict) -> tuple[str, str | None, str | None]:
+    """(main title, English title, native title) of an inline search hit."""
     romaji = titles.get("romaji") or titles.get("english") or "Unknown"
-    english = titles.get("english")
-    native = titles.get("native")
-    flag = country_to_flag(item.get("countryOfOrigin"))
+    return romaji, titles.get("english"), titles.get("native")
+
+
+def _inline_format_status_score(item: dict) -> tuple[str, str, str]:
+    """Format, status and "NN%" score of an inline search hit, "N/A" when missing."""
     fmt = item.get("format") or "N/A"
     status = item.get("status") or "N/A"
     score = f"{item['averageScore']}%" if item.get("averageScore") is not None else "N/A"
+    return fmt, status, score
+
+
+def _media_inline_article(item: dict, media_type: str, bot_handle: str) -> InlineQueryResultArticle:
+    """Build one inline result card for an anime or manga search hit."""
+    media_id = item.get("id")
+    romaji, english, native = _inline_titles(item.get("title") or {})
+    flag = country_to_flag(item.get("countryOfOrigin"))
+    fmt, status, score = _inline_format_status_score(item)
     genres = ", ".join(islice(item.get("genres") or (), 5))
     synopsis = _clean_inline_text(item.get("description"), max_length=350)
     banner_url = f"https://img.anili.st/media/{media_id}"
@@ -3602,20 +3611,27 @@ async def _inline_search_character(search_arg: str) -> list[InlineQueryResultArt
 
 def _staff_credits_and_roles(person: dict) -> tuple[list[str], list[str]]:
     """Return ("Title (role)" credit_lines without adult media, voiced character names)."""
-    credit_lines: list[str] = []
-    for edge in ((person.get("staffMedia") or {}).get("edges")) or []:
-        node = (edge or {}).get("node") or {}
-        if node.get("isAdult"):
-            continue
-        romaji = (node.get("title") or {}).get("romaji")
-        if romaji:
-            credit_lines.append(f"{romaji} ({edge.get('staffRole') or 'Staff'})")
+    credit_lines = [
+        line for edge in ((person.get("staffMedia") or {}).get("edges")) or []
+        if (line := _staff_credit_line(edge))
+    ]
     voiced = [
         char_name
         for edge in ((person.get("characters") or {}).get("edges")) or []
         if (char_name := (((edge or {}).get("node") or {}).get("name") or {}).get("full"))
     ]
     return credit_lines, voiced
+
+
+def _staff_credit_line(edge: Any) -> str | None:
+    """The "Title (role)" line for one staffMedia edge; None for adult media or no title."""
+    node = (edge or {}).get("node") or {}
+    if node.get("isAdult"):
+        return None
+    romaji = (node.get("title") or {}).get("romaji")
+    if not romaji:
+        return None
+    return f"{romaji} ({edge.get('staffRole') or 'Staff'})"
 
 
 def _staff_inline_fields(

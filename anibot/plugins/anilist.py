@@ -43,7 +43,7 @@ import secrets
 import time
 from datetime import UTC, datetime
 from itertools import islice
-from typing import Any
+from typing import Any, TypeGuard
 
 import aiohttp
 from pyrogram import Client, filters
@@ -360,7 +360,7 @@ def _track_pic_url(photo_url: str | None) -> None:
         PIC_LS.append(photo_url)
 
 
-def _is_trackable_pic(photo_url: str | None) -> bool:
+def _is_trackable_pic(photo_url: str | None) -> TypeGuard[str]:
     """A real cover URL (not a placeholder) that isn't queued yet."""
     if not photo_url or photo_url in (failed_pic, "None"):
         return False
@@ -2892,8 +2892,8 @@ async def _fetch_card_by_id(
     return (result[0], result[1][0], result[2]) if len(result) > 2 else None
 
 
-def _iter_buttons(markup: InlineKeyboardMarkup):
-    """Every button of `markup`, row by row."""
+def _iter_buttons(markup: Any):
+    """Every button of an inline keyboard `markup`, row by row."""
     for row in markup.inline_keyboard:
         yield from row
 

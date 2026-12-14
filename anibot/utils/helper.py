@@ -15,7 +15,7 @@ from io import BytesIO
 from os.path import basename
 from time import monotonic, time
 from traceback import format_exc
-from typing import Any
+from typing import Any, cast
 from uuid import uuid4
 
 import aiofiles
@@ -697,7 +697,7 @@ def check_user(func):
         user_id = cq.from_user.id
         if await is_user_ignored(user_id):
             return
-        owner_token, is_owner, is_channel_query = _callback_owner(cq.data or "", user_id)
+        owner_token, is_owner, is_channel_query = _callback_owner(cast(str, cq.data or ""), user_id)
         if not is_owner and not await _non_owner_may_press(cq, user_id, owner_token, is_channel_query):
             return
         if user_id not in OWNER and await _callback_spam_blocked(cq, user_id):
@@ -1137,9 +1137,10 @@ async def _log_replied_media(replied: Message) -> None:
     media = replied.photo or replied.sticker or replied.animation or replied.video
     if not media:
         return
-    media_path = None
+    media_path: str | None = None
     try:
-        media_path = await anibot.download_media(media)
+        downloaded = await anibot.download_media(media)
+        media_path = downloaded if isinstance(downloaded, str) else None
         if media_path:
             await _send_log_with_retry(lambda: anibot.send_document(LOG_CHANNEL_ID, media_path))
     finally:

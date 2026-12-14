@@ -249,7 +249,7 @@ async def toggle_command_cmd(client: Client, message: Message):
     await reply_temp(message, await toggle(chat_id, current_disabled, requested_cmds))
 
 
-async def _enable_cmds(chat_id: int, current_disabled: list[str], requested_cmds: list[str]) -> str:
+async def _enable_cmds(chat_id: int | None, current_disabled: list[str], requested_cmds: list[str]) -> str:
     """Re-enable `requested_cmds` in a chat that has a disabled list; returns the reply."""
     if not any(cmd in current_disabled for cmd in requested_cmds):
         return "Command already enabled!!!"
@@ -265,7 +265,7 @@ async def _enable_cmds(chat_id: int, current_disabled: list[str], requested_cmds
     return "Command enabled!!!"
 
 
-async def _disable_cmds(chat_id: int, current_disabled: list[str], requested_cmds: list[str]) -> str:
+async def _disable_cmds(chat_id: int | None, current_disabled: list[str], requested_cmds: list[str]) -> str:
     """Add `requested_cmds` to a chat's existing disabled list; returns the reply."""
     if set(requested_cmds).issubset(current_disabled):
         return "Command already disabled!!!"

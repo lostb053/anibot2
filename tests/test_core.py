@@ -763,25 +763,25 @@ class TestHelperUtilities(unittest.TestCase):
 
     @async_test
     async def test_term_runs_noninteractive_without_stdin(self):
-        from anibot.plugins import bot
+        from anibot.plugins import bot_owner
 
         proc = mock.MagicMock(communicate=mock.AsyncMock(return_value=(b"ok", b"")))
         spawn = mock.AsyncMock(return_value=proc)
         message = types.SimpleNamespace(
             text="/termwait sudo apt-get install -y htop", caption=None, reply_text=mock.AsyncMock())
         with mock.patch.dict(os.environ, {"ALLOW_SUDO": "true"}), \
-                mock.patch.object(bot.asyncio, "create_subprocess_shell", spawn):
-            await bot.terminal.__wrapped__(mock.MagicMock(), message)
+                mock.patch.object(bot_owner.asyncio, "create_subprocess_shell", spawn):
+            await bot_owner.terminal.__wrapped__(mock.MagicMock(), message)
         self.assertEqual(spawn.await_args.args, ("sudo apt-get install -y htop",))
         kwargs = spawn.await_args.kwargs
         self.assertEqual(kwargs["env"]["DEBIAN_FRONTEND"], "noninteractive")
         self.assertEqual(kwargs["env"]["PATH"], os.environ["PATH"])
-        self.assertIs(kwargs["stdin"], bot.asyncio.subprocess.DEVNULL)
+        self.assertIs(kwargs["stdin"], bot_owner.asyncio.subprocess.DEVNULL)
         self.assertIn("ok", message.reply_text.await_args.args[0])
 
     @async_test
     async def test_term_sudo_is_opt_in(self):
-        from anibot.plugins import bot
+        from anibot.plugins import bot_owner
 
         spawn = mock.AsyncMock(return_value=mock.MagicMock(
             communicate=mock.AsyncMock(return_value=(b"ok", b""))))
@@ -796,8 +796,8 @@ class TestHelperUtilities(unittest.TestCase):
             spawn.reset_mock()
             message = types.SimpleNamespace(text=f"/termwait {cmd}", caption=None, reply_text=mock.AsyncMock())
             with mock.patch.dict(os.environ, {"ALLOW_SUDO": allow}), \
-                    mock.patch.object(bot.asyncio, "create_subprocess_shell", spawn):
-                await bot.terminal.__wrapped__(mock.MagicMock(), message)
+                    mock.patch.object(bot_owner.asyncio, "create_subprocess_shell", spawn):
+                await bot_owner.terminal.__wrapped__(mock.MagicMock(), message)
             self.assertEqual(spawn.await_count, int(runs), cmd)
             if not runs:
                 self.assertIn("ALLOW_SUDO=true", message.reply_text.await_args.args[0])
@@ -806,7 +806,7 @@ class TestHelperUtilities(unittest.TestCase):
     def test_term_timeout_stops_the_whole_process_group(self):
         import asyncio
 
-        from anibot.plugins import bot
+        from anibot.plugins import bot_owner
 
         # The shell exits at once; its background child traps TERM and needs 0.5s to clean up.
         marker = Path(tempfile.mkdtemp()) / "cleaned"
@@ -817,12 +817,12 @@ class TestHelperUtilities(unittest.TestCase):
                 f'sh -c "{script}" & exit 0', start_new_session=True,
                 stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
             await asyncio.sleep(0.3)
-            return proc.pid, await bot._stop_process_group(proc)
+            return proc.pid, await bot_owner._stop_process_group(proc)
 
         pgid, stopped = asyncio.run(run())
         self.assertTrue(stopped)
         self.assertTrue(marker.exists(), "SIGKILL came before the TERM grace period")
-        self.assertFalse(bot._group_has_live_process(pgid))
+        self.assertFalse(bot_owner._group_has_live_process(pgid))
 
     @async_test
     async def test_stats_counts_current_collections_and_anibot2_repo(self):

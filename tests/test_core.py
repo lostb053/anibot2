@@ -4971,9 +4971,12 @@ class TestRichMessages(unittest.TestCase):
         from anibot.plugins import anilist_inline
 
         keyboard = SimpleNamespace(name="keyboard")
+        plain_keyboard = SimpleNamespace(name="plain_keyboard")
         rich = SimpleNamespace(name="rich")
         plain = SimpleNamespace(name="plain")
-        article = SimpleNamespace(input_message_content=rich, reply_markup=keyboard, plain_fallback=(plain, None))
+        # No plain keyboard: the original one is kept. With one: it replaces the original.
+        kept = SimpleNamespace(input_message_content=rich, reply_markup=keyboard, plain_fallback=(plain, None))
+        swapped = SimpleNamespace(input_message_content=rich, reply_markup=None, plain_fallback=(plain, plain_keyboard))
         sent = []
 
         async def answer(results, cache_time, is_personal):
@@ -4983,8 +4986,11 @@ class TestRichMessages(unittest.TestCase):
                 raise anilist_inline.RPCError()
 
         query = SimpleNamespace(answer=answer)
-        _drive(anilist_inline._answer_inline(query, [article], 0, True))
-        self.assertEqual(sent, [([(rich, keyboard)], 0, True), ([(plain, keyboard)], 0, True)])
+        _drive(anilist_inline._answer_inline(query, [kept, swapped], 0, True))
+        self.assertEqual(sent, [
+            ([(rich, keyboard), (rich, None)], 0, True),
+            ([(plain, keyboard), (plain, plain_keyboard)], 0, True),
+        ])
 
     def test_user_stats_become_one_table_per_section(self):
         from anibot.plugins import anilist_inline

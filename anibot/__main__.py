@@ -113,7 +113,8 @@ async def _start_oauth_server() -> web.AppRunner:
     runner = web.AppRunner(app)
     await runner.setup()
     port = _parse_port(os.environ.get("PORT", "5000"))
-    site = web.TCPSite(runner, "0.0.0.0", port)
+    # The bot runs in a container; the callback server must listen on every interface to be reachable.
+    site = web.TCPSite(runner, "0.0.0.0", port)  # nosec B104
     await site.start()
     logger.info("OAuth callback server listening on 0.0.0.0:%s", port)
     return runner

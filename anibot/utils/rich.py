@@ -17,7 +17,7 @@ import html
 import logging
 import os
 import re
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from contextlib import suppress
 from typing import Any
 
@@ -381,6 +381,31 @@ _BULLET_LINE = re.compile(r"^[•⚬▸➤]\s*(?P<item>.+)$")
 _NUMBERED_LINE = re.compile(r"^(?P<num>\d+)\.\s+(?P<item>.+)$")
 
 
+def _split_listing(
+    lines: list[str], convert: Callable[[str], str]
+) -> tuple[list[str], list[str], int | None, list[str]]:
+    """(lines before the list, list items, first number of a numbered list, lines after it)."""
+    items: list[str] = []
+    ordered_start: int | None = None
+    before: list[str] = []
+    after: list[str] = []
+    for line in lines:
+        if not line:
+            continue
+        bullet = _BULLET_LINE.match(line)
+        numbered = _NUMBERED_LINE.match(line)
+        match = bullet or numbered
+        if match and not after:
+            if numbered and ordered_start is None and not items:
+                ordered_start = int(numbered["num"])
+            items.append(convert(match["item"]))
+        elif items:
+            after.append(convert(line))
+        else:
+            before.append(convert(line))
+    return before, items, ordered_start, after
+
+
 def listing_to_rich(text: str, *, is_html: bool = False, level: int = 3) -> str:
     """Turn a bot listing into a heading, a bullet/numbered list and a footer.
 
@@ -397,24 +422,7 @@ def listing_to_rich(text: str, *, is_html: bool = False, level: int = 3) -> str:
     for tag in ("<b>", "</b>"):
         title_html = title_html.replace(tag, "")
 
-    items: list[str] = []
-    ordered_start: int | None = None
-    before: list[str] = []
-    after: list[str] = []
-    for line in lines[1:]:
-        if not line:
-            continue
-        bullet = _BULLET_LINE.match(line)
-        numbered = _NUMBERED_LINE.match(line)
-        match = bullet or numbered
-        if match and not after:
-            if numbered and ordered_start is None and not items:
-                ordered_start = int(numbered["num"])
-            items.append(convert(match["item"]))
-        elif items:
-            after.append(convert(line))
-        else:
-            before.append(convert(line))
+    before, items, ordered_start, after = _split_listing(lines[1:], convert)
     return join(
         heading(title_html, level),
         *(paragraph(line) for line in before),

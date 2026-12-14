@@ -459,6 +459,22 @@ def store_card_extras(media_data: dict[str, Any], kind: str) -> None:
         CARD_EXTRAS.pop(str(media_id), None)
 
 
+def _usable_link_url(link: Any, seen: set[str]) -> str | None:
+    """An enabled external link's http(s) URL not listed yet, else None."""
+    if not isinstance(link, dict) or link.get("isDisabled"):
+        return None
+    url = str(link.get("url") or "")
+    if not url.startswith(("http://", "https://")) or url in seen:
+        return None
+    return url
+
+
+def _streaming_button(url: str, site_name: str, language: Any) -> str:
+    """A "Where to watch" link button: the site, plus its language when AniList gives one."""
+    label = site_name + (f" · {language}" if language else "")
+    return f'<tg-button type="url" url="{html_escape(url, quote=True)}">{html_escape(label)}</tg-button>'
+
+
 def _external_links_rich(media_data: dict[str, Any], kind: str = "anime") -> str | None:
     """Collapsible External links: Where to watch as link buttons, then an Other links table."""
     streaming: list[str] = []
@@ -471,18 +487,13 @@ def _external_links_rich(media_data: dict[str, Any], kind: str = "anime") -> str
     if mal_id:
         others.append((_link_cell(f"https://myanimelist.net/{kind}/{mal_id}", "MyAnimeList"), "Info"))
     for link in media_data.get("externalLinks") or []:
-        if not isinstance(link, dict) or link.get("isDisabled"):
-            continue
-        url = str(link.get("url") or "")
-        if not url.startswith(("http://", "https://")) or url in seen:
+        url = _usable_link_url(link, seen)
+        if url is None:
             continue
         seen.add(url)
         site_name = str(link.get("site") or "Link")
         if link.get("type") == "STREAMING":
-            label = site_name + (f" · {link['language']}" if link.get("language") else "")
-            streaming.append(
-                f'<tg-button type="url" url="{html_escape(url, quote=True)}">{html_escape(label)}</tg-button>'
-            )
+            streaming.append(_streaming_button(url, site_name, link.get("language")))
         else:
             type_label = html_escape(str(link.get("type") or "").title() or "–")
             others.append((_link_cell(url, site_name), type_label))

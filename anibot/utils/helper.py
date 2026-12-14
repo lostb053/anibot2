@@ -1220,6 +1220,59 @@ def _pagination_buttons(
     return [row] if row else []
 
 
+def _media_info_rows(
+    media: str, result: list | tuple, suffix: str, auth: bool, user: int | str, hide_adult: bool
+) -> list:
+    """The info rows at the top of a `get_btns` keyboard (Characters, Description, More Info...)."""
+    buttons: list = []
+    if media == "ANIME" and not hide_adult:
+        buttons.append([
+            InlineKeyboardButton(
+                "Characters",
+                callback_data=_checked_cb(
+                    f"char_{result[2][0]}_ANI{suffix}_{auth}_1_{user}"
+                ),
+            ),
+            InlineKeyboardButton(
+                "Description",
+                callback_data=_checked_cb(
+                    f"desc_{result[2][0]}_ANI{suffix}_{auth}_{user}"
+                ),
+            ),
+            InlineKeyboardButton(
+                "List Series",
+                callback_data=_checked_cb(
+                    f"ls_{result[2][0]}_ANI{suffix}_{auth}_{user}"
+                ),
+            ),
+        ])
+    elif media == "CHARACTER":
+        buttons.append([
+            InlineKeyboardButton(
+                "Description",
+                callback_data=_checked_cb(
+                    f"desc_{result[2][0]}_CHAR{suffix}_{auth}_{user}"
+                ),
+            )
+        ])
+        buttons.append([
+            InlineKeyboardButton(
+                "List Series",
+                callback_data=_checked_cb(
+                    f"lsc_{result[2][0]}{suffix}_{auth}_{user}"
+                ),
+            )
+        ])
+    elif media == "SCHEDULED":
+        buttons.extend(_scheduled_buttons(result[0], user))
+    elif media == "MANGA" and not hide_adult:
+        buttons.append([InlineKeyboardButton("More Info", url=result[1][2])])
+    elif media == "AIRING" and not hide_adult:
+        buttons.append([InlineKeyboardButton("More Info", url=result[1][0])])
+
+    return buttons
+
+
 def get_btns(
     media: str,
     user: int | str,
@@ -1252,54 +1305,9 @@ def get_btns(
     in `utils/tg.py` (`nav_row`, `page_nav_row`, `tab_button`) instead of being
     folded into this function.
     """
-    buttons = []
     query_suffix = f"_{list_query}" if list_query is not None else ""
     page_suffix = f"_{list_page}" if list_page is not None else ""
-    if media == "ANIME" and not hide_adult:
-        buttons.append([
-            InlineKeyboardButton(
-                "Characters",
-                callback_data=_checked_cb(
-                    f"char_{result[2][0]}_ANI{query_suffix}{page_suffix}_{auth}_1_{user}"
-                ),
-            ),
-            InlineKeyboardButton(
-                "Description",
-                callback_data=_checked_cb(
-                    f"desc_{result[2][0]}_ANI{query_suffix}{page_suffix}_{auth}_{user}"
-                ),
-            ),
-            InlineKeyboardButton(
-                "List Series",
-                callback_data=_checked_cb(
-                    f"ls_{result[2][0]}_ANI{query_suffix}{page_suffix}_{auth}_{user}"
-                ),
-            ),
-        ])
-    elif media == "CHARACTER":
-        buttons.append([
-            InlineKeyboardButton(
-                "Description",
-                callback_data=_checked_cb(
-                    f"desc_{result[2][0]}_CHAR{query_suffix}{page_suffix}_{auth}_{user}"
-                ),
-            )
-        ])
-        buttons.append([
-            InlineKeyboardButton(
-                "List Series",
-                callback_data=_checked_cb(
-                    f"lsc_{result[2][0]}{query_suffix}{page_suffix}_{auth}_{user}"
-                ),
-            )
-        ])
-    elif media == "SCHEDULED":
-        buttons.extend(_scheduled_buttons(result[0], user))
-    elif media == "MANGA" and not hide_adult:
-        buttons.append([InlineKeyboardButton("More Info", url=result[1][2])])
-    elif media == "AIRING" and not hide_adult:
-        buttons.append([InlineKeyboardButton("More Info", url=result[1][0])])
-
+    buttons = _media_info_rows(media, result, f"{query_suffix}{page_suffix}", auth, user, hide_adult)
     if auth is True and media != "SCHEDULED" and not hide_adult:
         buttons.append(
             get_auth_btns(media, user, result[2], list_page=list_page, list_query=list_query)

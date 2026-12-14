@@ -466,7 +466,8 @@ async def caption_to_html(caption: str, parse_mode: ParseMode | None = None) -> 
     entities = [
         entity
         for entity in [
-            await MessageEntity._parse(None, raw_entity, {})
+            # kurigram has no public parser for raw entities.
+            await MessageEntity._parse(None, raw_entity, {})  # skipcq: PYL-W0212
             for raw_entity in parsed.get("entities") or []
         ]
         if entity is not None

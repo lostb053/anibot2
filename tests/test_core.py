@@ -146,7 +146,7 @@ def _install_pyrogram_client() -> None:
     pyrogram = _register("pyrogram", types.ModuleType("pyrogram"))
 
     class Client:
-        def __init__(self, name="client", *args, **kwargs):
+        def __init__(self, name="client", **kwargs):
             self.name = name
             self.me = None
 
@@ -198,8 +198,8 @@ def _install_pyrogram_errors() -> None:
         pass
 
     class FloodWait(RPCError):
-        def __init__(self, value: int = 0, *args):
-            super().__init__(value, *args)
+        def __init__(self, value: int = 0):
+            super().__init__(value)
             self.value = value
 
     errors_mod.RPCError = RPCError
@@ -2041,14 +2041,14 @@ class TestResourceUse(unittest.TestCase):
             {"name": "Nudity", "category": "Sexual", "isAdult": True},
         ]}}
         fetch = mock.AsyncMock(return_value=tax)
-        previous = webapp._taxonomy_source
-        webapp._taxonomy_source = dp.get_taxonomy_response
+        previous = webapp._taxonomy_source["source"]
+        webapp._taxonomy_source["source"] = dp.get_taxonomy_response
         try:
             with mock.patch.object(dp._core, "query_anilist_graphql", fetch):
                 self.assertEqual(await dp._fetch_tag_catalog(), (["Isekai"], ["Nudity"], {"nudity"}))
                 body = await webapp.op_taxonomy({}, 42, mock.AsyncMock(side_effect=AssertionError))
         finally:
-            webapp._taxonomy_source = previous
+            webapp._taxonomy_source["source"] = previous
             dp.clear_reference_caches()
         fetch.assert_awaited_once()
         self.assertEqual(body["genres"], ["Action"])
@@ -3804,7 +3804,7 @@ class TestWebApp(unittest.TestCase):
 
         self.wa = webapp
         self.wa._calls.clear()
-        self.wa._last_sweep = float("-inf")
+        self.wa._last_sweep["at"] = float("-inf")
         self.wa.clear_taxonomy_cache()
         self.now = 1_800_000_000
         self.init = _signed_init_data(self.SIGNING_KEY, {"id": 42, "first_name": "A"}, self.now, query_id="q")
@@ -5190,7 +5190,7 @@ class TestRichMessages(unittest.TestCase):
                 mock.patch.object(anilist, "_resolve_auth_user", mock.AsyncMock(return_value=9)), \
                 mock.patch.object(anilist, "_refresh_media_message", mock.AsyncMock()) as refresh:
             _drive(anilist.list_update_anilist_btn.__wrapped__(None, cq))
-        fetch.assert_awaited_once_with("ANIME", 101, None, None, 9, 123, -5)
+        fetch.assert_awaited_once_with("ANIME", 101, None, None, 9, 123)
         self.assertTrue(refresh.await_args.kwargs["buttons"].inline_keyboard[0][0].callback_data.startswith("lsas_"))
 
     def test_progress_picker_steps_inside_the_card_without_fetching(self):

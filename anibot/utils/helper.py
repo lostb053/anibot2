@@ -871,7 +871,7 @@ async def _convert_or_fail(
 
 
 async def media_to_image(
-    client, message: Message, status_msg: Message, replied: Message
+    client, _message: Message, status_msg: Message, replied: Message
 ) -> str | None:
     """Download photo/sticker/GIF/video and return a local image path for reverse search."""
     media = (

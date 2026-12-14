@@ -27,7 +27,6 @@ from pyrogram.errors import (
     MessageNotModified,
     PeerIdInvalid,
     RPCError,
-    UserNotParticipant,
 )
 from pyrogram.types import (
     CallbackQuery,
@@ -201,7 +200,7 @@ async def _is_chat_admin(client: Client, chat_id: int, message: Message) -> bool
             return True
         try:
             member = await client.get_chat_member(chat_id, user_id)
-        except (UserNotParticipant, PeerIdInvalid, RPCError):
+        except RPCError:  # UserNotParticipant, PeerIdInvalid included
             return False
         return member.status in (ADMINISTRATOR, CHAT_OWNER)
 
@@ -283,7 +282,7 @@ async def _disable_cmds(chat_id: int | None, current_disabled: list[str], reques
 
 
 @on_command("disabled", only=NOT_PRIVATE)
-async def list_disabled(client: Client, message: Message):
+async def list_disabled(_client: Client, message: Message):
     """List all disabled commands in the current group."""
     disabled_doc = await DISABLED_CMDS.find_one({"_id": message.chat.id})
     raw_cmds = (disabled_doc or {}).get("cmd_list", "").strip()
@@ -766,7 +765,7 @@ async def _send_webapp_button(message: Message) -> None:
 
 
 @on_command("app")
-async def app_cmd(client: Client, message: Message):
+async def app_cmd(_client: Client, message: Message):
     """Open the Telegram Mini App."""
     await _send_webapp_button(message)
 
@@ -885,7 +884,7 @@ async def connect_(client: Client, message: Message):
 
 
 @on_command("connected")
-async def connected_cmd(client: Client, message: Message):
+async def connected_cmd(_client: Client, message: Message):
     """List the chats the sender has connected; in a group, say who connected it."""
     if not message.from_user:
         await message.reply_text(_CONNECT_ANON_TEXT)
@@ -934,7 +933,7 @@ async def connected_cmd(client: Client, message: Message):
 
 
 @on_button(r"^help_(.*)")
-async def help_dicc_parser(client: Client, cq: CallbackQuery):
+async def help_dicc_parser(_client: Client, cq: CallbackQuery):
     """Show help text for a selected category."""
     parts = callback_text(cq).split("_")
     if len(parts) < 3:
@@ -953,7 +952,7 @@ async def help_dicc_parser(client: Client, cq: CallbackQuery):
 
 
 @on_button(r"^hlplist_(.*)")
-async def help_list_parser(client: Client, cq: CallbackQuery):
+async def help_list_parser(_client: Client, cq: CallbackQuery):
     """Return to the main help category keyboard."""
     await cq.answer()
     user_id = callback_text(cq).split("_")[-1]
@@ -981,7 +980,7 @@ _STATS_REPO = "lostb053/anibot2"
 
 
 @on_command("stats", only=OWNER_ONLY)
-async def stats_(client: Client, message: Message):
+async def stats_(_client: Client, message: Message):
     """Report database collection counts, GitHub repo metrics, and bot latency."""
     start_ts = time.perf_counter()
     status_msg = cast(Message, await message.reply_text("Collecting Stats!!!"))
@@ -1126,7 +1125,7 @@ async def set_topic_cmd(client: Client, message: Message):
 
 
 @on_command("resetcache", only=OWNER_ONLY)
-async def reset_cache_cmd(client: Client, message: Message):
+async def reset_cache_cmd(_client: Client, message: Message):
     """Owner-only: clear in-memory reference and guard caches; each refills on next use.
 
     Caches that hold the state behind buttons already sent (search pages, trace.moe
@@ -1144,7 +1143,7 @@ async def reset_cache_cmd(client: Client, message: Message):
 
 
 @on_command("ping")
-async def pong_(client: Client, message: Message):
+async def pong_(_client: Client, message: Message):
     """Check bot responsiveness and round-trip edit latency."""
     start_ts = time.perf_counter()
     ping_msg = await message.reply_text("Ping...")
@@ -1165,7 +1164,7 @@ async def feed_(client: Client, message: Message):
                 owner_mention = (
                     f'<a href="tg://user?id={OWNER[0]}">{html.escape(owner_user.first_name)}</a>'
                 )
-        except (PeerIdInvalid, RPCError, IndexError):
+        except (RPCError, IndexError):  # PeerIdInvalid is an RPCError
             owner_mention = None
 
     # HTML with the chat escaped, so Markdown markers in an invite link (e.g. "__") stay intact.
@@ -1314,7 +1313,7 @@ def _sudo_allowed() -> bool:
 
 
 @on_command("term", "termwait", only=OWNER_ONLY)
-async def terminal(client: Client, message: Message):
+async def terminal(_client: Client, message: Message):
     """Execute shell command asynchronously (60s timeout for /term; unbounded for /termwait)."""
     raw_text = message.text or message.caption or ""
     parts = raw_text.split(None, 1)
@@ -1403,7 +1402,7 @@ def _resolve_target_user_id(message: Message) -> int | None:
 
 
 @on_command("ban", only=OWNER_ONLY, edited=False)
-async def ban_user_cmd(client: Client, message: Message):
+async def ban_user_cmd(_client: Client, message: Message):
     """Blacklist a user from using the bot by reply or user ID."""
     target_id = _resolve_target_user_id(message)
     if target_id is None:
@@ -1421,7 +1420,7 @@ async def ban_user_cmd(client: Client, message: Message):
 
 
 @on_command("unban", only=OWNER_ONLY, edited=False)
-async def unban_user_cmd(client: Client, message: Message):
+async def unban_user_cmd(_client: Client, message: Message):
     """Remove a user from the bot blacklist by reply or user ID."""
     target_id = _resolve_target_user_id(message)
     if target_id is None:

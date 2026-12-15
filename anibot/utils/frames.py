@@ -11,7 +11,7 @@ from pyrogram.types import InputMediaPhoto, InputRichMessageMedia, Message, Phot
 
 from .. import DOWN_PATH
 from . import rich
-from .convert import communicate_or_kill, media_to_image, take_screen_shot
+from .convert import TOO_BIG_TEXT, communicate_or_kill, media_to_image, media_too_big, take_screen_shot
 from .helper import rand_key
 
 logger = logging.getLogger(__name__)
@@ -78,6 +78,10 @@ async def extract_frames(
     if not is_video_media:
         single = await media_to_image(client, message, status_msg, replied)
         return [single] if single else []
+
+    if media_too_big(replied.video or replied.animation or replied.sticker):
+        await _show_failure(status_msg, TOO_BIG_TEXT)
+        return []
 
     os.makedirs(DOWN_PATH, exist_ok=True)
     downloaded = await client.download_media(

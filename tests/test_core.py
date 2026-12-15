@@ -1292,6 +1292,15 @@ class TestMediaToImage(unittest.TestCase):
     def _sticker(file_name="s.webp", animated=False, video=False):
         return SimpleNamespace(file_name=file_name, is_animated=animated, is_video=video)
 
+    def test_media_over_10_mb_is_not_downloaded(self):
+        big = self._replied(video=SimpleNamespace(file_size=self.convert.MAX_MEDIA_BYTES + 1))
+        suffix, edits, leftovers, _ = self._run(big)
+        self.assertIsNone(suffix)
+        self.assertEqual(edits, [self.convert.TOO_BIG_TEXT])
+        self.assertEqual(leftovers, [])
+        self.assertFalse(self.convert.media_too_big(SimpleNamespace(file_size=self.convert.MAX_MEDIA_BYTES)))
+        self.assertFalse(self.convert.media_too_big(object()))
+
     def test_branches(self):
         photo = self._replied(photo=object())
         tgs = self._replied(sticker=self._sticker("a.tgs", animated=True))

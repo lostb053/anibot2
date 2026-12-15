@@ -19,6 +19,17 @@ from .helper import (
 SUBPROCESS_TIMEOUT = 60.0
 
 
+# /reverse and /sauce search one frame: a bigger file is not downloaded at all.
+MAX_MEDIA_BYTES = 10 * 1024 * 1024
+TOO_BIG_TEXT = "That file is over 10 MB. Send a smaller one."
+
+
+def media_too_big(media) -> bool:
+    """True when Telegram reports the media as larger than MAX_MEDIA_BYTES."""
+    size = getattr(media, "file_size", None)
+    return isinstance(size, int) and size > MAX_MEDIA_BYTES
+
+
 async def communicate_or_kill(
     process: asyncio.subprocess.Process, seconds: float = SUBPROCESS_TIMEOUT
 ) -> tuple[bytes, bytes]:
@@ -138,6 +149,9 @@ async def media_to_image(
     )
     if not media:
         await _fail_status(status_msg, "Media Type Is Invalid !")
+        return None
+    if media_too_big(media):
+        await _fail_status(status_msg, TOO_BIG_TEXT)
         return None
 
     os.makedirs(DOWN_PATH, exist_ok=True)

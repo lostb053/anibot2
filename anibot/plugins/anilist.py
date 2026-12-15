@@ -162,6 +162,7 @@ from .anilist_common import (
     _extract_media_photo_and_caption,
     _fetch_media_result,
     _handle_paginated_media_search,
+    _hides_adult_result,
     _is_result_adult,
     _is_user_authorized,
     _mark_group_on,
@@ -864,11 +865,6 @@ async def list_tags_genres_cmd(_client: Client, message: Message):
 # ---------------------------------------------------------------------------
 
 
-async def _blocks_adult_page(media_type: str, chat_id: int, result) -> bool:
-    """True when this chat filters 18+ and the page shows an 18+ anime or manga."""
-    return media_type != "CHARACTER" and await is_sfw_chat(chat_id) and _is_result_adult(result)
-
-
 @on_button(r"^page_(.*)")
 async def page_btn(_client: Client, cq: CallbackQuery):
     """Paginate `/anilist`, `/manga`, `/character`, and `/airing` search results."""
@@ -894,7 +890,7 @@ async def page_btn(_client: Client, cq: CallbackQuery):
         await cq.answer("No more results available!!!", show_alert=True)
         return
 
-    hide_adult = await _blocks_adult_page(media_type, chat_id, result)
+    hide_adult = await _hides_adult_result(media_type != "CHARACTER", chat_id, result)
     buttons = get_btns(
         media_type,
         list_query=query_key,

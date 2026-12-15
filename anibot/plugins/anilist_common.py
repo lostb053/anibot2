@@ -505,6 +505,11 @@ def _search_fetcher(media_type: str) -> Callable[..., Awaitable[Any]]:
     return get_character if media_type == "CHARACTER" else get_airing
 
 
+async def _hides_adult_result(filterable: bool, chat_id: int, result) -> bool:
+    """True when `result` is 18+, this chat filters 18+, and the command filters at all."""
+    return filterable and await is_sfw_chat(chat_id) and _is_result_adult(result)
+
+
 async def _handle_paginated_media_search(
     message: Message,
     *,
@@ -529,7 +534,7 @@ async def _handle_paginated_media_search(
         await reply_temp(message, result[0])
         return
 
-    hide_adult = sfw_caption is not None and await is_sfw_chat(chat_id) and _is_result_adult(result)
+    hide_adult = await _hides_adult_result(sfw_caption is not None, chat_id, result)
     buttons = get_btns(
         media_type,
         list_query=query_key,

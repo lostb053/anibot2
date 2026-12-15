@@ -562,7 +562,7 @@ class TestAniListButtons(unittest.TestCase):
                     _patch_anilist("_ensure_cached_query", mock.AsyncMock(return_value="q")), \
                     _patch_anilist("_resolve_auth_user", mock.AsyncMock(return_value=9)), \
                     _patch_anilist(fetcher_name, mock.AsyncMock(return_value=("pic", "cap", 1))) as fetch, \
-                    mock.patch.object(self.al, "is_sfw_chat", mock.AsyncMock(return_value=False)), \
+                    _patch_anilist("is_sfw_chat", mock.AsyncMock(return_value=False)), \
                     mock.patch.object(self.al, "get_btns", return_value="BTNS") as btns, \
                     mock.patch.object(self.al, "_extract_media_photo_and_caption", return_value=("pic", "cap")), \
                     _patch_anilist("_edit_media_safe", mock.AsyncMock()) as edit:
@@ -580,8 +580,8 @@ class TestAniListButtons(unittest.TestCase):
         with _patch_anilist("_ensure_cached_query", mock.AsyncMock(return_value="q")), \
                 _patch_anilist("_resolve_auth_user", mock.AsyncMock(return_value=9)), \
                 _patch_anilist("get_anilist", mock.AsyncMock(side_effect=[("a", "b"), ["x"]])), \
-                mock.patch.object(self.al, "is_sfw_chat", mock.AsyncMock(return_value=True)), \
-                mock.patch.object(self.al, "_is_result_adult", return_value=True), \
+                _patch_anilist("is_sfw_chat", mock.AsyncMock(return_value=True)), \
+                _patch_anilist("_is_result_adult", return_value=True), \
                 mock.patch.object(self.al, "get_btns", return_value="BTNS") as btns, \
                 _patch_anilist("_edit_media_safe", mock.AsyncMock()) as edit:
             cq = _callback("page_ANIME_key_1_False_42")

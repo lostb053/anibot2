@@ -217,6 +217,24 @@ async def _is_chat_owner(client: Client, chat_id: int, user_id: int) -> bool:
     return member.status == CHAT_OWNER
 
 
+def _toggle_request(message: Message) -> tuple[bool, list[str]]:
+    """(is /enable, the commands named after it, de-duplicated and lower-cased)."""
+    parts = (message.text or message.caption or "").split(None, 1)
+    is_enable = "enable" in parts[0].lower()
+    requested = parts[1].lower().split() if len(parts) == 2 else []
+    return is_enable, list(dict.fromkeys(requested))
+
+
+async def _first_toggle(message: Message, chat_id: int | None, is_enable: bool, requested_cmds: list[str]) -> None:
+    """Handle /enable or /disable in a chat that has no disabled commands yet."""
+    if is_enable:
+        await reply_temp(message, "Command already enabled!!!")
+        return
+    await DISABLED_CMDS.insert_one({"_id": chat_id, "cmd_list": " ".join(requested_cmds)})
+    invalidate_disabled_cmds_cache(chat_id)
+    await reply_temp(message, "Command disabled!!!")
+
+
 @on_command("disable", "enable", only=NOT_PRIVATE)
 async def toggle_command_cmd(client: Client, message: Message):
     """Enable or disable specific bot commands in a group chat."""
@@ -224,26 +242,18 @@ async def toggle_command_cmd(client: Client, message: Message):
     if not await _is_chat_admin(client, chat_id, message):
         return
 
-    parts = (message.text or message.caption or "").split(None, 1)
-    is_enable = "enable" in parts[0].lower()
-    if len(parts) < 2 or not parts[1].strip():
+    is_enable, requested_cmds = _toggle_request(message)
+    if not requested_cmds:
         action_word = "enabled" if is_enable else "disabled"
         await reply_temp(message, f"No command specified to be {action_word}!!!")
         return
-
-    requested_cmds = list(dict.fromkeys(parts[1].lower().split()))
     if not set(requested_cmds).issubset(CMD):
         await message.reply_text("Hee, is that a command?!")
         return
 
     disabled_doc = await DISABLED_CMDS.find_one({"_id": chat_id})
     if disabled_doc is None:
-        if is_enable:
-            await reply_temp(message, "Command already enabled!!!")
-            return
-        await DISABLED_CMDS.insert_one({"_id": chat_id, "cmd_list": " ".join(requested_cmds)})
-        invalidate_disabled_cmds_cache(chat_id)
-        await reply_temp(message, "Command disabled!!!")
+        await _first_toggle(message, chat_id, is_enable, requested_cmds)
         return
 
     current_disabled = disabled_doc.get("cmd_list", "").split()
@@ -338,17 +348,9 @@ async def _purge_group(group_id) -> None:
     forget_known_group(group_id)
 
 
-@on_command("dbcleanup", only=OWNER_ONLY)
-async def db_cleanup(client: Client, message: Message):
-    """Prune unreachable groups and invalid/pending authorized users from MongoDB."""
-    removed_count = 0
+async def _prune_gone_groups(client: Client) -> list[str]:
+    """Purge every group the bot can no longer reach; returns the removed group documents."""
     removed_groups: list[str] = []
-    start_ts = time.perf_counter()
-    status_msg = await message.reply_text("Starting database cleanup in 5 seconds")
-    ping_ms = (time.perf_counter() - start_ts) * 1000
-    await asyncio.sleep(5)
-
-    await status_msg.edit_text("Checking 1st collection!!!")
     # Read each collection fully before the slow loop below (2s+ per entry):
     # a MongoDB cursor left idle that long times out, and deleting while a
     # cursor is open can skip documents.
@@ -357,61 +359,91 @@ async def db_cleanup(client: Client, message: Message):
         group_id = group_doc["_id"]
         await asyncio.sleep(2)
         if await _is_gone(client.get_chat, group_id, _GONE_CHAT_ERRORS):
-            removed_count += 1
             removed_groups.append(str(group_doc))
             await _purge_group(group_id)
+    return removed_groups
 
-    await asyncio.sleep(5)
-    await status_msg.edit_text("Checking 2nd collection!!!")
+
+async def _auth_record_is_dead(client: Client, auth_doc: dict) -> bool:
+    """A stale pending login, or a linked Telegram account that no longer exists."""
+    user_id = auth_doc.get("id")
+    if user_id == "pending":
+        # A login still within its link lifetime may be in progress: keep it.
+        return _is_stale_login(auth_doc)
+    if user_id is None:
+        return False
+    await asyncio.sleep(2)
+    return await _is_gone(client.get_users, user_id, _GONE_USER_ERRORS)
+
+
+async def _prune_dead_auth_users(client: Client) -> int:
+    """Delete dead authorization records; returns how many were removed."""
+    removed_count = 0
     # Authorization records contain credentials; report only their removal count.
     # Only `id` is needed here, so AniList tokens and login codes are never loaded.
     auth_docs = [doc async for doc in AUTH_USERS.find({}, {"id": 1, "created_at": 1})]
     for auth_doc in auth_docs:
-        user_id = auth_doc.get("id")
-        if user_id == "pending":
-            # A login still within its link lifetime may be in progress: keep it.
-            if _is_stale_login(auth_doc):
-                removed_count += 1
-                await AUTH_USERS.delete_one({"_id": auth_doc["_id"]})
-            continue
-        if user_id is None:
-            continue
-        await asyncio.sleep(2)
-        if await _is_gone(client.get_users, user_id, _GONE_USER_ERRORS):
+        if await _auth_record_is_dead(client, auth_doc):
             removed_count += 1
             await AUTH_USERS.delete_one({"_id": auth_doc["_id"]})
+    return removed_count
 
-    await asyncio.sleep(5)
+
+async def _cleanup_summary(removed_count: int, ping_ms: float) -> str:
+    """The /dbcleanup report: removed entries and the new collection sizes."""
     total_groups = await GROUPS.estimated_document_count()
     total_sfw_groups = await SFW_GROUPS.estimated_document_count()
     total_auth_users = await AUTH_USERS.estimated_document_count()
 
     if removed_count == 0:
-        summary = (
+        return (
             "Database seems to be accurate, no changes to be made!!!\n\n"
             f"**Groups:** `{total_groups}`\n"
             f"**SFW Groups:** `{total_sfw_groups}`\n"
             f"**Authorised Users:** `{total_auth_users}`\n"
             f"**Ping:** `{ping_ms:.2f} ms`"
         )
-    else:
-        summary = (
-            f"{removed_count} entries removed from database!!!\n\n"
-            "**New Data:**\n"
-            f"    __Groups:__ `{total_groups}`\n"
-            f"    __SFW Groups:__ `{total_sfw_groups}`\n"
-            f"    __Authorised Users:__ `{total_auth_users}`\n\n"
-            f"**Ping:** `{ping_ms:.2f} ms`"
-        )
+    return (
+        f"{removed_count} entries removed from database!!!\n\n"
+        "**New Data:**\n"
+        f"    __Groups:__ `{total_groups}`\n"
+        f"    __SFW Groups:__ `{total_sfw_groups}`\n"
+        f"    __Authorised Users:__ `{total_auth_users}`\n\n"
+        f"**Ping:** `{ping_ms:.2f} ms`"
+    )
 
-    if removed_groups:
-        entries_text = "\n\n".join(removed_groups)
-        if len(entries_text) > 4095:
-            with io.BytesIO(entries_text.encode("utf-8")) as entries_buf:
-                entries_buf.name = "entries.txt"
-                await status_msg.reply_document(entries_buf)
-        else:
-            await status_msg.reply_text(entries_text)
+
+async def _send_removed_groups(status_msg: Message, removed_groups: list[str]) -> None:
+    """List the removed groups under the status message, as a file when too long."""
+    if not removed_groups:
+        return
+    entries_text = "\n\n".join(removed_groups)
+    if len(entries_text) > 4095:
+        with io.BytesIO(entries_text.encode("utf-8")) as entries_buf:
+            entries_buf.name = "entries.txt"
+            await status_msg.reply_document(entries_buf)
+    else:
+        await status_msg.reply_text(entries_text)
+
+
+@on_command("dbcleanup", only=OWNER_ONLY)
+async def db_cleanup(client: Client, message: Message):
+    """Prune unreachable groups and invalid/pending authorized users from MongoDB."""
+    start_ts = time.perf_counter()
+    status_msg = await message.reply_text("Starting database cleanup in 5 seconds")
+    ping_ms = (time.perf_counter() - start_ts) * 1000
+    await asyncio.sleep(5)
+
+    await status_msg.edit_text("Checking 1st collection!!!")
+    removed_groups = await _prune_gone_groups(client)
+
+    await asyncio.sleep(5)
+    await status_msg.edit_text("Checking 2nd collection!!!")
+    removed_count = len(removed_groups) + await _prune_dead_auth_users(client)
+
+    await asyncio.sleep(5)
+    summary = await _cleanup_summary(removed_count, ping_ms)
+    await _send_removed_groups(status_msg, removed_groups)
 
     with suppress(MessageNotModified):
         await status_msg.edit_text(summary)
@@ -535,40 +567,70 @@ _START_ID_HANDLERS = {
 }
 
 
+async def _start_auth(client: Client, message: Message) -> None:
+    # /start already passed the ban and spam checks: run the body directly so
+    # this one message is not counted twice.
+    await auth_link_cmd.__wrapped__(client, message)
+
+
+async def _start_logout(client: Client, message: Message) -> None:
+    await logout_cmd.__wrapped__(client, message)
+
+
+async def _start_webapp(_client: Client, message: Message) -> None:
+    await _send_webapp_button(message)
+
+
+async def _start_help(client: Client, message: Message) -> None:
+    await _send_help(client, message)
+
+
+# `/start <payload>` deep links that take no argument.
+_START_PAYLOADS = {
+    "help": _start_help,
+    "app": _start_webapp,
+    "auth": _start_auth,
+    "logout": _start_logout,
+}
+
+
+async def _start_description(client: Client, message: Message, user_id: int, parts: list[str]) -> bool:
+    """`des_<type>_<id>[_<mode>]`: the description (or another detail) of a media card."""
+    if len(parts) < 3 or not is_int_text(parts[2]):
+        return False
+    req_mode = parts[3] if len(parts) > 3 else "desc"
+    info_result = await get_additional_info(parts[2], parts[1], req_mode)
+    await _send_info_result(
+        client, message, user_id, info_result, "No description available!!!"
+    )
+    return True
+
+
+async def _start_by_id(client: Client, message: Message, user_id: int, parts: list[str]) -> bool:
+    """`<kind>_<id>` links handled by `_START_ID_HANDLERS`."""
+    handler = _START_ID_HANDLERS.get(parts[0])
+    if handler and len(parts) >= 2 and is_int_text(parts[1]):
+        await handler(client, message, user_id, parts[1])
+        return True
+    return False
+
+
 async def _handle_start_deeplink(
     client: Client, message: Message, user_id: int, payload: str
 ) -> bool:
     """Process `/start <payload>` deep links in private chats. Returns True if handled."""
-    if payload == "help":
-        await _send_help(client, message)
-        return True
-    if payload == "app":
-        await _send_webapp_button(message)
-        return True
-    if payload in ("auth", "logout"):
-        # /start already passed the ban and spam checks: run the body directly so
-        # this one message is not counted twice.
-        handler = auth_link_cmd if payload == "auth" else logout_cmd
-        await handler.__wrapped__(client, message)
+    simple = _START_PAYLOADS.get(payload)
+    if simple:
+        await simple(client, message)
         return True
     if payload.startswith("code_"):
         await _start_code_link(message, user_id, payload.split("_", 1)[1])
         return True
 
     parts = payload.split("_")
-    if parts[0] == "des" and len(parts) >= 3 and is_int_text(parts[2]):
-        req_mode = parts[3] if len(parts) > 3 else "desc"
-        info_result = await get_additional_info(parts[2], parts[1], req_mode)
-        await _send_info_result(
-            client, message, user_id, info_result, "No description available!!!"
-        )
-        return True
-
-    handler = _START_ID_HANDLERS.get(parts[0])
-    if handler and len(parts) >= 2 and is_int_text(parts[1]):
-        await handler(client, message, user_id, parts[1])
-        return True
-    return False
+    if parts[0] == "des":
+        return await _start_description(client, message, user_id, parts)
+    return await _start_by_id(client, message, user_id, parts)
 
 
 async def _register_new_user(message: Message, user_id: int) -> None:
@@ -607,6 +669,29 @@ async def _register_new_group(message: Message, chat_id: int) -> None:
     )
 
 
+async def _start_private(client: Client, message: Message, user_id: int) -> None:
+    """/start in a private chat: register the user, follow a deep link, or greet."""
+    if user_id not in OWNER and not await USERS.find_one({"id": user_id}):
+        await _register_new_user(message, user_id)
+
+    tokens = (message.text or message.caption or "").split(None, 1)
+    if len(tokens) > 1 and await _handle_start_deeplink(client, message, user_id, tokens[1].split()[0]):
+        return
+
+    # Kurigram caches the bot's own account as `client.me` at startup, so the
+    # greeting needs no extra Telegram API call per /start.
+    bot_me = client.me or await client.get_me()
+    await message.reply_text(
+        f"Kon'nichiwa!!!\n"
+        f"I'm {bot_me.first_name} bot and I can help you get info on "
+        f"Animes, Mangas, Characters, Airings, Schedules, "
+        f"Fillers, etc.\n\n"
+        f"For more info send /help in here. "
+        f"If you wish to use me in a group start me by "
+        f"/start{BOT_NAME} command after adding me in the group."
+    )
+
+
 @on_command("start")
 async def start_(client: Client, message: Message):
     """Handle /start in private chats (including deep links) and groups."""
@@ -615,31 +700,11 @@ async def start_(client: Client, message: Message):
     user_id = (message.from_user.id if message.from_user else 0)
 
     if is_private and user_id:
-        if user_id not in OWNER and not await USERS.find_one({"id": user_id}):
-            await _register_new_user(message, user_id)
-
-        tokens = (message.text or message.caption or "").split(None, 1)
-        if len(tokens) > 1:
-            payload = tokens[1].split()[0]
-            if await _handle_start_deeplink(client, message, user_id, payload):
-                return
-
-        # Kurigram caches the bot's own account as `client.me` at startup, so the
-        # greeting needs no extra Telegram API call per /start.
-        bot_me = client.me or await client.get_me()
-        await message.reply_text(
-            f"Kon'nichiwa!!!\n"
-            f"I'm {bot_me.first_name} bot and I can help you get info on "
-            f"Animes, Mangas, Characters, Airings, Schedules, "
-            f"Fillers, etc.\n\n"
-            f"For more info send /help in here. "
-            f"If you wish to use me in a group start me by "
-            f"/start{BOT_NAME} command after adding me in the group."
-        )
-    else:
-        if not await GROUPS.find_one({"_id": chat_id}):
-            await _register_new_group(message, chat_id)
-        await message.reply_text("Bot seems online!!!")
+        await _start_private(client, message, user_id)
+        return
+    if not await GROUPS.find_one({"_id": chat_id}):
+        await _register_new_group(message, chat_id)
+    await message.reply_text("Bot seems online!!!")
 
 
 _HELP_CMD_LINE = re.compile(r"^(?P<cmd>/\S.*?) - (?P<desc>.+)$")
@@ -1001,6 +1066,105 @@ def help_btns(user_id: int | str) -> InlineKeyboardMarkup:
 _STATS_REPO = "lostb053/anibot2"
 
 
+async def _stats_counts() -> dict[str, int]:
+    """Estimated document counts of the collections /stats reports."""
+    collections = {
+        "users": USERS,
+        "auth_users": AUTH_USERS,
+        "groups": GROUPS,
+        "sfw_groups": SFW_GROUPS,
+        "lc_headlines": HEADLINES_GROUPS,
+        "mal_headlines": MAL_HEADLINES_GROUPS,
+        "airing": AIRING_GROUPS,
+        "crunchyroll": CRUNCHY_GROUPS,
+        "channels": CONNECTED_CHANNELS,
+        "topic_groups": TOPIC_GROUPS,
+        "banned": IGNORE,
+    }
+    counts = await asyncio.gather(*(coll.estimated_document_count() for coll in collections.values()))
+    return dict(zip(collections, counts, strict=True))
+
+
+async def _repo_metrics() -> dict:
+    """GitHub's repository JSON for the bot's repo, or {} when unavailable."""
+    try:
+        session = await get_session()
+        async with session.get(f"https://api.github.com/repos/{_STATS_REPO}") as resp:
+            if resp.status != 200:
+                return {}
+            payload = await resp.json()
+    except (TimeoutError, aiohttp.ClientError, ValueError):
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def _stats_text(counts: dict[str, int], stars: object, forks: object, ping_ms: float) -> str:
+    return (
+        "Stats:-\n\n"
+        f"**Users:** {counts['users']}\n"
+        f"**Authorised Users:** {counts['auth_users']}\n"
+        f"**Groups:** {counts['groups']}\n"
+        f"**Airing Groups:** {counts['airing']}\n"
+        f"**Crunchyroll Groups:** {counts['crunchyroll']}\n"
+        f"**LC Headline Groups:** {counts['lc_headlines']}\n"
+        f"**MAL Headline Groups:** {counts['mal_headlines']}\n"
+        f"**SFW Groups:** {counts['sfw_groups']}\n"
+        f"**Feed Topic Groups:** {counts['topic_groups']}\n"
+        f"**Connected Channels:** {counts['channels']}\n"
+        f"**Banned Users:** {counts['banned']}\n"
+        f"**Stargazers:** {stars}\n"
+        f"**Forks:** {forks}\n"
+        f"**Ping:** `{ping_ms:.2f} ms`"
+    )
+
+
+def _stat_count(value: object) -> str:
+    return f"{value:,}" if isinstance(value, int) else rich.esc(value)
+
+
+def _counts_table(title: str, rows: list[tuple[str, object]]) -> str:
+    return rich.table(
+        [(label, _stat_count(value)) for label, value in rows],
+        header=(title, "Count"),
+        align=(None, "right"),
+    )
+
+
+def _stats_html(counts: dict[str, int], stars: object, forks: object, ping_ms: float) -> str:
+    return rich.join(
+        rich.heading("Bot stats", 2),
+        _counts_table(
+            "People",
+            [
+                ("Users", counts["users"]),
+                ("Authorised users", counts["auth_users"]),
+                ("Banned users", counts["banned"]),
+            ],
+        ),
+        _counts_table(
+            "Chats",
+            [
+                ("Groups", counts["groups"]),
+                ("18+ filter on", counts["sfw_groups"]),
+                ("Airing alerts", counts["airing"]),
+                ("Crunchyroll feed", counts["crunchyroll"]),
+                ("LiveChart headlines", counts["lc_headlines"]),
+                ("MAL headlines", counts["mal_headlines"]),
+                ("Feed topics", counts["topic_groups"]),
+                ("Connected channels", counts["channels"]),
+            ],
+        ),
+        rich.kv_table(
+            [
+                ("Repo", rich.link(f"https://github.com/{_STATS_REPO}", rich.esc(_STATS_REPO))),
+                ("Stars", _stat_count(stars)),
+                ("Forks", _stat_count(forks)),
+                ("Ping", rich.code(f"{ping_ms:.2f} ms")),
+            ]
+        ),
+    )
+
+
 @on_command("stats", only=OWNER_ONLY)
 async def stats_(_client: Client, message: Message):
     """Report database collection counts, GitHub repo metrics, and bot latency."""
@@ -1008,109 +1172,13 @@ async def stats_(_client: Client, message: Message):
     status_msg = cast(Message, await message.reply_text("Collecting Stats!!!"))
     ping_ms = (time.perf_counter() - start_ts) * 1000
 
-    (
-        users_count,
-        auth_users_count,
-        groups_count,
-        sfw_groups_count,
-        lc_headlines_count,
-        mal_headlines_count,
-        airing_count,
-        crunchyroll_count,
-        channels_count,
-        topic_groups_count,
-        banned_count,
-    ) = await asyncio.gather(
-        USERS.estimated_document_count(),
-        AUTH_USERS.estimated_document_count(),
-        GROUPS.estimated_document_count(),
-        SFW_GROUPS.estimated_document_count(),
-        HEADLINES_GROUPS.estimated_document_count(),
-        MAL_HEADLINES_GROUPS.estimated_document_count(),
-        AIRING_GROUPS.estimated_document_count(),
-        CRUNCHY_GROUPS.estimated_document_count(),
-        CONNECTED_CHANNELS.estimated_document_count(),
-        TOPIC_GROUPS.estimated_document_count(),
-        IGNORE.estimated_document_count(),
-    )
-
-    repo_data: dict = {}
-    try:
-        session = await get_session()
-        async with session.get(
-            f"https://api.github.com/repos/{_STATS_REPO}"
-        ) as resp:
-            if resp.status == 200:
-                payload = await resp.json()
-                if isinstance(payload, dict):
-                    repo_data = payload
-    except (TimeoutError, aiohttp.ClientError, ValueError):
-        repo_data = {}
-
+    counts = await _stats_counts()
+    repo_data = await _repo_metrics()
     stars = repo_data.get("stargazers_count", "N/A")
     forks = repo_data.get("forks", "N/A")
-
-    plain_stats = (
-        "Stats:-\n\n"
-        f"**Users:** {users_count}\n"
-        f"**Authorised Users:** {auth_users_count}\n"
-        f"**Groups:** {groups_count}\n"
-        f"**Airing Groups:** {airing_count}\n"
-        f"**Crunchyroll Groups:** {crunchyroll_count}\n"
-        f"**LC Headline Groups:** {lc_headlines_count}\n"
-        f"**MAL Headline Groups:** {mal_headlines_count}\n"
-        f"**SFW Groups:** {sfw_groups_count}\n"
-        f"**Feed Topic Groups:** {topic_groups_count}\n"
-        f"**Connected Channels:** {channels_count}\n"
-        f"**Banned Users:** {banned_count}\n"
-        f"**Stargazers:** {stars}\n"
-        f"**Forks:** {forks}\n"
-        f"**Ping:** `{ping_ms:.2f} ms`"
+    await rich.edit_rich(
+        status_msg, _stats_html(counts, stars, forks, ping_ms), _stats_text(counts, stars, forks, ping_ms)
     )
-
-    def _count(value: object) -> str:
-        return f"{value:,}" if isinstance(value, int) else rich.esc(value)
-
-    def _counts_table(title: str, rows: list[tuple[str, object]]) -> str:
-        return rich.table(
-            [(label, _count(value)) for label, value in rows],
-            header=(title, "Count"),
-            align=(None, "right"),
-        )
-
-    stats_html = rich.join(
-        rich.heading("Bot stats", 2),
-        _counts_table(
-            "People",
-            [
-                ("Users", users_count),
-                ("Authorised users", auth_users_count),
-                ("Banned users", banned_count),
-            ],
-        ),
-        _counts_table(
-            "Chats",
-            [
-                ("Groups", groups_count),
-                ("18+ filter on", sfw_groups_count),
-                ("Airing alerts", airing_count),
-                ("Crunchyroll feed", crunchyroll_count),
-                ("LiveChart headlines", lc_headlines_count),
-                ("MAL headlines", mal_headlines_count),
-                ("Feed topics", topic_groups_count),
-                ("Connected channels", channels_count),
-            ],
-        ),
-        rich.kv_table(
-            [
-                ("Repo", rich.link(f"https://github.com/{_STATS_REPO}", rich.esc(_STATS_REPO))),
-                ("Stars", _count(stars)),
-                ("Forks", _count(forks)),
-                ("Ping", rich.code(f"{ping_ms:.2f} ms")),
-            ]
-        ),
-    )
-    await rich.edit_rich(status_msg, stats_html, plain_stats)
 
 
 @on_command("settopic", only=NOT_PRIVATE)
@@ -1204,19 +1272,8 @@ async def feed_(client: Client, message: Message):
 _EVAL_LOCK = asyncio.Lock()
 
 
-@on_command("eval", only=OWNER_ONLY)
-async def eval_(client: Client, message: Message):
-    """Execute Python code in an async context (bot owners only)."""
-    raw_text = message.text or message.caption or ""
-    parts = raw_text.split(None, 1)
-    if len(parts) < 2 or not parts[1].strip():
-        await message.reply_text("Usage: `/eval print('UwU')`")
-        return
-
-    status_message = await message.reply_text("Processing ...")
-    code = parts[1]
-    reply_target = message.reply_to_message or message
-
+async def _run_captured(code: str, client: Client, message: Message) -> str:
+    """Run /eval code with stdout/stderr captured; returns the traceback, stderr, stdout or "Success"."""
     redirected_output = io.StringIO()
     redirected_error = io.StringIO()
     exc_trace = None
@@ -1234,34 +1291,43 @@ async def eval_(client: Client, message: Message):
         finally:
             sys.stdout = old_stdout
             sys.stderr = old_stderr
+    return exc_trace or redirected_error.getvalue() or redirected_output.getvalue() or "Success"
 
-    stdout_val = redirected_output.getvalue()
-    stderr_val = redirected_error.getvalue()
-    if exc_trace:
-        evaluation = exc_trace
-    elif stderr_val:
-        evaluation = stderr_val
-    elif stdout_val:
-        evaluation = stdout_val
-    else:
-        evaluation = "Success"
 
+async def _reply_eval_output(reply_target: Message, code: str, evaluation: str) -> None:
+    """Reply with the code and its output, as a file when too long for a message."""
     eval_stripped = evaluation.strip() or "Success"
     html_output = (
         f"<b>EVAL</b>: <code>{html.escape(code)}</code>\n\n"
         f"<b>OUTPUT</b>:\n<code>{html.escape(eval_stripped)}</code>"
     )
-    if len(html_output) > 4096:
-        plain_output = f"EVAL:\n{code}\n\nOUTPUT:\n{eval_stripped}\n"
-        with io.BytesIO(plain_output.encode("utf-8")) as out_file:
-            out_file.name = "eval.txt"
-            await reply_target.reply_document(
-                document=out_file,
-                caption=code[:1000],
-                disable_notification=True,
-            )
-    else:
+    if len(html_output) <= 4096:
         await reply_target.reply_text(html_output, parse_mode=ParseMode.HTML)
+        return
+    plain_output = f"EVAL:\n{code}\n\nOUTPUT:\n{eval_stripped}\n"
+    with io.BytesIO(plain_output.encode("utf-8")) as out_file:
+        out_file.name = "eval.txt"
+        await reply_target.reply_document(
+            document=out_file,
+            caption=code[:1000],
+            disable_notification=True,
+        )
+
+
+@on_command("eval", only=OWNER_ONLY)
+async def eval_(client: Client, message: Message):
+    """Execute Python code in an async context (bot owners only)."""
+    raw_text = message.text or message.caption or ""
+    parts = raw_text.split(None, 1)
+    if len(parts) < 2 or not parts[1].strip():
+        await message.reply_text("Usage: `/eval print('UwU')`")
+        return
+
+    status_message = await message.reply_text("Processing ...")
+    code = parts[1]
+    reply_target = message.reply_to_message or message
+    evaluation = await _run_captured(code, client, message)
+    await _reply_eval_output(reply_target, code, evaluation)
 
     with suppress(RPCError):
         await status_message.delete()

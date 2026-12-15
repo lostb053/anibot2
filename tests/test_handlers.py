@@ -370,5 +370,118 @@ class TestSauceButton(unittest.TestCase):
         self.assertEqual(edit_rich.await_args.kwargs["disable_preview"], True)
 
 
+class TestBotCommands(unittest.TestCase):
+    def setUp(self):
+        from anibot.plugins import bot
+
+        self.bot = bot
+        self.message = mock.MagicMock()
+        self.message.reply_text = mock.AsyncMock()
+        self.message.reply_to_message = None
+
+    @async_test
+    async def test_eval_reports_output_errors_and_long_results(self):
+        eval_ = inspect.unwrap(self.bot.eval_)
+        status = mock.MagicMock(delete=mock.AsyncMock())
+        cases = [
+            ("print('UwU')", "UwU"),
+            ("import sys\nprint('warn', file=sys.stderr)\nprint('out')", "warn"),
+            ("raise ValueError('nope')", "ValueError: nope"),
+            ("x = 1", "Success"),
+        ]
+        for code, expected in cases:
+            with self.subTest(code=code):
+                self.message.text = f"/eval {code}"
+                self.message.reply_text = mock.AsyncMock(side_effect=[status, None])
+                await eval_(None, self.message)
+                html_out = self.message.reply_text.await_args.args[0]
+                self.assertIn(expected, html_out.split("<b>OUTPUT</b>")[1])
+        self.message.text = "/eval print('x' * 5000)"
+        self.message.reply_text = mock.AsyncMock(return_value=status)
+        self.message.reply_document = mock.AsyncMock()
+        await eval_(None, self.message)
+        self.assertEqual(self.message.reply_document.await_args.kwargs["document"].name, "eval.txt")
+        self.message.text = "/eval   "
+        self.message.reply_text = mock.AsyncMock()
+        await eval_(None, self.message)
+        self.message.reply_text.assert_awaited_once_with("Usage: `/eval print('UwU')`")
+
+    @async_test
+    async def test_start_in_private_and_in_groups(self):
+        from pyrogram.enums import ChatType
+
+        start = inspect.unwrap(self.bot.start_)
+        client = mock.MagicMock(me=SimpleNamespace(first_name="Ani"))
+        users, groups = mock.AsyncMock(), mock.AsyncMock()
+        users.find_one.return_value = None
+        groups.find_one.return_value = None
+        self.message.from_user.id = 7
+        self.message.chat = SimpleNamespace(id=7, type=ChatType.PRIVATE)
+        with (
+            mock.patch.object(self.bot, "USERS", users),
+            mock.patch.object(self.bot, "GROUPS", groups),
+            mock.patch.object(self.bot, "OWNER", set()),
+            mock.patch.object(self.bot, "clog", mock.AsyncMock()),
+            mock.patch.object(self.bot, "_handle_start_deeplink", mock.AsyncMock(side_effect=[True, False])) as deep,
+        ):
+            self.message.text = "/start help extra"
+            await start(client, self.message)
+            deep.assert_awaited_once_with(client, self.message, 7, "help")
+            self.message.reply_text.assert_not_awaited()
+            users.insert_one.assert_awaited_once()
+
+            self.message.text = "/start nothing"
+            await start(client, self.message)
+            self.assertIn("I'm Ani bot", self.message.reply_text.await_args.args[0])
+
+            self.message.chat = SimpleNamespace(id=-100, type=ChatType.SUPERGROUP, title="G")
+            await start(client, self.message)
+            groups.insert_one.assert_awaited_once()
+            self.message.reply_text.assert_awaited_with("Bot seems online!!!")
+
+    @async_test
+    async def test_enable_and_disable_commands(self):
+        toggle = inspect.unwrap(self.bot.toggle_command_cmd)
+        disabled = mock.AsyncMock()
+        sent = []
+
+        async def reply_temp(_message, text):
+            sent.append(text)
+
+        cases = [
+            ("/disable", None, "No command specified to be disabled!!!"),
+            ("/enable   ", None, "No command specified to be enabled!!!"),
+            ("/disable notacommand", None, None),
+            ("/enable anime", None, "Command already enabled!!!"),
+            ("/disable anime anime", None, "Command disabled!!!"),
+        ]
+        for text, doc, expected in cases:
+            with self.subTest(text=text):
+                sent.clear()
+                self.message.text = text
+                self.message.reply_text = mock.AsyncMock()
+                disabled.find_one.return_value = doc
+                disabled.insert_one.reset_mock()
+                with (
+                    mock.patch.object(self.bot, "_is_chat_admin", mock.AsyncMock(return_value=True)),
+                    mock.patch.object(self.bot, "DISABLED_CMDS", disabled),
+                    mock.patch.object(self.bot, "reply_temp", reply_temp),
+                ):
+                    await toggle(None, self.message)
+                if expected is None:
+                    self.message.reply_text.assert_awaited_once_with("Hee, is that a command?!")
+                else:
+                    self.assertEqual(sent, [expected])
+        disabled.insert_one.assert_awaited_once()
+        self.assertEqual(disabled.insert_one.await_args.args[0]["cmd_list"], "anime")
+        with (
+            mock.patch.object(self.bot, "_is_chat_admin", mock.AsyncMock(return_value=False)),
+            mock.patch.object(self.bot, "DISABLED_CMDS", disabled),
+        ):
+            disabled.find_one.reset_mock()
+            await toggle(None, self.message)
+        disabled.find_one.assert_not_awaited()
+
+
 if __name__ == "__main__":
     unittest.main()

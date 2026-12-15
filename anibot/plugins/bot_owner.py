@@ -126,7 +126,8 @@ def _term_request(message: Message) -> tuple[bool, str]:
 
 
 async def _spawn_shell(command_str: str) -> asyncio.subprocess.Process:
-    return await asyncio.create_subprocess_shell(
+    """Start the owner's /term command in a shell: running arbitrary commands is the feature."""
+    return await asyncio.create_subprocess_shell(  # nosec B602 # nosemgrep - owner-only /term by design
         command_str,
         # No terminal to answer prompts: apt/dpkg must not ask, and sudo keeps this var.
         env={**os.environ, "DEBIAN_FRONTEND": "noninteractive"},

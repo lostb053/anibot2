@@ -441,24 +441,18 @@ def _pick_sauce_page(payloads: list[dict], idx_str: str, frame_str: str, user_st
     return index, frame, user_id
 
 
-async def _edit_sauce_rich(cq: CallbackQuery, payload: dict, index: int, *, cache_key: str, frame: int,
-                           total_frames: int, caption: str, markup: InlineKeyboardMarkup, spoil: bool) -> None:
-    """Redraw a rich SauceNAO card with the searched frame, else as rich text without it."""
-    media = frame_media(await _load_sauce_frames(cache_key), frame)
-    layouts = _sauce_rich_layouts(
-        payload,
-        index,
-        frame=frame,
-        total_frames=total_frames,
-        has_frame=media is not None,
-        spoil_explicit=spoil,
-    )
+async def _edit_sauce_rich(
+    cq: CallbackQuery, payload: dict, index: int, layout_kwargs: dict, media, caption: str, markup: InlineKeyboardMarkup
+) -> None:
+    """Redraw a rich SauceNAO card with the searched frame, else as rich text without it.
+
+    `layout_kwargs` holds `_sauce_rich_layouts`' frame, total_frames and spoil_explicit.
+    """
+    layouts = _sauce_rich_layouts(payload, index, has_frame=media is not None, **layout_kwargs)
     if not await rich.try_edit_rich(cq, layouts, reply_markup=markup, media=media):
         await rich.edit_rich(
             cq,
-            _sauce_rich_layouts(
-                payload, index, frame=frame, total_frames=total_frames, spoil_explicit=spoil
-            ),
+            _sauce_rich_layouts(payload, index, **layout_kwargs),
             caption,
             reply_markup=markup,
             disable_preview=True,
@@ -519,8 +513,9 @@ async def sauce_cb(_client: Client, cq: CallbackQuery):
     )
     spoil = await nsfw_spoiler(cq, _is_explicit(payload, index))
     if rich.is_rich(cq.message):
-        await _edit_sauce_rich(cq, payload, index, cache_key=cache_key, frame=frame, total_frames=total_frames,
-                               caption=caption, markup=markup, spoil=spoil)
+        media = frame_media(await _load_sauce_frames(cache_key), frame)
+        layout_kwargs = {"frame": frame, "total_frames": total_frames, "spoil_explicit": spoil}
+        await _edit_sauce_rich(cq, payload, index, layout_kwargs, media, caption, markup)
     else:
         await _edit_sauce_plain(cq, caption, thumb, markup, spoil)
     await cq.answer()

@@ -2,15 +2,17 @@
 
 import inspect
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
+from typing import ClassVar
 from unittest import mock
 
 from test_core import _patch_anilist, async_test  # installs the offline dependency stubs first
 
 
 class TestReverseSearch(unittest.TestCase):
-    ENTRY = {"anilist": {"id": 21, "title": {"romaji": "OP"}, "isAdult": False}, "similarity": 0.9,
-             "episode": 5, "video": "https://v.example/clip.mp4"}
+    ENTRY: ClassVar[dict] = {"anilist": {"id": 21, "title": {"romaji": "OP"}, "isAdult": False},
+                             "similarity": 0.9, "episode": 5, "video": "https://v.example/clip.mp4"}
 
     def setUp(self):
         from anibot.plugins import tracemoepy
@@ -83,7 +85,7 @@ class TestReverseSearch(unittest.TestCase):
 
 
 class TestTraceButton(unittest.TestCase):
-    ENTRY = TestReverseSearch.ENTRY
+    ENTRY: ClassVar[dict] = TestReverseSearch.ENTRY
 
     def setUp(self):
         from anibot.plugins import tracemoepy
@@ -163,8 +165,7 @@ class TestExtractFrames(unittest.TestCase):
 
         async def shot(_video, ts, out_jpg):
             if ts in good_ts:
-                with open(out_jpg, "wb") as fh:
-                    fh.write(b"jpg")
+                Path(out_jpg).write_bytes(b"jpg")
 
         return shot
 
@@ -209,8 +210,7 @@ class TestExtractFrames(unittest.TestCase):
         async def shot(_video, ts, out_jpg):
             if ts > 0:
                 raise RuntimeError("ffmpeg died")
-            with open(out_jpg, "wb") as fh:
-                fh.write(b"jpg")
+            Path(out_jpg).write_bytes(b"jpg")
 
         video = self._downloaded()
         with (
@@ -561,7 +561,7 @@ class TestAniListButtons(unittest.TestCase):
             with self.subTest(media_type), \
                     _patch_anilist("_ensure_cached_query", mock.AsyncMock(return_value="q")), \
                     _patch_anilist("_resolve_auth_user", mock.AsyncMock(return_value=9)), \
-                    mock.patch.object(self.al, fetcher_name, mock.AsyncMock(return_value=("pic", "cap", 1))) as fetch, \
+                    _patch_anilist(fetcher_name, mock.AsyncMock(return_value=("pic", "cap", 1))) as fetch, \
                     mock.patch.object(self.al, "is_sfw_chat", mock.AsyncMock(return_value=False)), \
                     mock.patch.object(self.al, "get_btns", return_value="BTNS") as btns, \
                     mock.patch.object(self.al, "_extract_media_photo_and_caption", return_value=("pic", "cap")), \
@@ -579,7 +579,7 @@ class TestAniListButtons(unittest.TestCase):
         page_btn = inspect.unwrap(self.al.page_btn)
         with _patch_anilist("_ensure_cached_query", mock.AsyncMock(return_value="q")), \
                 _patch_anilist("_resolve_auth_user", mock.AsyncMock(return_value=9)), \
-                mock.patch.object(self.al, "get_anilist", mock.AsyncMock(side_effect=[("a", "b"), ["x"]])), \
+                _patch_anilist("get_anilist", mock.AsyncMock(side_effect=[("a", "b"), ["x"]])), \
                 mock.patch.object(self.al, "is_sfw_chat", mock.AsyncMock(return_value=True)), \
                 mock.patch.object(self.al, "_is_result_adult", return_value=True), \
                 mock.patch.object(self.al, "get_btns", return_value="BTNS") as btns, \
@@ -697,6 +697,82 @@ class TestAniListButtons(unittest.TestCase):
             cq = _callback("prog_ANIME_5_4_42")
             await prog(None, cq)
             cq.answer.assert_awaited_once_with(self.al._PROGRESS_LOAD_FAILED, show_alert=True)
+
+
+class TestAniListCommon(unittest.TestCase):
+    def setUp(self):
+        from anibot.plugins import anilist_common
+
+        self.ac = anilist_common
+
+    async def _search(self, text, media_type, result, sfw_caption=None, sfw=False, adult=False):
+        ac = self.ac
+        message = SimpleNamespace(text=text, caption=None, chat=SimpleNamespace(id=-100))
+        with (
+            mock.patch.object(ac, "reply_temp", mock.AsyncMock()) as temp,
+            mock.patch.object(ac, "resolve_users", mock.AsyncMock(return_value=(42, 9))),
+            mock.patch.object(ac, "_is_user_authorized", mock.AsyncMock(return_value=True)),
+            mock.patch.object(ac, "_store_query", mock.AsyncMock(return_value="key")),
+            _patch_anilist("get_anilist", mock.AsyncMock(return_value=result)) as anime,
+            _patch_anilist("get_airing", mock.AsyncMock(return_value=result)) as airing,
+            mock.patch.object(ac, "is_sfw_chat", mock.AsyncMock(return_value=sfw)),
+            mock.patch.object(ac, "_is_result_adult", return_value=adult),
+            mock.patch.object(ac, "get_btns", return_value="BTNS") as btns,
+            mock.patch.object(ac, "_reply_photo_safe", mock.AsyncMock()) as reply,
+        ):
+            await ac._handle_paginated_media_search(
+                message, media_type=media_type, usage_text="usage", sfw_caption=sfw_caption
+            )
+        return SimpleNamespace(temp=temp, anime=anime, airing=airing, btns=btns, reply=reply)
+
+    @async_test
+    async def test_search_usage_no_result_and_card(self):
+        calls = await self._search("/anime", "ANIME", None)
+        calls.temp.assert_awaited_once_with(mock.ANY, "usage")
+        calls = await self._search("/anime x", "ANIME", ["Not found"])
+        calls.temp.assert_awaited_once_with(mock.ANY, "Not found")
+        calls = await self._search("/anime Frieren", "ANIME", ("pic", ["cap"], 1))
+        calls.anime.assert_awaited_once_with("key", 1, auth=True, user=9)
+        calls.reply.assert_awaited_once_with(mock.ANY, "pic", "cap", reply_markup="BTNS", track_cache=True)
+        calls = await self._search("/airing x", "AIRING", (("pic", "cap"), 1))
+        calls.airing.assert_awaited_once()
+        self.assertEqual(calls.reply.await_args.args[1:3], ("pic", "cap"))
+
+    @async_test
+    async def test_search_hides_adult_results_in_filtered_chats(self):
+        calls = await self._search("/anime x", "ANIME", ("pic", ["cap"]), sfw_caption="18+", sfw=True, adult=True)
+        self.assertTrue(calls.btns.call_args.kwargs["hide_adult"])
+        self.assertEqual(calls.reply.await_args.args[2], "18+")
+        calls = await self._search("/anime x", "ANIME", ("pic", ["cap"]), sfw=True, adult=True)
+        self.assertEqual(calls.reply.await_args.args[2], "cap")
+
+    async def _edit(self, side_effect, track=True):
+        cq = SimpleNamespace(message=SimpleNamespace(chat=SimpleNamespace(id=-1)),
+                             edit_message_media=mock.AsyncMock(side_effect=side_effect))
+        with (
+            mock.patch.object(self.ac, "_card_spoiler", mock.AsyncMock(return_value=False)),
+            mock.patch.object(self.ac, "_track_pic_url") as tracked,
+            mock.patch.object(self.ac, "clog", mock.AsyncMock()) as clog,
+        ):
+            await self.ac._edit_media_safe(cq, "https://img.example/a.jpg", "c" * 2000, track_cache=track,
+                                           parse_mode=self.ac.ParseMode.HTML)
+        return cq, tracked, clog
+
+    @async_test
+    async def test_photo_card_edits_and_fallbacks(self):
+        from pyrogram.errors import MessageNotModified
+
+        cq, tracked, clog = await self._edit(None)
+        media = cq.edit_message_media.await_args.args[0]
+        self.assertEqual((media.media, len(media.caption)), ("https://img.example/a.jpg", 1024))
+        tracked.assert_called_once()
+        cq, tracked, _ = await self._edit(MessageNotModified())
+        tracked.assert_not_called()
+        bad_url = self.ac.URL_MEDIA_ERRORS[0]()
+        cq, tracked, clog = await self._edit([bad_url, MessageNotModified()])
+        self.assertEqual(cq.edit_message_media.await_args.args[0].media, self.ac.failed_pic)
+        clog.assert_awaited_once()
+        tracked.assert_not_called()
 
 
 if __name__ == "__main__":

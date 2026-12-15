@@ -3,6 +3,7 @@
 import asyncio
 import contextlib
 import secrets
+from collections.abc import Awaitable, Callable
 from typing import Any, TypeGuard, cast
 
 from pymongo.errors import DuplicateKeyError
@@ -321,6 +322,75 @@ async def _reply_photo_safe(
         )
 
 
+async def _edit_rich_card(
+    callback_query: CallbackQuery,
+    photo_url: str | None,
+    resolved_photo: str,
+    caption: str,
+    markup,
+    parse_mode: ParseMode | None,
+    with_extras: bool,
+) -> None:
+    """Redraw a rich card (see `_edit_media_safe`)."""
+    key = _picker_key(callback_query)
+    has_photo = _has_photo(photo_url)
+    layouts = await rich.card_layouts(
+        resolved_photo if has_photo else None,
+        caption,
+        parse_mode=parse_mode,
+        fallback_photo=failed_pic if has_photo else None,
+        **await _card_extras_kwargs(callback_query, photo_url, with_extras=with_extras),
+    )
+    # Under the card's picker lock, so a picker swap that read the old card can't
+    # write it back over this redraw (e.g. over the 18+ notice).
+    async with _picker_lock(key) if key is not None else contextlib.nullcontext():
+        await rich.edit_rich(
+            callback_query,
+            layouts,
+            caption[:4096],
+            reply_markup=markup,
+            fallback_parse_mode=parse_mode,
+            disable_preview=True,
+        )
+        if key is not None:
+            # The redraw brought the card's own buttons back: forget any picker,
+            # in memory and in the cache (it may be there only, after a restart).
+            await _forget_card_picker(key)
+
+
+async def _edit_photo_card(
+    callback_query: CallbackQuery,
+    photo_url: str | None,
+    resolved_photo: str,
+    caption: str,
+    markup,
+    parse_mode: ParseMode | None,
+) -> bool:
+    """Swap a photo card's picture and caption; True when the requested photo was shown."""
+    media_kwargs: dict[str, Any] = {
+        "caption": caption[:1024],
+        "has_spoiler": await _card_spoiler(callback_query, photo_url),
+    }
+    if parse_mode is not None:
+        media_kwargs["parse_mode"] = parse_mode
+    try:
+        await callback_query.edit_message_media(
+            InputMediaPhoto(resolved_photo, **media_kwargs),
+            reply_markup=markup,
+        )
+        return True
+    except MessageNotModified:
+        return False
+    except URL_MEDIA_ERRORS:
+        await clog("ANIBOT", str(photo_url), "LINK", cq=callback_query)
+    with contextlib.suppress(MessageNotModified):
+        await callback_query.edit_message_media(
+            InputMediaPhoto(failed_pic, **media_kwargs),
+            reply_markup=markup,
+        )
+    return False
+
+
 async def _edit_media_safe(
     callback_query: CallbackQuery,
     photo_url: str | None,
@@ -339,57 +409,14 @@ async def _edit_media_safe(
     markup = normalize_markup(reply_markup)
     resolved_photo = _sanitize_photo_url(photo_url)
     if rich.is_rich(callback_query.message):
-        key = _picker_key(callback_query)
-        layouts = await rich.card_layouts(
-            resolved_photo if _has_photo(photo_url) else None,
-            caption,
-            parse_mode=parse_mode,
-            fallback_photo=failed_pic if _has_photo(photo_url) else None,
-            **await _card_extras_kwargs(callback_query, photo_url, with_extras=with_extras),
+        await _edit_rich_card(
+            callback_query, photo_url, resolved_photo, caption, markup, parse_mode, with_extras
         )
-        # Under the card's picker lock, so a picker swap that read the old card can't
-        # write it back over this redraw (e.g. over the 18+ notice).
-        async with _picker_lock(key) if key is not None else contextlib.nullcontext():
-            await rich.edit_rich(
-                callback_query,
-                layouts,
-                caption[:4096],
-                reply_markup=markup,
-                fallback_parse_mode=parse_mode,
-                disable_preview=True,
-            )
-            if key is not None:
-                # The redraw brought the card's own buttons back: forget any picker,
-                # in memory and in the cache (it may be there only, after a restart).
-                await _forget_card_picker(key)
-        if track_cache:
-            _track_pic_url(resolved_photo)
-        return
-    caption = caption[:1024]
-    media_kwargs: dict[str, Any] = {
-        "caption": caption,
-        "has_spoiler": await _card_spoiler(callback_query, photo_url),
-    }
-    if parse_mode is not None:
-        media_kwargs["parse_mode"] = parse_mode
-    try:
-        await callback_query.edit_message_media(
-            InputMediaPhoto(resolved_photo, **media_kwargs),
-            reply_markup=markup,
-        )
-        if track_cache:
-            _track_pic_url(resolved_photo)
-    except MessageNotModified:
-        pass
-    except URL_MEDIA_ERRORS:
-        await clog("ANIBOT", str(photo_url), "LINK", cq=callback_query)
-        try:
-            await callback_query.edit_message_media(
-                InputMediaPhoto(failed_pic, **media_kwargs),
-                reply_markup=markup,
-            )
-        except MessageNotModified:
-            pass
+        shown = True
+    else:
+        shown = await _edit_photo_card(callback_query, photo_url, resolved_photo, caption, markup, parse_mode)
+    if track_cache and shown:
+        _track_pic_url(resolved_photo)
 
 
 async def _mark_group_on(collection, chat_id: int) -> None:
@@ -471,6 +498,13 @@ def _extract_media_photo_and_caption(media_type: str, result: tuple | list) -> t
     return result[0], result[1][0]
 
 
+def _search_fetcher(media_type: str) -> Callable[..., Awaitable[Any]]:
+    """The search function for `/anilist`, `/manga`, `/character` or `/airing` results."""
+    if media_type in ("ANIME", "MANGA"):
+        return get_anilist if media_type == "ANIME" else get_manga
+    return get_character if media_type == "CHARACTER" else get_airing
+
+
 async def _handle_paginated_media_search(
     message: Message,
     *,
@@ -490,45 +524,12 @@ async def _handle_paginated_media_search(
     is_authorized = await _is_user_authorized(auth_user_id)
     query_key = await _store_query(media_type, search_query)
 
-    if media_type == "ANIME":
-        result = await get_anilist(
-            query_key, 1, auth=is_authorized, user=auth_user_id
-        )
-    elif media_type == "MANGA":
-        result = await get_manga(
-            query_key, 1, auth=is_authorized, user=auth_user_id
-        )
-    elif media_type == "CHARACTER":
-        result = await get_character(
-            query_key, 1, auth=is_authorized, user=auth_user_id
-        )
-    else:
-        result = await get_airing(
-            query_key, 1, auth=is_authorized, user=auth_user_id
-        )
-
+    result = await _search_fetcher(media_type)(query_key, 1, auth=is_authorized, user=auth_user_id)
     if len(result) == 1:
         await reply_temp(message, result[0])
         return
 
-    if (
-        sfw_caption is not None
-        and await is_sfw_chat(chat_id)
-        and _is_result_adult(result)
-    ):
-        sfw_buttons = get_btns(
-            media_type,
-            list_query=query_key,
-            list_page=1,
-            user=display_user_id,
-            result=result,
-            auth=is_authorized,
-            hide_adult=True,
-        )
-        await _reply_photo_safe(message, secrets.choice(no_pic), sfw_caption, reply_markup=sfw_buttons)
-        return
-
-    photo_url, caption = _extract_media_photo_and_caption(media_type, result)
+    hide_adult = sfw_caption is not None and await is_sfw_chat(chat_id) and _is_result_adult(result)
     buttons = get_btns(
         media_type,
         list_query=query_key,
@@ -536,7 +537,13 @@ async def _handle_paginated_media_search(
         user=display_user_id,
         result=result,
         auth=is_authorized,
+        **({"hide_adult": True} if hide_adult else {}),
     )
+    if hide_adult:
+        await _reply_photo_safe(message, secrets.choice(no_pic), sfw_caption, reply_markup=buttons)
+        return
+
+    photo_url, caption = _extract_media_photo_and_caption(media_type, result)
     await _reply_photo_safe(
         message,
         photo_url,
@@ -578,6 +585,43 @@ async def _fetch_media_result(
     )
 
 
+async def _hid_adult_card(
+    callback_query: CallbackQuery,
+    media_type: str,
+    result: tuple | list,
+    query_key: str | None,
+    page: int | None,
+    display_user_id: int,
+) -> bool:
+    """True when an 18+ card must not be redrawn here: it was swapped for the notice (in a
+    filtered chat) or skipped (no message, so no chat policy to check)."""
+    if media_type not in ("ANIME", "MANGA", "AIRING") or not _is_result_adult(result):
+        return False
+    # Without the message, there is no destination chat policy to check.
+    if not callback_query.message:
+        return True
+    if not await is_sfw_chat(callback_query.message.chat.id):
+        return False
+    buttons = None
+    if query_key is not None and page is not None:
+        buttons = get_btns(
+            media_type,
+            result=result,
+            user=display_user_id,
+            auth=True,
+            list_query=query_key,
+            list_page=page,
+            hide_adult=True,
+        )
+    await _edit_media_safe(
+        callback_query,
+        secrets.choice(no_pic),
+        _NSFW_MEDIA,
+        reply_markup=buttons,
+    )
+    return True
+
+
 async def _refresh_media_message(
     callback_query: CallbackQuery,
     media_type: str,
@@ -602,29 +646,8 @@ async def _refresh_media_message(
             disable_preview=True,
         )
         return
-    if media_type in ("ANIME", "MANGA", "AIRING") and _is_result_adult(result):
-        # Without the message, there is no destination chat policy to check.
-        if not callback_query.message:
-            return
-        if await is_sfw_chat(callback_query.message.chat.id):
-            buttons = None
-            if query_key is not None and page is not None:
-                buttons = get_btns(
-                    media_type,
-                    result=result,
-                    user=display_user_id,
-                    auth=True,
-                    list_query=query_key,
-                    list_page=page,
-                    hide_adult=True,
-                )
-            await _edit_media_safe(
-                callback_query,
-                secrets.choice(no_pic),
-                _NSFW_MEDIA,
-                reply_markup=buttons,
-            )
-            return
+    if await _hid_adult_card(callback_query, media_type, result, query_key, page, display_user_id):
+        return
     if media_type == "ANIME" and query_key is None:
         photo_url, caption = result[0], result[1]
     else:

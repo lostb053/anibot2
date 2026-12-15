@@ -74,14 +74,12 @@ from ..utils import rich
 from ..utils.buttons import get_auth_btns, get_btns, get_progress_buttons
 from ..utils.data_parser import (
     get_additional_info,
-    get_airing,
     get_all_genres,
     get_all_tags,
     get_anilist,
     get_anime,
     get_archive,
     get_birthday_characters,
-    get_character,
     get_featured_in_lists,
     get_manga,
     get_media_progress,
@@ -176,6 +174,7 @@ from .anilist_common import (
     _require_callback_admin,
     _resolve_auth_user,
     _restore_card_picker,
+    _search_fetcher,
     _show_settings_page,
     _store_query,
     _studio_rich,
@@ -863,13 +862,6 @@ async def list_tags_genres_cmd(_client: Client, message: Message):
 # ---------------------------------------------------------------------------
 # Callback Query Handlers
 # ---------------------------------------------------------------------------
-
-
-def _search_fetcher(media_type: str) -> Callable[..., Awaitable[Any]]:
-    """The search function behind a paginated `page_<TYPE>_...` button."""
-    if media_type in ("ANIME", "MANGA"):
-        return get_anilist if media_type == "ANIME" else get_manga
-    return get_character if media_type == "CHARACTER" else get_airing
 
 
 async def _blocks_adult_page(media_type: str, chat_id: int, result) -> bool:

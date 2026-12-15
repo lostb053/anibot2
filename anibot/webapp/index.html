@@ -79,6 +79,8 @@
   .item { display: flex; gap: 12px; padding: 8px 0; align-items: center; width: 100%; text-align: left; }
   .item .thumb { width: 46px; height: 66px; border-radius: 8px; object-fit: cover; flex: none;
     background: var(--bg2); }
+  /* clip-path runs after filter, so the blur stays inside the rounded thumb */
+  .item .thumb.nsfw { filter: blur(8px); clip-path: inset(0 round 8px); }
   .item .time { width: 66px; flex: none; white-space: nowrap; font-size: 14px; color: var(--hint); font-variant-numeric: tabular-nums; }
   .tabs { position: fixed; left: 0; right: 0; bottom: 0; display: flex; background: var(--bg2);
     padding-bottom: env(safe-area-inset-bottom); z-index: 5; }
@@ -707,9 +709,11 @@ function openCharacter(id) { haptic(); push((view) => renderCharacter(view, id))
 
 async function renderCharacter(view, id) {
   view.append(spinner());
+  const nav = state.nav;
   let c;
   try { c = (await api("character", { id })).character; }
-  catch (err) { view.replaceChildren(errorBox(err, () => render())); return; }
+  catch (err) { if (nav === state.nav) { view.replaceChildren(errorBox(err, () => render())); } return; }
+  if (nav !== state.nav) return;
   const dob = c.dateOfBirth && c.dateOfBirth.month
     ? new Date(2000, c.dateOfBirth.month - 1, c.dateOfBirth.day || 1).toLocaleDateString([], { month: "long", day: c.dateOfBirth.day ? "numeric" : undefined })
     : null;
@@ -766,7 +770,7 @@ function renderSchedule(view) {
         const t = new Date(it.airingAt * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
         list.append(h("button", { class: "item", style: it.airingAt < now ? "opacity:.55" : null, onclick: () => openMedia(it.media.id) },
           h("span", { class: "time" }, t),
-          h("img", { class: "thumb", src: it.media.coverImage && it.media.coverImage.large, loading: "lazy", alt: "" }),
+          h("img", { class: blurAdult(it.media.isAdult) ? "thumb nsfw" : "thumb", src: it.media.coverImage && it.media.coverImage.large, loading: "lazy", alt: "" }),
           h("div", { class: "grow" }, h("div", {}, title(it.media.title)),
             h("div", { class: "hint" }, `Episode ${it.episode}` + (it.media.format ? " · " + pretty(it.media.format) : "")))));
       }
@@ -849,7 +853,7 @@ function renderList(view) {
           plus.disabled = false;
         } }, "+1");
         const row = h("div", { class: "item", role: "button", onclick: () => openMedia(m.id) },
-          h("img", { class: "thumb", src: m.coverImage && m.coverImage.large, loading: "lazy", alt: "" }),
+          h("img", { class: blurAdult(m.isAdult) ? "thumb nsfw" : "thumb", src: m.coverImage && m.coverImage.large, loading: "lazy", alt: "" }),
           h("div", { class: "grow" }, h("div", {}, title(m.title)), prog), plus);
         body.append(row);
       }

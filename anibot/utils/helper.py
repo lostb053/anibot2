@@ -180,21 +180,27 @@ _DISABLED_CMDS_TTL_CACHE: BoundedDict = BoundedDict(maxsize=2000)
 # own (only /dbcleanup removes groups, and it clears this), so no TTL is needed;
 # it saves one MongoDB lookup per command sent in a group.
 _KNOWN_GROUPS: BoundedDict = BoundedDict(maxsize=5000)
+# Bumped on every ban/unban and /disable change, so a DB read that started before
+# the change can't cache the old answer (same pattern as `_SFW_GENERATION`).
+_IGNORED_GENERATION = [0]
+_DISABLED_CMDS_GENERATION = [0]
 
 
 async def is_user_ignored(user_id: int) -> bool:
     """Check whether user_id is in IGNORED_USERS with a 60s in-memory TTL cache."""
-    now = monotonic()
     cached = _IGNORED_TTL_CACHE.get(user_id)
-    if cached is not None and now < cached[1]:
+    if cached is not None and monotonic() < cached[1]:
         return cached[0]
+    generation = _IGNORED_GENERATION[0]
     ignored = (await IGNORE.find_one({"_id": user_id})) is not None
-    _IGNORED_TTL_CACHE[user_id] = (ignored, now + _GUARD_CACHE_TTL)
+    if _IGNORED_GENERATION[0] == generation:  # no ban/unban landed while we read
+        _IGNORED_TTL_CACHE[user_id] = (ignored, monotonic() + _GUARD_CACHE_TTL)
     return ignored
 
 
 def invalidate_ignored_user_cache(user_id: int | None = None) -> None:
     """Invalidate cached IGNORED_USERS state for one user (or all users if None)."""
+    _IGNORED_GENERATION[0] += 1
     if user_id is None:
         _IGNORED_TTL_CACHE.clear()
     else:
@@ -203,14 +209,15 @@ def invalidate_ignored_user_cache(user_id: int | None = None) -> None:
 
 async def get_disabled_cmds(chat_id: int) -> frozenset[str]:
     """Fetch disabled commands for chat_id with a 60s in-memory TTL cache."""
-    now = monotonic()
     cached = _DISABLED_CMDS_TTL_CACHE.get(chat_id)
-    if cached is not None and now < cached[1]:
+    if cached is not None and monotonic() < cached[1]:
         return cached[0]
+    generation = _DISABLED_CMDS_GENERATION[0]
     doc = await DISABLED_CMDS.find_one({"_id": chat_id})
     raw_list = (doc.get("cmd_list") or "") if doc else ""
     cmds = frozenset(raw_list.split())
-    _DISABLED_CMDS_TTL_CACHE[chat_id] = (cmds, now + _GUARD_CACHE_TTL)
+    if _DISABLED_CMDS_GENERATION[0] == generation:  # no /disable or /enable landed while we read
+        _DISABLED_CMDS_TTL_CACHE[chat_id] = (cmds, monotonic() + _GUARD_CACHE_TTL)
     return cmds
 
 
@@ -223,6 +230,7 @@ async def is_cmd_disabled(chat_id: int, cmd_name: str) -> bool:
 
 def invalidate_disabled_cmds_cache(chat_id: int | None = None) -> None:
     """Invalidate cached DISABLED_CMDS set for one chat (or all chats if None)."""
+    _DISABLED_CMDS_GENERATION[0] += 1
     if chat_id is None:
         _DISABLED_CMDS_TTL_CACHE.clear()
     else:
@@ -442,6 +450,7 @@ async def _record_spam_and_check_ban(user_id: int) -> str | None:
             {"$setOnInsert": {"_id": user_id}},
             upsert=True,
         )
+        _IGNORED_GENERATION[0] += 1
         _IGNORED_TTL_CACHE[user_id] = (True, monotonic() + _GUARD_CACHE_TTL)
         # A burst can reach the limit in several handlers at once: log the ban once.
         if getattr(result, "upserted_id", None) is not None:
@@ -593,8 +602,6 @@ def _refresh_caches_after(raw_cmd: str, chat_id: int) -> None:
         invalidate_sfw_cache(None)
         invalidate_spoiler_cache(None)
         _KNOWN_GROUPS.clear()
-    elif raw_cmd in ("mute", "unmute"):
-        invalidate_ignored_user_cache(None)
 
 
 async def _command_disabled_here(message: Message, raw_cmd: str) -> bool:
@@ -606,13 +613,15 @@ async def _command_disabled_here(message: Message, raw_cmd: str) -> bool:
     return bool(check_cmd) and await is_cmd_disabled(chat_id_of(message), check_cmd)
 
 
-def _secret_command_name(func, raw_cmd: str) -> str:
+def _secret_command_name(func, raw_cmd: str, msg_text: str = "") -> str:
     """The command name to show redacted in error reports, or "" for a normal command.
 
     /code carries an AniList authorization code: keep it out of error reports.
     Classify by the dispatched handler too, since overlapping prefixes can
     make the parsed command name differ from the one the filter matched.
     """
+    if raw_cmd == "start" and "code_" in msg_text:
+        return "start"  # /start code_<token> finishes an AniList login
     return _SECRET_HANDLERS.get(func.__name__) or (raw_cmd if raw_cmd in ("code", "git") else "")
 
 
@@ -646,7 +655,7 @@ def control_user(func):
         reply_msg = (
             message.reply_to_message if func.__name__ == "reverse_search_cmd" else None
         )
-        secret_name = _secret_command_name(func, raw_cmd)
+        secret_name = _secret_command_name(func, raw_cmd, msg_text)
         secret_cmd = bool(secret_name)
         await _execute_with_retry(
             lambda: func(client, message),

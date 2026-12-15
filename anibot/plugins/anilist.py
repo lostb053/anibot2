@@ -832,7 +832,9 @@ async def score_btn_cb(_client: Client, cq: CallbackQuery):
         await cq.answer("Failed to update the score.", show_alert=True)
         return
     if await _redraw_saved_card(cq, media_type, media_id, user_id) or await _close_card_picker(cq):
-        await cq.answer(_format_score_result(info).replace("**", "").replace("`", ""), show_alert=True)
+        # Alerts are capped at 200 characters; the score is already saved, so never fail here.
+        alert = _format_score_result(info).replace("**", "").replace("`", "")
+        await cq.answer(alert if len(alert) <= 200 else alert[:197] + "...", show_alert=True)
         return
     await edit_text_safe(cq, _format_score_result(info))
     await cq.answer()

@@ -366,12 +366,14 @@ async def db_cleanup(client: Client, message: Message):
     await status_msg.edit_text("Checking 2nd collection!!!")
     # Authorization records contain credentials; report only their removal count.
     # Only `id` is needed here, so AniList tokens and login codes are never loaded.
-    auth_docs = [doc async for doc in AUTH_USERS.find({}, {"id": 1})]
+    auth_docs = [doc async for doc in AUTH_USERS.find({}, {"id": 1, "created_at": 1})]
     for auth_doc in auth_docs:
         user_id = auth_doc.get("id")
         if user_id == "pending":
-            removed_count += 1
-            await AUTH_USERS.delete_one({"_id": auth_doc["_id"]})
+            # A login still within its link lifetime may be in progress: keep it.
+            if _is_stale_login(auth_doc):
+                removed_count += 1
+                await AUTH_USERS.delete_one({"_id": auth_doc["_id"]})
             continue
         if user_id is None:
             continue

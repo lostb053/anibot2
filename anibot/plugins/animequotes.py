@@ -47,12 +47,12 @@ async def _fetch_quote() -> dict | None:
     return {
         "quote": quote_content,
         "character": (
-            character_info.get("name", "Unknown")
+            character_info.get("name") or "Unknown"
             if isinstance(character_info, dict)
             else "Unknown"
         ),
         "anime": (
-            anime_info.get("name", "Unknown")
+            anime_info.get("name") or "Unknown"
             if isinstance(anime_info, dict)
             else "Unknown"
         ),

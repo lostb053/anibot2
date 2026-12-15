@@ -483,6 +483,8 @@ async def op_save(body: dict, user_id: int, query: QueryFn, is_linked) -> dict:
     if progress is not None:
         variables["progress"] = progress
     if score is not None:
+        if isinstance(score, bool):  # float(True) would pass as 1.0
+            raise ApiError("Invalid score")
         try:
             score_value = float(score)
         except (TypeError, ValueError) as exc:

@@ -228,10 +228,12 @@ async def _report_trace_failure(status_msg: Message, replied: Message, fallback:
     trace_str = format_exc()
     err_lines = [ln for ln in trace_str.splitlines() if ln.strip()]
     summary_line = err_lines[-1] if err_lines else fallback
-    await status_msg.edit_text(
-        f"{summary_line}\n\nTrying again in 2-3 minutes might just fix this"
-    )
+    # Log first: a failed edit must not lose the traceback.
     await clog("ANIBOT", trace_str, "TRACEMOE", replied=replied)
+    with suppress(RPCError):
+        await status_msg.edit_text(
+            f"{summary_line}\n\nTrying again in 2-3 minutes might just fix this"
+        )
 
 
 async def _send_trace_result(

@@ -329,7 +329,7 @@ function mediaCard(m) {
 function progressCap(m, current) {
   const total = m.episodes || m.chapters || null;
   const next = m.type === "ANIME" && !total && m.nextAiringEpisode && m.nextAiringEpisode.episode;
-  const aired = next > 1 ? next - 1 : null;
+  const aired = next >= 1 ? next - 1 : null;  // next episode 1: none aired yet
   const limit = total || (aired == null ? null : Math.max(aired, current || 0));
   const label = (p) => total ? `${p} / ${total}` : aired != null ? `${p} / ? (${aired} aired)` : String(p);
   return { total, aired, limit, label };

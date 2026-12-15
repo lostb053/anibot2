@@ -70,48 +70,105 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Check Mini App inline JavaScript syntax
+      - name: Check Mini App HTML structure, DOM IDs, and JavaScript
         run: |
           python3 - <<'PY'
           from html.parser import HTMLParser
+          import json
           from pathlib import Path
+          import re
           import subprocess
           import tempfile
 
+          VOID_TAGS = frozenset({
+              "area", "base", "br", "col", "embed", "hr", "img", "input",
+              "link", "meta", "param", "source", "track", "wbr",
+          })
 
-          class _ScriptExtractor(HTMLParser):
+
+          class _WebAppParser(HTMLParser):
               def __init__(self) -> None:
                   super().__init__(convert_charrefs=False)
                   self.scripts: list[tuple[int, str]] = []
-                  self._line: int | None = None
+                  self.ids: dict[str, int] = {}
+                  self.duplicate_ids: list[tuple[str, int, int]] = []
+                  self.tag_errors: list[str] = []
+                  self._stack: list[tuple[str, int]] = []
+                  self._script_line: int | None = None
                   self._chunks: list[str] = []
 
               def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-                  if tag.lower() == "script" and not any(k.lower() == "src" for k, _ in attrs):
-                      self._line = self.getpos()[0]
+                  tag_l = tag.lower()
+                  line = self.getpos()[0]
+                  for k, v in attrs:
+                      if k.lower() == "id" and v:
+                          if v in self.ids:
+                              self.duplicate_ids.append((v, self.ids[v], line))
+                          else:
+                              self.ids[v] = line
+                  if tag_l not in VOID_TAGS:
+                      self._stack.append((tag_l, line))
+                  if tag_l == "script" and not any(k.lower() == "src" for k, _ in attrs):
+                      self._script_line = line
                       self._chunks = []
 
               def handle_data(self, data: str) -> None:
-                  if self._line is not None:
+                  if self._script_line is not None:
                       self._chunks.append(data)
 
               def handle_endtag(self, tag: str) -> None:
-                  if tag.lower() == "script" and self._line is not None:
-                      self.scripts.append((self._line, "".join(self._chunks)))
-                      self._line = None
+                  tag_l = tag.lower()
+                  line = self.getpos()[0]
+                  if tag_l == "script" and self._script_line is not None:
+                      self.scripts.append((self._script_line, "".join(self._chunks)))
+                      self._script_line = None
                       self._chunks = []
+                  if tag_l in VOID_TAGS:
+                      return
+                  if not self._stack or self._stack[-1][0] != tag_l:
+                      expected = f"</{self._stack[-1][0]}>" if self._stack else "nothing"
+                      self.tag_errors.append(f"line {line}: unexpected </{tag_l}> (expected {expected})")
+                      return
+                  self._stack.pop()
 
 
           html_path = Path("anibot/webapp/index.html")
-          parser = _ScriptExtractor()
+          parser = _WebAppParser()
           parser.feed(html_path.read_text(encoding="utf-8"))
+          parser.close()
+
+          for tag, line in parser._stack:
+              parser.tag_errors.append(f"line {line}: unclosed <{tag}>")
+          assert not parser.tag_errors, f"HTML tag errors in {html_path}:\n" + "\n".join(parser.tag_errors)
+          assert not parser.duplicate_ids, f"Duplicate HTML id(s) in {html_path}: {parser.duplicate_ids}"
           assert parser.scripts, f"No inline <script> blocks found in {html_path}"
 
+          all_js = "\n".join(body for _, body in parser.scripts)
+          dynamic_ids = set(re.findall(r'\.id\s*=\s*["\']([A-Za-z_][\w-]*)["\']', all_js))
+          dynamic_ids |= set(re.findall(r'\bid\s*:\s*["\']([A-Za-z_][\w-]*)["\']', all_js))
+          known_ids = set(parser.ids) | dynamic_ids
+          dom_refs = set(re.findall(r'getElementById\(\s*["\']([A-Za-z_][\w-]*)["\']\s*\)', all_js))
+          dom_refs |= set(re.findall(r'(?:\$|querySelector)\(\s*["\']#([A-Za-z_][\w-]*)["\']\s*\)', all_js))
+          missing_ids = sorted(dom_refs - known_ids)
+          assert not missing_ids, f"JS references missing HTML id(s) in {html_path}: {missing_ids}"
+          print(f"HTML OK: {len(parser.ids)} unique IDs, {len(dom_refs)} JS ID refs verified")
+
           with tempfile.TemporaryDirectory() as tmp:
+              oxlint_cfg = Path(tmp) / "oxlint.json"
+              oxlint_cfg.write_text(json.dumps({
+                  "env": {"browser": True},
+                  "rules": {"no-undef": "error"},
+              }), encoding="utf-8")
+              js_files: list[str] = []
               for idx, (start_line, body) in enumerate(parser.scripts, 1):
                   js_file = Path(tmp) / f"index_script_{idx}.js"
-                  # Pad leading newlines so Node error line numbers match index.html.
+                  # Pad leading newlines so Node and oxlint line numbers match index.html.
                   js_file.write_text("\n" * (start_line - 1) + body, encoding="utf-8")
                   subprocess.run(["node", "--check", str(js_file)], check=True)
-                  print(f"OK: {html_path} inline script #{idx} (line {start_line}, {len(body.splitlines())} lines)")
+                  js_files.append(str(js_file))
+                  print(f"Syntax OK: {html_path} inline script #{idx} (line {start_line}, {len(body.splitlines())} lines)")
+              subprocess.run(
+                  ["npx", "--yes", "oxlint@1.98.0", "-c", str(oxlint_cfg), "--deny", "correctness", "--deny", "suspicious", *js_files],
+                  check=True,
+              )
           PY

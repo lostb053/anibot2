@@ -137,10 +137,8 @@ async def _lottie_to_png(tgs_path: str, png_path: str) -> None:
         _remove_if_exists(svg_path)
 
 
-async def media_to_image(
-    client, _message: Message, status_msg: Message, replied: Message
-) -> str | None:
-    """Download photo/sticker/GIF/video and return a local image path for reverse search."""
+async def _download_for_search(client, status_msg: Message, replied: Message) -> str | None:
+    """Download the replied photo/sticker/GIF/video; on failure say why and return None."""
     media = (
         replied.photo
         or replied.sticker
@@ -162,6 +160,41 @@ async def media_to_image(
     if not downloaded or not os.path.exists(downloaded):
         await _fail_status(status_msg, "Failed to download media.")
         return None
+    return downloaded
+
+
+async def _rename_webp(downloaded: str, out_dir: str, status_msg: Message) -> str | None:
+    """Give a WebP sticker a .png name (renamed, not converted)."""
+    # The bytes stay WebP under a .png name, which the trace.moe / SauceNAO uploads
+    # have been accepting.
+    png_file = os.path.join(out_dir, f"{rand_key()}.png")
+    try:
+        os.replace(downloaded, png_file)
+    except OSError:
+        _remove_if_exists(downloaded)
+        await _fail_status(status_msg, "```Sticker not found...```")
+        return None
+    return png_file
+
+
+async def _first_frame(downloaded: str, out_dir: str, status_msg: Message) -> str | None:
+    """The first frame of a video, GIF or video sticker as a JPEG."""
+    await status_msg.edit_text("`Converting Media To Image ...`")
+    jpg_file = os.path.join(out_dir, f"{rand_key()}.jpg")
+    return await _convert_or_fail(
+        lambda: take_screen_shot(downloaded, 0, jpg_file),
+        downloaded, jpg_file, status_msg,
+        "Failed to extract image frame from media.",
+    )
+
+
+async def media_to_image(
+    client, _message: Message, status_msg: Message, replied: Message
+) -> str | None:
+    """Download photo/sticker/GIF/video and return a local image path for reverse search."""
+    downloaded = await _download_for_search(client, status_msg, replied)
+    if downloaded is None:
+        return None
 
     out_dir = os.path.dirname(downloaded) or DOWN_PATH
     kind = _sticker_kind(replied.sticker, downloaded)
@@ -173,28 +206,10 @@ async def media_to_image(
             downloaded, png_file, status_msg,
             "Failed to convert animated sticker to image.",
         )
-
     if kind == "video" or replied.animation or replied.video:
-        await status_msg.edit_text("`Converting Media To Image ...`")
-        jpg_file = os.path.join(out_dir, f"{rand_key()}.jpg")
-        return await _convert_or_fail(
-            lambda: take_screen_shot(downloaded, 0, jpg_file),
-            downloaded, jpg_file, status_msg,
-            "Failed to extract image frame from media.",
-        )
-
+        return await _first_frame(downloaded, out_dir, status_msg)
     if kind == "webp":
-        # Renamed, not converted: the bytes stay WebP under a .png name, which the
-        # trace.moe / SauceNAO uploads have been accepting.
-        png_file = os.path.join(out_dir, f"{rand_key()}.png")
-        try:
-            os.replace(downloaded, png_file)
-        except OSError:
-            _remove_if_exists(downloaded)
-            await _fail_status(status_msg, "```Sticker not found...```")
-            return None
-        return png_file
-
+        return await _rename_webp(downloaded, out_dir, status_msg)
     return downloaded
 
 

@@ -775,5 +775,58 @@ class TestAniListCommon(unittest.TestCase):
         tracked.assert_not_called()
 
 
+class _GraphQLResponse:
+    def __init__(self, status, body=None, retry_after=None):
+        self.status = status
+        self.headers = {} if retry_after is None else {"Retry-After": retry_after}
+        self._body = body
+
+    async def json(self, content_type=None):
+        return self._body
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_exc):
+        return False
+
+
+class TestAniListGraphQL(unittest.TestCase):
+    @async_test
+    async def test_retries_once_with_a_bounded_delay_and_sends_the_token(self):
+        from anibot.utils import helper
+
+        responses = [_GraphQLResponse(429, retry_after="60"), _GraphQLResponse(200, {"data": {"x": 1}})]
+        session = SimpleNamespace(post=mock.MagicMock(side_effect=responses))
+        auth_users = mock.AsyncMock()
+        auth_users.find_one.return_value = {"token": "tok"}
+        with (
+            mock.patch.object(helper, "get_session", mock.AsyncMock(return_value=session)),
+            mock.patch.object(helper, "AUTH_USERS", auth_users),
+            mock.patch.object(helper.asyncio, "sleep", mock.AsyncMock()) as sleep,
+        ):
+            result = await helper.query_anilist_graphql("q", {"a": 1}, auth=True, user="5")
+        self.assertEqual(result, {"data": {"x": 1}})
+        sleep.assert_awaited_once_with(5)
+        self.assertEqual(session.post.call_args.kwargs["headers"]["Authorization"], "Bearer tok")
+        auth_users.find_one.assert_awaited_once_with({"id": 5})
+
+    @async_test
+    async def test_second_failure_is_returned_and_no_token_without_auth(self):
+        from anibot.utils import helper
+
+        responses = [_GraphQLResponse(503, retry_after="soon"), _GraphQLResponse(503, {"errors": ["down"]})]
+        session = SimpleNamespace(post=mock.MagicMock(side_effect=responses))
+        with (
+            mock.patch.object(helper, "get_session", mock.AsyncMock(return_value=session)),
+            mock.patch.object(helper.asyncio, "sleep", mock.AsyncMock()) as sleep,
+        ):
+            result = await helper.query_anilist_graphql("q", {}, auth=False, user=5)
+        self.assertEqual(result, {"errors": ["down"]})
+        sleep.assert_awaited_once_with(2)
+        self.assertNotIn("Authorization", session.post.call_args.kwargs["headers"])
+        self.assertEqual([helper._retry_delay(v) for v in ("0", "3", "9", "x")], [1, 3, 5, 2])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -625,6 +625,31 @@ def _secret_command_name(func, raw_cmd: str, msg_text: str = "") -> str:
     return _SECRET_HANDLERS.get(func.__name__) or (raw_cmd if raw_cmd in ("code", "git") else "")
 
 
+async def _sender_ignored(message: Message, user_id) -> tuple[bool, int | None]:
+    """(sender is banned, user who /connect-ed this channel or None).
+
+    A /connect-ed channel or anonymous admin acts for the user who connected
+    it, so that user's ban and spam count apply too.
+    """
+    if await is_user_ignored(user_id):
+        return True, None
+    connected_uid = None if getattr(message, "from_user", None) else await get_user_from_channel(user_id)
+    if connected_uid is not None and await is_user_ignored(connected_uid):
+        return True, connected_uid
+    return False, connected_uid
+
+
+async def _command_blocked(message: Message, user_id) -> bool:
+    """True when a ban, a group's disabled command, or the spam limit stops this command."""
+    ignored, connected_uid = await _sender_ignored(message, user_id)
+    if ignored:
+        return True
+    if await _command_disabled_here(message, _extract_raw_cmd(message.text or message.caption or "")):
+        return True
+    spam_id = connected_uid if connected_uid is not None else user_id
+    return await _spam_blocked(message, spam_id)
+
+
 def control_user(func):
     """Enforce group registration, ban/disable gates, spam limits, and FloodWait retries."""
     @wraps(func)
@@ -633,35 +658,19 @@ def control_user(func):
             return
         chat_id = chat_id_of(message)
         await _register_group(message)
-        user_id = extract_user_id(message)
-        if await is_user_ignored(user_id):
-            return
-        # A /connect-ed channel or anonymous admin acts for the user who connected
-        # it, so that user's ban and spam count apply too.
-        connected_uid = (
-            None
-            if getattr(message, "from_user", None)
-            else await get_user_from_channel(user_id)
-        )
-        if connected_uid is not None and await is_user_ignored(connected_uid):
+        if await _command_blocked(message, extract_user_id(message)):
             return
         msg_text = message.text or message.caption or ""
         raw_cmd = _extract_raw_cmd(msg_text)
-        if await _command_disabled_here(message, raw_cmd):
-            return
-        spam_id = connected_uid if connected_uid is not None else user_id
-        if await _spam_blocked(message, spam_id):
-            return
         reply_msg = (
             message.reply_to_message if func.__name__ == "reverse_search_cmd" else None
         )
         secret_name = _secret_command_name(func, raw_cmd, msg_text)
-        secret_cmd = bool(secret_name)
         await _execute_with_retry(
             lambda: func(client, message),
-            f"Message:\n/{secret_name} [redacted]" if secret_cmd else f"Message:\n{msg_text}",
+            f"Message:\n/{secret_name} [redacted]" if secret_name else f"Message:\n{msg_text}",
             "COMMAND",
-            msg=None if secret_cmd else message,
+            msg=None if secret_name else message,
             replied=reply_msg,
         )
         _refresh_caches_after(raw_cmd, chat_id)
@@ -865,14 +874,8 @@ async def get_user_from_channel(cid) -> int | None:
     return doc.get("usr") if doc else None
 
 
-async def query_anilist_graphql(
-    query: str,
-    vars_: dict,
-    auth: bool = False,
-    user: int | None = None,
-) -> dict:
-    """Execute an AniList GraphQL request with optional auth token and retry logic."""
-    url = "https://graphql.anilist.co"
+async def _anilist_headers(auth: bool, user: int | None) -> dict[str, str]:
+    """JSON headers, plus the user's AniList bearer token when `auth` and they linked one."""
     headers = {
         "Content-Type": "application/json",
         "Accept": "application/json",
@@ -881,6 +884,23 @@ async def query_anilist_graphql(
         auth_doc = await AUTH_USERS.find_one({"id": int(user)})
         if auth_doc and auth_doc.get("token"):
             headers["Authorization"] = f"Bearer {auth_doc['token']}"
+    return headers
+
+
+def _retry_delay(retry_header: str) -> int:
+    """Seconds to wait from a Retry-After header: 2 when it isn't a number, kept within 1-5."""
+    return min(max(int(retry_header) if retry_header.isdigit() else 2, 1), 5)
+
+
+async def query_anilist_graphql(
+    query: str,
+    vars_: dict,
+    auth: bool = False,
+    user: int | None = None,
+) -> dict:
+    """Execute an AniList GraphQL request with optional auth token and retry logic."""
+    url = "https://graphql.anilist.co"
+    headers = await _anilist_headers(auth, user)
     session = await get_session()
     payload = {"query": query, "variables": vars_}
     for attempt in range(2):
@@ -889,8 +909,7 @@ async def query_anilist_graphql(
                 return await _anilist_json(resp)
             retry_header = resp.headers.get("Retry-After", "2")
         # Wait outside the request, so the pooled connection is free meanwhile.
-        delay = min(max(int(retry_header) if retry_header.isdigit() else 2, 1), 5)
-        await asyncio.sleep(delay)
+        await asyncio.sleep(_retry_delay(retry_header))
     return {"errors": [{"message": "AniList API unavailable"}], "data": {}}
 
 

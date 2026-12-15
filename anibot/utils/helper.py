@@ -12,7 +12,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from functools import wraps
 from io import BytesIO
-from time import monotonic, time
+from time import monotonic
 from traceback import format_exc
 from typing import Any, cast
 from uuid import uuid4
@@ -97,6 +97,20 @@ async def cache_set(key: str, value: Any) -> None:
     )
 
 
+def is_int_text(text: str, signed: bool = False) -> bool:
+    """True when int() takes `text`: ASCII digits, after one leading "-" when `signed`.
+
+    str.isdigit() alone also passes superscripts such as "²", which int() rejects.
+    """
+    body = text.removeprefix("-") if signed else text
+    return body.isascii() and body.isdigit()
+
+
+async def cache_delete(key: str) -> None:
+    """Drop persisted callback query state (cache_get then returns None, as when unset)."""
+    await QUERY_CACHE.delete_one({"_id": key})
+
+
 async def cache_get(key: str) -> Any:
     """Fetch persisted callback query state from MongoDB if evicted from RAM."""
     doc = await QUERY_CACHE.find_one({"_id": key})
@@ -166,21 +180,27 @@ _DISABLED_CMDS_TTL_CACHE: BoundedDict = BoundedDict(maxsize=2000)
 # own (only /dbcleanup removes groups, and it clears this), so no TTL is needed;
 # it saves one MongoDB lookup per command sent in a group.
 _KNOWN_GROUPS: BoundedDict = BoundedDict(maxsize=5000)
+# Bumped on every ban/unban and /disable change, so a DB read that started before
+# the change can't cache the old answer (same pattern as `_SFW_GENERATION`).
+_IGNORED_GENERATION = [0]
+_DISABLED_CMDS_GENERATION = [0]
 
 
 async def is_user_ignored(user_id: int) -> bool:
     """Check whether user_id is in IGNORED_USERS with a 60s in-memory TTL cache."""
-    now = monotonic()
     cached = _IGNORED_TTL_CACHE.get(user_id)
-    if cached is not None and now < cached[1]:
+    if cached is not None and monotonic() < cached[1]:
         return cached[0]
+    generation = _IGNORED_GENERATION[0]
     ignored = (await IGNORE.find_one({"_id": user_id})) is not None
-    _IGNORED_TTL_CACHE[user_id] = (ignored, now + _GUARD_CACHE_TTL)
+    if _IGNORED_GENERATION[0] == generation:  # no ban/unban landed while we read
+        _IGNORED_TTL_CACHE[user_id] = (ignored, monotonic() + _GUARD_CACHE_TTL)
     return ignored
 
 
 def invalidate_ignored_user_cache(user_id: int | None = None) -> None:
     """Invalidate cached IGNORED_USERS state for one user (or all users if None)."""
+    _IGNORED_GENERATION[0] += 1
     if user_id is None:
         _IGNORED_TTL_CACHE.clear()
     else:
@@ -189,14 +209,15 @@ def invalidate_ignored_user_cache(user_id: int | None = None) -> None:
 
 async def get_disabled_cmds(chat_id: int) -> frozenset[str]:
     """Fetch disabled commands for chat_id with a 60s in-memory TTL cache."""
-    now = monotonic()
     cached = _DISABLED_CMDS_TTL_CACHE.get(chat_id)
-    if cached is not None and now < cached[1]:
+    if cached is not None and monotonic() < cached[1]:
         return cached[0]
+    generation = _DISABLED_CMDS_GENERATION[0]
     doc = await DISABLED_CMDS.find_one({"_id": chat_id})
     raw_list = (doc.get("cmd_list") or "") if doc else ""
     cmds = frozenset(raw_list.split())
-    _DISABLED_CMDS_TTL_CACHE[chat_id] = (cmds, now + _GUARD_CACHE_TTL)
+    if _DISABLED_CMDS_GENERATION[0] == generation:  # no /disable or /enable landed while we read
+        _DISABLED_CMDS_TTL_CACHE[chat_id] = (cmds, monotonic() + _GUARD_CACHE_TTL)
     return cmds
 
 
@@ -209,6 +230,7 @@ async def is_cmd_disabled(chat_id: int, cmd_name: str) -> bool:
 
 def invalidate_disabled_cmds_cache(chat_id: int | None = None) -> None:
     """Invalidate cached DISABLED_CMDS set for one chat (or all chats if None)."""
+    _DISABLED_CMDS_GENERATION[0] += 1
     if chat_id is None:
         _DISABLED_CMDS_TTL_CACHE.clear()
     else:
@@ -413,7 +435,7 @@ def _checked_cb(callback_data: str) -> str:
 
 async def _record_spam_and_check_ban(user_id: int) -> str | None:
     """Track timestamps in a 10s sliding window; return 'ban' at >=10 events or 'warn' at 7."""
-    now = time()
+    now = monotonic()
     history = USER_RATE_LIMITS.get(user_id)
     if not isinstance(history, deque):
         history = deque()
@@ -423,13 +445,16 @@ async def _record_spam_and_check_ban(user_id: int) -> str | None:
     USER_RATE_LIMITS[user_id] = history
     count = len(history)
     if count >= 10:
-        await IGNORE.update_one(
+        result = await IGNORE.update_one(
             {"_id": user_id},
             {"$setOnInsert": {"_id": user_id}},
             upsert=True,
         )
+        _IGNORED_GENERATION[0] += 1
         _IGNORED_TTL_CACHE[user_id] = (True, monotonic() + _GUARD_CACHE_TTL)
-        await clog("ANIBOT", f"UserID: {user_id}", "BAN")
+        # A burst can reach the limit in several handlers at once: log the ban once.
+        if getattr(result, "upserted_id", None) is not None:
+            await clog("ANIBOT", f"UserID: {user_id}", "BAN")
         return "ban"
     if count == 7:
         await clog("ANIBOT", f"UserID: {user_id}", "SPAM")
@@ -577,8 +602,6 @@ def _refresh_caches_after(raw_cmd: str, chat_id: int) -> None:
         invalidate_sfw_cache(None)
         invalidate_spoiler_cache(None)
         _KNOWN_GROUPS.clear()
-    elif raw_cmd in ("mute", "unmute"):
-        invalidate_ignored_user_cache(None)
 
 
 async def _command_disabled_here(message: Message, raw_cmd: str) -> bool:
@@ -590,13 +613,15 @@ async def _command_disabled_here(message: Message, raw_cmd: str) -> bool:
     return bool(check_cmd) and await is_cmd_disabled(chat_id_of(message), check_cmd)
 
 
-def _secret_command_name(func, raw_cmd: str) -> str:
+def _secret_command_name(func, raw_cmd: str, msg_text: str = "") -> str:
     """The command name to show redacted in error reports, or "" for a normal command.
 
     /code carries an AniList authorization code: keep it out of error reports.
     Classify by the dispatched handler too, since overlapping prefixes can
     make the parsed command name differ from the one the filter matched.
     """
+    if raw_cmd == "start" and "code_" in msg_text:
+        return "start"  # /start code_<token> finishes an AniList login
     return _SECRET_HANDLERS.get(func.__name__) or (raw_cmd if raw_cmd in ("code", "git") else "")
 
 
@@ -611,16 +636,26 @@ def control_user(func):
         user_id = extract_user_id(message)
         if await is_user_ignored(user_id):
             return
+        # A /connect-ed channel or anonymous admin acts for the user who connected
+        # it, so that user's ban and spam count apply too.
+        connected_uid = (
+            None
+            if getattr(message, "from_user", None)
+            else await get_user_from_channel(user_id)
+        )
+        if connected_uid is not None and await is_user_ignored(connected_uid):
+            return
         msg_text = message.text or message.caption or ""
         raw_cmd = _extract_raw_cmd(msg_text)
         if await _command_disabled_here(message, raw_cmd):
             return
-        if await _spam_blocked(message, user_id):
+        spam_id = connected_uid if connected_uid is not None else user_id
+        if await _spam_blocked(message, spam_id):
             return
         reply_msg = (
             message.reply_to_message if func.__name__ == "reverse_search_cmd" else None
         )
-        secret_name = _secret_command_name(func, raw_cmd)
+        secret_name = _secret_command_name(func, raw_cmd, msg_text)
         secret_cmd = bool(secret_name)
         await _execute_with_retry(
             lambda: func(client, message),
@@ -850,27 +885,30 @@ async def query_anilist_graphql(
     payload = {"query": query, "variables": vars_}
     for attempt in range(2):
         async with session.post(url, json=payload, headers=headers) as resp:
-            if resp.status in (429, 502, 503, 504) and attempt == 0:
-                retry_header = resp.headers.get("Retry-After", "2")
-                delay = min(max(int(retry_header) if retry_header.isdigit() else 2, 1), 5)
-                await asyncio.sleep(delay)
-                continue
-            try:
-                data = await resp.json(content_type=None)
-            except (ContentTypeError, ValueError):  # ValueError covers JSONDecodeError
-                return {
-                    "errors": [
-                        {"message": f"AniList API error (HTTP {resp.status})"}
-                    ],
-                    "data": {},
-                }
-            if isinstance(data, dict):
-                return data
-            return {
-                "errors": [{"message": "Unexpected AniList API response"}],
-                "data": {},
-            }
+            if resp.status not in (429, 502, 503, 504) or attempt == 1:
+                return await _anilist_json(resp)
+            retry_header = resp.headers.get("Retry-After", "2")
+        # Wait outside the request, so the pooled connection is free meanwhile.
+        delay = min(max(int(retry_header) if retry_header.isdigit() else 2, 1), 5)
+        await asyncio.sleep(delay)
     return {"errors": [{"message": "AniList API unavailable"}], "data": {}}
+
+
+async def _anilist_json(resp) -> dict:
+    """The JSON body of an AniList reply, or an `errors` dict when it isn't a JSON object."""
+    try:
+        data = await resp.json(content_type=None)
+    except (ContentTypeError, ValueError):  # ValueError covers JSONDecodeError
+        return {
+            "errors": [{"message": f"AniList API error (HTTP {resp.status})"}],
+            "data": {},
+        }
+    if isinstance(data, dict):
+        return data
+    return {
+        "errors": [{"message": "Unexpected AniList API response"}],
+        "data": {},
+    }
 
 
 _COUNTRY_FLAGS = {

@@ -67,7 +67,6 @@ from ..utils.helper import (
     OWNER_ONLY,
     PRIVATE_ONLY,
     SFW_GROUPS,
-    USER_RATE_LIMITS,
     callback_text,
     chat_id_of,
     chunk_lines,
@@ -78,6 +77,7 @@ from ..utils.helper import (
     invalidate_disabled_cmds_cache,
     invalidate_sfw_cache,
     invalidate_spoiler_cache,
+    is_int_text,
     nsfw_spoiler,
     on_button,
     on_command,
@@ -130,7 +130,6 @@ def _is_stale_login(auth_doc: dict) -> bool:
 
 
 CHAT_OWNER = ChatMemberStatus.OWNER
-MEMBER = ChatMemberStatus.MEMBER
 ADMINISTRATOR = ChatMemberStatus.ADMINISTRATOR
 
 # Canonical allowlist for `/disable` and `/enable` — keep in sync with plugin commands.
@@ -366,12 +365,14 @@ async def db_cleanup(client: Client, message: Message):
     await status_msg.edit_text("Checking 2nd collection!!!")
     # Authorization records contain credentials; report only their removal count.
     # Only `id` is needed here, so AniList tokens and login codes are never loaded.
-    auth_docs = [doc async for doc in AUTH_USERS.find({}, {"id": 1})]
+    auth_docs = [doc async for doc in AUTH_USERS.find({}, {"id": 1, "created_at": 1})]
     for auth_doc in auth_docs:
         user_id = auth_doc.get("id")
         if user_id == "pending":
-            removed_count += 1
-            await AUTH_USERS.delete_one({"_id": auth_doc["_id"]})
+            # A login still within its link lifetime may be in progress: keep it.
+            if _is_stale_login(auth_doc):
+                removed_count += 1
+                await AUTH_USERS.delete_one({"_id": auth_doc["_id"]})
             continue
         if user_id is None:
             continue
@@ -545,15 +546,17 @@ async def _handle_start_deeplink(
         await _send_webapp_button(message)
         return True
     if payload in ("auth", "logout"):
-        USER_RATE_LIMITS.pop(user_id, None)
-        await (auth_link_cmd if payload == "auth" else logout_cmd)(client, message)
+        # /start already passed the ban and spam checks: run the body directly so
+        # this one message is not counted twice.
+        handler = auth_link_cmd if payload == "auth" else logout_cmd
+        await handler.__wrapped__(client, message)
         return True
     if payload.startswith("code_"):
         await _start_code_link(message, user_id, payload.split("_", 1)[1])
         return True
 
     parts = payload.split("_")
-    if parts[0] == "des" and len(parts) >= 3:
+    if parts[0] == "des" and len(parts) >= 3 and is_int_text(parts[2]):
         req_mode = parts[3] if len(parts) > 3 else "desc"
         info_result = await get_additional_info(parts[2], parts[1], req_mode)
         await _send_info_result(
@@ -562,7 +565,7 @@ async def _handle_start_deeplink(
         return True
 
     handler = _START_ID_HANDLERS.get(parts[0])
-    if handler and len(parts) >= 2 and parts[1].isdigit():
+    if handler and len(parts) >= 2 and is_int_text(parts[1]):
         await handler(client, message, user_id, parts[1])
         return True
     return False
@@ -736,7 +739,7 @@ def _owner_help_rich_html() -> str:
 async def _send_help(client: Client, message: Message) -> None:
     """Render interactive help menu in PM (or for owners) or a PM redirect link in groups."""
     chat_id = message.chat.id
-    bot_username = (await client.get_me()).username
+    bot_username = (client.me or await client.get_me()).username
     help_pm_markup = InlineKeyboardMarkup(
         [[InlineKeyboardButton("Help", url=f"https://t.me/{bot_username}?start=help")]]
     )
@@ -1198,6 +1201,9 @@ async def feed_(client: Client, message: Message):
 
 ###### credits to @NotThatMF on tg since he gave me the code for it ######
 
+_EVAL_LOCK = asyncio.Lock()
+
+
 @on_command("eval", only=OWNER_ONLY)
 async def eval_(client: Client, message: Message):
     """Execute Python code in an async context (bot owners only)."""
@@ -1211,20 +1217,23 @@ async def eval_(client: Client, message: Message):
     code = parts[1]
     reply_target = message.reply_to_message or message
 
-    old_stdout = sys.stdout
-    old_stderr = sys.stderr
     redirected_output = io.StringIO()
     redirected_error = io.StringIO()
-    sys.stdout = redirected_output
-    sys.stderr = redirected_error
     exc_trace = None
-    try:
-        await aexec(code, client, message)
-    except Exception:
-        exc_trace = traceback.format_exc()
-    finally:
-        sys.stdout = old_stdout
-        sys.stderr = old_stderr
+    # sys.stdout is process-wide: one /eval at a time, so overlapping runs can't
+    # restore each other's StringIO as the real stream.
+    async with _EVAL_LOCK:
+        old_stdout = sys.stdout
+        old_stderr = sys.stderr
+        sys.stdout = redirected_output
+        sys.stderr = redirected_error
+        try:
+            await aexec(code, client, message)
+        except Exception:
+            exc_trace = traceback.format_exc()
+        finally:
+            sys.stdout = old_stdout
+            sys.stderr = old_stderr
 
     stdout_val = redirected_output.getvalue()
     stderr_val = redirected_error.getvalue()
@@ -1295,9 +1304,13 @@ async def migrate_group_settings(old_id: int, new_id: int) -> int:
             doc = await collection.find_one({"_id": old_id})
             if doc is None:
                 continue
+            # Marker collections hold `{"_id": chat_id}` only; an empty $setOnInsert
+            # is rejected by MongoDB before 5.0, so fall back to setting the ID.
             fields = {key: value for key, value in doc.items() if key != "_id"}
             await collection.update_one(
-                {"_id": new_id}, {"$setOnInsert": fields}, upsert=True
+                {"_id": new_id},
+                {"$setOnInsert": fields or {"_id": new_id}},
+                upsert=True,
             )
             await collection.delete_one({"_id": old_id})
             moved += 1
@@ -1308,6 +1321,7 @@ async def migrate_group_settings(old_id: int, new_id: int) -> int:
             await GROUP_MIGRATIONS.delete_one({"_id": old_id})
         raise
     finally:
+        forget_known_group(old_id)
         for chat_id in (old_id, new_id):
             invalidate_sfw_cache(chat_id)
             invalidate_spoiler_cache(chat_id)

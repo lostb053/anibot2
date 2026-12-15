@@ -5,9 +5,10 @@ import contextlib
 import secrets
 from typing import Any, TypeGuard, cast
 
+from pymongo.errors import DuplicateKeyError
 from pyrogram import Client
 from pyrogram.enums import ChatMemberStatus, ParseMode
-from pyrogram.errors import MessageNotModified, UserNotParticipant
+from pyrogram.errors import FloodWait, MessageNotModified, RPCError
 from pyrogram.types import (
     CallbackQuery,
     DisabledButton,
@@ -43,6 +44,7 @@ from ..utils.helper import (
     AUTH_USERS,
     SFW_GROUPS,
     BoundedDict,
+    cache_delete,
     cache_get,
     cache_set,
     chat_id_of,
@@ -70,7 +72,6 @@ from .livechartme import AIRING_GROUPS, CRUNCHY_GROUPS
 OAUTH_PENDING_LINKS = get_collection("OAUTH_PENDING_LINKS")
 
 CHAT_OWNER = ChatMemberStatus.OWNER
-MEMBER = ChatMemberStatus.MEMBER
 ADMINISTRATOR = ChatMemberStatus.ADMINISTRATOR
 _ADMIN_STATUSES = (ADMINISTRATOR, CHAT_OWNER)
 
@@ -391,6 +392,12 @@ async def _edit_media_safe(
             pass
 
 
+async def _mark_group_on(collection, chat_id: int) -> None:
+    """Add the group's `{_id: chat_id}` marker; a double tap that already added it is fine."""
+    with contextlib.suppress(DuplicateKeyError):
+        await collection.insert_one({"_id": chat_id})
+
+
 def _is_result_adult(result: tuple | list) -> bool:
     """Check adult flag on a parsed media result tuple without mutating `result[2]`."""
     return len(result) > 2 and bool(result[2]) and str(result[2][-1]) == "True"
@@ -410,7 +417,9 @@ async def _require_callback_admin(
         return True
     try:
         member = await client.get_chat_member(int(chat_id), clicker_id)
-    except UserNotParticipant:
+    except FloodWait:
+        raise
+    except RPCError:  # not a member, or the bot can no longer see the group
         await callback_query.answer()
         return False
     if member.status not in _ADMIN_STATUSES:
@@ -761,4 +770,4 @@ async def _close_card_picker(cq: CallbackQuery) -> bool:
 
 async def _forget_card_picker(key: tuple[int, int]) -> None:
     _CARD_PICKERS.pop(key, None)
-    await cache_set(_picker_cache_key(key), None)
+    await cache_delete(_picker_cache_key(key))

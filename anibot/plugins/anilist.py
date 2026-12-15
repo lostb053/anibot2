@@ -50,7 +50,6 @@ from pyrogram.enums import ButtonStyle, ChatType, ParseMode
 from pyrogram.errors import (
     FloodWait,
     RPCError,
-    UserNotParticipant,
 )
 from pyrogram.types import (
     CallbackQuery,
@@ -111,6 +110,7 @@ from ..utils.helper import (
     create_oauth_state,
     extract_user_id,
     get_current_season,
+    is_int_text,
     is_sfw_chat,
     matched_command,
     on_button,
@@ -165,6 +165,7 @@ from .anilist_common import (
     _handle_paginated_media_search,
     _is_result_adult,
     _is_user_authorized,
+    _mark_group_on,
     _open_card_picker,
     _picker_key,
     _picker_lock,
@@ -206,7 +207,7 @@ async def anime_cmd(_client: Client, message: Message):
     is_authorized = await _is_user_authorized(auth_user_id)
     variables: dict[str, Any] = (
         {"id": int(search_query)}
-        if search_query.isdigit()
+        if is_int_text(search_query)
         else {"search": search_query}
     )
     result = await get_anime(
@@ -435,7 +436,9 @@ async def settings_cmd(_client: Client, message: Message):
     if not has_permission:
         try:
             member_status = (await anibot.get_chat_member(chat_id, user_id)).status
-        except UserNotParticipant:
+        except FloodWait:
+            raise
+        except RPCError:  # not a member, or the bot can no longer see the group
             member_status = None
         has_permission = member_status in _ADMIN_STATUSES
 
@@ -748,7 +751,7 @@ _SCORE_USAGE = (
 
 def _is_media_ref(tokens: list[str]) -> bool:
     """`tokens[1:3]` name a media type and a numeric AniList ID (`anime 154587`)."""
-    return tokens[1].lower() in ("anime", "manga") and tokens[2].isdigit()
+    return tokens[1].lower() in ("anime", "manga") and is_int_text(tokens[2])
 
 
 def _parse_score(raw: str) -> float | None:
@@ -829,7 +832,9 @@ async def score_btn_cb(_client: Client, cq: CallbackQuery):
         await cq.answer("Failed to update the score.", show_alert=True)
         return
     if await _redraw_saved_card(cq, media_type, media_id, user_id) or await _close_card_picker(cq):
-        await cq.answer(_format_score_result(info).replace("**", "").replace("`", ""), show_alert=True)
+        # Alerts are capped at 200 characters; the score is already saved, so never fail here.
+        alert = _format_score_result(info).replace("**", "").replace("`", "")
+        await cq.answer(alert if len(alert) <= 200 else alert[:197] + "...", show_alert=True)
         return
     await edit_text_safe(cq, _format_score_result(info))
     await cq.answer()
@@ -1083,7 +1088,7 @@ async def nsfw_toggle_btn(client: Client, cq: CallbackQuery):
         filter_doc = {key_field: chat_id}
         now_enabled = not await collection.find_one(filter_doc)
         if now_enabled:
-            await collection.insert_one(filter_doc)
+            await _mark_group_on(collection, chat_id)
         else:
             await collection.find_one_and_delete(filter_doc)
         if action == "sfw":
@@ -1094,7 +1099,7 @@ async def nsfw_toggle_btn(client: Client, cq: CallbackQuery):
         if now_spoiling:
             await NSFW_UNSPOILED_GROUPS.find_one_and_delete({"_id": chat_id})
         else:
-            await NSFW_UNSPOILED_GROUPS.insert_one({"_id": chat_id})
+            await _mark_group_on(NSFW_UNSPOILED_GROUPS, chat_id)
         remember_spoiler_state(chat_id, now_spoiling)
 
     keyboard = await _build_settings_keyboard(chat_id)
@@ -1698,7 +1703,7 @@ async def headlines_btn(client: Client, cq: CallbackQuery):
             if enabled:
                 await collection.find_one_and_delete({"_id": chat_id})
             else:
-                await collection.insert_one({"_id": chat_id})
+                await _mark_group_on(collection, chat_id)
             enabled = not enabled
         rows.append([_switch_button(label, enabled, f"headlines_{feed_action}_{chat_id}")])
     rows.append([InlineKeyboardButton(text="Back", callback_data=f"settogl_call_{chat_id}")])
@@ -1805,7 +1810,7 @@ async def archive_cmd(_client: Client, message: Message):
         upper_token = token.upper()
         if upper_token in _SEASONS:
             season_arg = upper_token
-        elif token.isdigit() and 1940 <= int(token) <= 2100:
+        elif is_int_text(token) and 1940 <= int(token) <= 2100:
             year_arg = int(token)
 
     is_sfw = await is_sfw_chat(chat_id)
@@ -2092,7 +2097,7 @@ async def progress_cmd(_client: Client, message: Message):
         return
 
     tokens = (message.text or message.caption or "").split()
-    if len(tokens) != 4 or not _is_media_ref(tokens) or not tokens[3].lstrip("-").isdigit():
+    if len(tokens) != 4 or not _is_media_ref(tokens) or not is_int_text(tokens[3], signed=True):
         await message.reply_text(
             "Usage: `/progress <anime|manga> <AniList ID> <number>`\n"
             "Example: `/progress anime 154587 5`"

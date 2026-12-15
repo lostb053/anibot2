@@ -10,7 +10,7 @@ reply instead of resending it.
 
 import asyncio
 from contextlib import suppress
-from typing import Any
+from typing import Any, TypeGuard
 
 from pyrogram.enums import ButtonStyle, ParseMode
 from pyrogram.errors import (
@@ -43,6 +43,16 @@ no_pic = [
 # Telegram could not use the media at the given URL (unreachable, not media, or
 # empty). Every photo/preview send falls back to `failed_pic` on these.
 URL_MEDIA_ERRORS = (WebpageMediaEmpty, WebpageCurlFailed, MediaEmpty)
+
+
+def is_http_url(value: Any) -> TypeGuard[str]:
+    """True for an http(s) URL string.
+
+    Pyrogram uploads a string media argument from disk when it names an existing
+    file, so a URL from an outside service must pass this check before it reaches
+    send_photo, InputMediaPhoto and the like.
+    """
+    return isinstance(value, str) and value.startswith(("http://", "https://"))
 
 
 def flood_wait_seconds(exc: FloodWait) -> int:

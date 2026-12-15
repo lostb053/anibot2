@@ -52,13 +52,19 @@ from ..utils.helper import (
     on_command,
     rand_key,
 )
-from ..utils.tg import URL_MEDIA_ERRORS, failed_pic, nav_row, no_pic
+from ..utils.tg import URL_MEDIA_ERRORS, failed_pic, is_http_url, nav_row, no_pic
 
 logger = logging.getLogger(__name__)
 
 TRACE_MOE: BoundedDict = BoundedDict(maxsize=300)
 
 _NSFW_NOTICE = "The results seems to be 18+ and not allowed in this group"
+
+
+def _preview_url(entry: dict) -> str | None:
+    """trace.moe's preview clip URL, or None unless it is http(s)."""
+    video = entry.get("video")
+    return video if is_http_url(video) else None
 
 
 def _extract_entry_details(entry: dict) -> tuple[str, int | None, str | None, bool | None]:
@@ -114,7 +120,7 @@ def _extract_entry_details(entry: dict) -> tuple[str, int | None, str | None, bo
         f"**Similarity**: `{similarity_str}`\n"
         f"**Episode**: `{episode_str}`"
     )
-    return caption, anilist_id, entry.get("video"), inline_adult
+    return caption, anilist_id, _preview_url(entry), inline_adult
 
 
 async def _match_is_adult(anilist_id: int | None, inline_adult: bool | None) -> bool:
@@ -127,7 +133,7 @@ async def _match_is_adult(anilist_id: int | None, inline_adult: bool | None) -> 
     if anilist_id is None:
         return False
     try:
-        return await check_if_adult(int(anilist_id)) == "True"
+        return await check_if_adult(int(anilist_id), fail_closed=True) == "True"
     except Exception as exc:
         logger.warning("Failed 18+ check for anime %s, failing closed: %s", anilist_id, exc)
         return True
@@ -227,10 +233,14 @@ async def _report_trace_failure(status_msg: Message, replied: Message, fallback:
     trace_str = format_exc()
     err_lines = [ln for ln in trace_str.splitlines() if ln.strip()]
     summary_line = err_lines[-1] if err_lines else fallback
-    await status_msg.edit_text(
-        f"{summary_line}\n\nTrying again in 2-3 minutes might just fix this"
-    )
-    await clog("ANIBOT", trace_str, "TRACEMOE", replied=replied)
+    # Log first, so a failed edit can't lose the traceback; edit even if logging fails.
+    try:
+        await clog("ANIBOT", trace_str, "TRACEMOE", replied=replied)
+    finally:
+        with suppress(RPCError):
+            await status_msg.edit_text(
+                f"{summary_line}\n\nTrying again in 2-3 minutes might just fix this"
+            )
 
 
 async def _send_trace_result(
@@ -373,7 +383,7 @@ def _trace_rich_layouts(
         frame_block,
         rich.footer(rich.esc(match_line)),
     )
-    preview_url = entry.get("video")
+    preview_url = _preview_url(entry)
     layouts = []
     if preview_url:
         layouts.append(rich.video(str(preview_url), spoiler=spoiler) + text_blocks)

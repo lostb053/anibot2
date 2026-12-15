@@ -91,6 +91,17 @@ async def _description_section(
     return image_url, synopsis, None
 
 
+def _additional_info_request(
+    entity_id: int, is_media: bool, section: str | None, page: int
+) -> tuple[str, dict[str, Any]]:
+    """The GraphQL query and variables get_additional_info sends for this section."""
+    variables: dict[str, Any] = {"id": entity_id}
+    if section == "char":
+        variables["page"] = max(1, int(page))
+    query = _MEDIA_SECTION_QUERIES.get(section or "", REL_INFO_QUERY) if is_media else DESC_INFO_QUERY
+    return query, variables
+
+
 async def get_additional_info(
     entity_id: int | str,
     category: str,
@@ -110,12 +121,8 @@ async def get_additional_info(
     With sfw enabled, return None unless the selected media is explicitly non-adult.
     """
     entity_id = int(entity_id)
-    variables: dict[str, Any] = {"id": entity_id}
-    if section == "char":
-        variables["page"] = max(1, int(page))
-
     is_media = category == "ANI"
-    query = _MEDIA_SECTION_QUERIES.get(section or "", REL_INFO_QUERY) if is_media else DESC_INFO_QUERY
+    query, variables = _additional_info_request(entity_id, is_media, section, page)
     response = await _query_anilist(query, variables, auth=auth, user=user)
     raw_data = response.get("data") or {}
     entity_data = (raw_data.get("Media") if is_media else raw_data.get("Character")) or {}
@@ -125,7 +132,8 @@ async def get_additional_info(
     if is_media and "isAdult" in entity_data:
         remember_adult_media(entity_id, entity_data["isAdult"])
 
-    if section == "desc":
+    # A character has only a description (DESC_INFO_QUERY), whatever section was asked.
+    if section == "desc" or not is_media:
         return await _description_section(entity_data, media_pic if is_media else None)
 
     if section == "char":
@@ -486,8 +494,19 @@ async def get_manga(
     return banner_url, [caption, has_next, site_url], meta
 
 
-async def check_if_adult(id_: int | str) -> str:
-    """Return 'True' if the given AniList media ID is marked 18+ adult content, else 'False'."""
+async def check_if_adult(id_: int | str, *, fail_closed: bool = False) -> str:
+    """Return 'True' if the given AniList media ID is marked 18+ adult content, else 'False'.
+
+    With `fail_closed`, a failed lookup (an AniList error, or no isAdult flag in the
+    reply) counts as 18+ instead of safe.
+    """
     response = await _query_anilist(ISADULT, {"id": int(id_)}, auth=False)
-    media = (response.get("data") or {}).get("Media") or {}
+    media = (response.get("data") or {}).get("Media")
+    if fail_closed and (
+        response.get("errors")
+        or not isinstance(media, dict)
+        or not isinstance(media.get("isAdult"), bool)  # missing or null: unknown
+    ):
+        return "True"
+    media = media if isinstance(media, dict) else {}
     return "True" if bool(media.get("isAdult")) else "False"

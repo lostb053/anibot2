@@ -18,7 +18,7 @@ from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from .. import anibot, get_session
 from ..utils.db import get_collection
 from ..utils.helper import clog
-from ..utils.tg import failed_pic, send_photo_or_fallback
+from ..utils.tg import failed_pic, is_http_url, send_photo_or_fallback
 
 logger = logging.getLogger(__name__)
 
@@ -67,16 +67,27 @@ def get_filename(url: str) -> str:
     return name
 
 
+# Telegram rejects photos over 10 MB, so a bigger download is wasted.
+_PIC_DL_MAX_BYTES = 10 * 1024 * 1024
+
+
 async def pic_dl(url: str) -> BytesIO | None:
     """Download an image URL into an in-memory BytesIO buffer, or return None on failure."""
-    if not url:
+    if not is_http_url(url):
         return None
     try:
         session = await get_session()
         async with session.get(url) as response:
             if response.status != 200:
                 return None
-            bytes_data = await response.read()
+            if (response.content_length or 0) > _PIC_DL_MAX_BYTES:
+                return None
+            buffer = bytearray()
+            async for chunk in response.content.iter_chunked(64 * 1024):
+                buffer += chunk
+                if len(buffer) > _PIC_DL_MAX_BYTES:
+                    return None
+            bytes_data = bytes(buffer)
         if not bytes_data:
             return None
         stream = BytesIO(bytes_data)
@@ -150,7 +161,7 @@ def note_topic_change(chat_id: int, thread_id: int | None) -> None:
         topic_ids[chat_id] = thread_id
 
 
-async def _last_seen_mark(coll, feed: BeautifulSoup | None, with_guid: bool = True) -> dict | None:
+async def _last_seen_mark(coll, feed: BeautifulSoup | None) -> dict | None:
     """Seed the last-seen marker on first run so historical RSS items are not spammed.
 
     Each *_TITLE collection holds a single "high-water mark" document: the newest
@@ -167,9 +178,10 @@ async def _last_seen_mark(coll, feed: BeautifulSoup | None, with_guid: bool = Tr
     first_item = feed.find("item")
     if not first_item:
         return None
-    seed_doc = {"_id": str(first_item.find("title"))}
-    if with_guid:
-        seed_doc["guid"] = str(first_item.find("guid"))
+    seed_doc = {
+        "_id": str(first_item.find("title")),
+        "guid": str(first_item.find("guid")),
+    }
     await coll.insert_one(seed_doc)
     return None
 
@@ -177,9 +189,9 @@ async def _last_seen_mark(coll, feed: BeautifulSoup | None, with_guid: bool = Tr
 async def _update_seed(coll, feed: BeautifulSoup) -> None:
     """Replace the stored high-water mark with the feed's newest item.
 
-    The new mark is inserted before the old one is deleted, so a crash in between
-    leaves two marks rather than none. This is not atomic: with two marks,
-    `find_one()` may return either one on the next run.
+    The new mark is upserted before the other marks are deleted, so a crash in
+    between leaves two marks rather than none, and the next run still converges
+    on one: upserting a mark that already exists can't raise DuplicateKeyError.
     """
     first_item = feed.find("item")
     if not first_item:
@@ -188,14 +200,8 @@ async def _update_seed(coll, feed: BeautifulSoup) -> None:
         "_id": str(first_item.find("title")),
         "guid": str(first_item.find("guid")),
     }
-    existing = await coll.find_one()
-    if existing is None:
-        await coll.insert_one(new_doc)
-    elif existing.get("_id") == new_doc["_id"]:
-        await coll.replace_one({"_id": existing["_id"]}, new_doc, upsert=True)
-    else:
-        await coll.insert_one(new_doc)
-        await coll.delete_one({"_id": existing["_id"]})
+    await coll.replace_one({"_id": new_doc["_id"]}, new_doc, upsert=True)
+    await coll.delete_many({"_id": {"$ne": new_doc["_id"]}})
 
 
 def _is_dead_chat_error(exc: Exception) -> bool:
@@ -318,6 +324,14 @@ async def _send_photo_with_fallback(
         await clog("ANIBOT", image_url, link_log_tag)
 
 
+def _fit_caption(caption: str, suffix: str, limit: int = 1024) -> str:
+    """`caption + suffix`, cutting the caption's end so the whole fits a photo caption."""
+    room = limit - len(suffix)
+    if len(caption) > room:
+        caption = caption[: max(0, room - 3)].rstrip() + "..."
+    return caption + suffix
+
+
 def _headline_markup(item: dict) -> InlineKeyboardMarkup:
     """More Info button, plus Source when the item has one."""
     button_row = [InlineKeyboardButton(MORE_INFO, url=item["info_url"])]
@@ -343,7 +357,8 @@ async def _broadcast_photo_headlines(
 
     try:
         for item in headlines:
-            image_url: str = item["image_url"]
+            # RSS URLs come from outside: anything but http(s) could name a local file.
+            image_url: str = item["image_url"] if is_http_url(item["image_url"]) else ""
             photo_stream: BytesIO | None = None
             if preload_bytes:
                 photo_stream = await pic_dl(image_url)
@@ -353,7 +368,7 @@ async def _broadcast_photo_headlines(
                 _send_photo_with_fallback,
                 photo_source=photo_stream if photo_stream is not None else (image_url or failed_pic),
                 image_url=image_url,
-                caption=f"{item['caption']}\n\n{hashtag}",
+                caption=_fit_caption(item["caption"], f"\n\n{hashtag}"),
                 markup=_headline_markup(item),
                 link_log_tag=link_log_tag,
             )
@@ -592,7 +607,10 @@ async def _collect_mal_headlines(
                 )
                 info_url = guid_tag.get_text(strip=True)
                 title_text = title_tag.get_text(strip=True)
-                desc_text = desc_tag.get_text(strip=True)
+                # Descriptions can carry escaped HTML: keep the text only, as for Crunchyroll.
+                desc_text = BeautifulSoup(
+                    desc_tag.get_text(strip=True), "html.parser"
+                ).get_text(" ", strip=True)
                 if thumb_url and info_url:
                     headlines.append(
                         {

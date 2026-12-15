@@ -314,7 +314,15 @@ async def update_anilist(
         user=int(user),
     )
     payload = (response.get("data") or {}).get(result_field)
-    return "ok" if payload is not None else "failed"
+    # A failed delete still returns {"deleted": false}, and an update that matched no
+    # entry returns [], so a non-null payload alone is not success.
+    if result_field == "DeleteMediaListEntry":
+        succeeded = isinstance(payload, dict) and bool(payload.get("deleted"))
+    elif result_field == "UpdateMediaListEntries":
+        succeeded = isinstance(payload, list) and bool(payload)
+    else:
+        succeeded = isinstance(payload, dict)
+    return "ok" if succeeded else "failed"
 
 
 async def get_media_progress(

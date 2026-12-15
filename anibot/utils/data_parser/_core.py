@@ -354,28 +354,19 @@ async def _fetch_tag_catalog() -> tuple[list[str], list[str], set[str]]:
     return _split_tags((response.get("data") or {}).get("MediaTagCollection"))
 
 
-async def _fetch_json(url: str, params: dict[str, Any] | None = None) -> Any:
-    """Perform an async HTTP GET and return parsed JSON on HTTP 200, or None on failure."""
-    try:
-        session = await get_session()
-        async with session.get(url, params=params) as resp:
-            if resp.status != 200:
-                return None
-            return await resp.json(content_type=None)
-    except (TimeoutError, aiohttp.ClientError, ValueError):
-        return None
-
-
 async def _fetch_text(url: str) -> str:
-    """Perform an async HTTP GET and return response text, or empty string on failure."""
-    try:
-        session = await get_session()
-        async with session.get(url) as resp:
-            if resp.status >= 400:
-                return ""
-            return await resp.text()
-    except (TimeoutError, aiohttp.ClientError):
-        return ""
+    """Perform an async HTTP GET and return the response text, or "" for a 4xx reply.
+
+    An unreachable site or a 5xx reply raises (TimeoutError or aiohttp.ClientError),
+    so callers can tell "nothing there" from "the site is down".
+    """
+    session = await get_session()
+    async with session.get(url) as resp:
+        if resp.status >= 500:
+            raise aiohttp.ClientError(f"HTTP {resp.status} from {url}")
+        if resp.status >= 400:
+            return ""
+        return await resp.text()
 
 
 _LOG = logging.getLogger("anibot.utils.data_parser")  # same logger name as before the split

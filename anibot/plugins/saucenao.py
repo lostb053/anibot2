@@ -43,7 +43,7 @@ from ..utils.helper import (
     on_command,
     rand_key,
 )
-from ..utils.tg import URL_MEDIA_ERRORS, failed_pic, nav_row
+from ..utils.tg import URL_MEDIA_ERRORS, failed_pic, is_http_url, nav_row
 
 SAUCENAO_URL = "https://saucenao.com/search.php"
 SAUCE_CACHE: BoundedDict = BoundedDict(maxsize=300)
@@ -182,6 +182,8 @@ def _format_sauce_result(
             buttons.append(row)
 
     thumb = res_header.get("thumbnail")
+    if not is_http_url(thumb):
+        thumb = None
     return "\n".join(lines), thumb, InlineKeyboardMarkup(buttons)
 
 
@@ -232,7 +234,7 @@ def _sauce_rich_layouts(
         ),
     )
     thumb = res_header.get("thumbnail")
-    if isinstance(thumb, str) and thumb.startswith(("http://", "https://")):
+    if is_http_url(thumb):
         return [
             rich.image(thumb, spoiler=spoil_explicit and _is_explicit(payload, index)) + text_blocks,
             text_blocks,

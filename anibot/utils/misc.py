@@ -4,6 +4,7 @@ import os
 import signal
 import subprocess
 import sys
+from contextlib import suppress
 
 import psutil
 
@@ -27,15 +28,10 @@ def restart_anibot(update_req: bool = False, hard: bool = False) -> None:
 
     proc = psutil.Process(os.getpid())
     handles: list = []
-    try:
+    with suppress(psutil.Error):
         handles.extend(proc.open_files())
-    except psutil.Error:
-        pass
-    try:
-        net_conns = getattr(proc, "net_connections", proc.connections)
-        handles.extend(net_conns())
-    except psutil.Error:
-        pass
+    with suppress(psutil.Error):
+        handles.extend(proc.net_connections())
     for handle in handles:
         fd = getattr(handle, "fd", -1)
         if isinstance(fd, int) and fd >= 3:

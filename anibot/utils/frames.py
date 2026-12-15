@@ -11,7 +11,7 @@ from pyrogram.types import InputMediaPhoto, InputRichMessageMedia, Message, Phot
 
 from .. import DOWN_PATH
 from . import rich
-from .convert import media_to_image, take_screen_shot
+from .convert import TOO_BIG_TEXT, communicate_or_kill, media_to_image, media_too_big, take_screen_shot
 from .helper import rand_key
 
 logger = logging.getLogger(__name__)
@@ -60,10 +60,25 @@ async def probe_duration(video_path: str) -> float:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
-        stdout, _ = await proc.communicate()
+        stdout, _ = await communicate_or_kill(proc)
         return max(0.0, float(stdout.decode().strip() or 0.0))
-    except (OSError, ValueError):
+    except (OSError, ValueError):  # OSError covers TimeoutError
         return 0.0
+
+
+async def _download_video(client: Client, status_msg: Message, replied: Message) -> str | None:
+    """Download the replied video/GIF/video sticker; on failure (or over 10 MB) say so and return None."""
+    if media_too_big(replied.video or replied.animation or replied.sticker):
+        await _show_failure(status_msg, TOO_BIG_TEXT)
+        return None
+    os.makedirs(DOWN_PATH, exist_ok=True)
+    downloaded = await client.download_media(
+        replied, file_name=os.path.join(DOWN_PATH, f"{rand_key()}_{replied.id}")
+    )
+    if not isinstance(downloaded, str) or not os.path.exists(downloaded):
+        await _show_failure(status_msg, "Failed to download media.")
+        return None
+    return downloaded
 
 
 async def extract_frames(
@@ -79,12 +94,8 @@ async def extract_frames(
         single = await media_to_image(client, message, status_msg, replied)
         return [single] if single else []
 
-    os.makedirs(DOWN_PATH, exist_ok=True)
-    downloaded = await client.download_media(
-        replied, file_name=os.path.join(DOWN_PATH, f"{rand_key()}_{replied.id}")
-    )
-    if not isinstance(downloaded, str) or not os.path.exists(downloaded):
-        await _show_failure(status_msg, "Failed to download media.")
+    downloaded = await _download_video(client, status_msg, replied)
+    if downloaded is None:
         return []
 
     frames: list[str] = []

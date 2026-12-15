@@ -20,7 +20,7 @@ import contextlib
 import hashlib
 import os
 import re
-import subprocess  # nosec B404 - runs git and pip with fixed argument lists
+import subprocess  # nosec B404  # runs git and pip with fixed argument lists
 import sys
 from pathlib import Path
 from typing import NamedTuple

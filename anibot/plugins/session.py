@@ -63,6 +63,8 @@ class LoginState:
     expires: float = field(default_factory=lambda: time.monotonic() + LOGIN_TIMEOUT)
     expiry_task: asyncio.Task | None = None
     committing: bool = False  # set once the session is being saved; /cancel can no longer stop it
+    # Pyrogram runs handlers concurrently: one answer at a time per login.
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
 _LOGINS: dict[int, LoginState] = {}
@@ -118,7 +120,7 @@ async def _expire_login(user_id: int, state: LoginState) -> None:
         if remaining <= 0:
             break
         await asyncio.sleep(remaining)
-    if _LOGINS.get(user_id) is state:
+    if _LOGINS.get(user_id) is state and not state.committing:
         await _end_login(user_id)
         with suppress(RPCError):
             await anibot.send_message(user_id, "Session login timed out. Send /generatesession to start again.")
@@ -160,6 +162,10 @@ async def generatesession_cmd(_client: Client, message: Message):
         return
     # One start at a time, so two quick /generatesession calls can't leave an orphaned client.
     async with _START_LOCK:
+        current = _LOGINS.get(user_id)
+        if current is not None and current.committing:
+            await message.reply_text("A session is being saved right now; try again in a moment.")
+            return
         await _end_login(user_id)
         login_client = _make_login_client()
         try:
@@ -241,16 +247,20 @@ async def _save_session(message: Message, state: LoginState) -> None:
             await state.client.disconnect()
         return
     state.committing = True
+    if state.expiry_task is not None:
+        state.expiry_task.cancel()
     me = await state.client.get_me()
     session_string = await state.client.export_session_string()
     account = f"@{me.username}" if getattr(me, "username", None) else f"id {me.id}"
     await set_config(USER_SESSION_DOC_ID, session=session_string, account=account, user_id=me.id)
     await _end_login(message.from_user.id, state)
     logger.info("Stored a new user session from /generatesession.")
-    await message.reply_text(
-        f"Logged in as {account} and saved the session. Restarting now to start using it...\n"
-        "/generatesession status shows it, /generatesession clear removes it."
-    )
+    # The session is saved: a failed reply must not skip the restart that starts using it.
+    with suppress(RPCError):
+        await message.reply_text(
+            f"Logged in as {account} and saved the session. Restarting now to start using it...\n"
+            "/generatesession status shows it, /generatesession clear removes it."
+        )
     await _restart()
 
 
@@ -334,5 +344,8 @@ async def login_reply(_client: Client, message: Message):
         message.stop_propagation()
         return
     state.expires = time.monotonic() + LOGIN_TIMEOUT
-    await _run_login_step(message, user_id, state, text)
+    async with state.lock:
+        # The login may have been cancelled, replaced or saved while this answer waited.
+        if _LOGINS.get(user_id) is state and not state.committing:
+            await _run_login_step(message, user_id, state, text)
     message.stop_propagation()

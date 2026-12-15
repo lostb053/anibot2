@@ -217,34 +217,48 @@ class Updater:
         baseline = self._head()
         self.git("update-ref", f"{DEPLOYED_REFS}/{baseline}", baseline)
 
-    def pull(self) -> tuple[bool, str]:
-        """Fetch the branch and move to it. Returns (changed, summary)."""
-        self._check_branch()  # before touching the repository, so a bad name changes nothing
+    def _open_repo(self) -> tuple[bool, bool]:
+        """Prepare the checkout; returns (fresh, shallow). A fresh one gets a baseline commit."""
         # No HEAD yet also counts as fresh: an earlier first run may have stopped after `git init`.
         fresh = self._prepare_repo() or not self._head()
         shallow = fresh or self.git("rev-parse", "--is-shallow-repository", check=False).stdout.strip() == "true"
         if fresh:
             self._commit_baseline()
-        old = self._head()
-        self.previous = old
-        if old and not fresh:
-            self._guard_dirty()  # before fetching, so a refused run leaves the refs as they were
-        # Asked before fetching: afterwards origin/<branch> points at the new commit.
-        old_was_fetched = bool(old) and not fresh and self._is_known_remote_commit(old)
+        return fresh, shallow
+
+    def _fetch_branch(self, shallow: bool) -> str:
+        """Fetch origin/<branch> (only its tip when shallow) and return its commit."""
         fetch_args = ["fetch", "-q", "origin", f"+refs/heads/{self.branch}:refs/remotes/origin/{self.branch}"]
         if shallow:
             fetch_args[2:2] = ["--depth", "1"]
         self.git(*fetch_args)
-        new = self.git("rev-parse", f"refs/remotes/origin/{self.branch}").stdout.strip()
-        if old == new:
-            return False, f"Already up to date ({new[:7]} on {self.branch})."
-        if old and not fresh:
-            self._guard_local_work(old, new, old_was_fetched)
+        return self.git("rev-parse", f"refs/remotes/origin/{self.branch}").stdout.strip()
+
+    def _check_out(self, old: str, new: str, fresh: bool) -> str:
+        """Move to `new` and return the summary line."""
         self.git("reset", "-q", "--hard", new)
         self.git("update-ref", f"{DEPLOYED_REFS}/{new}", new)
         subject = self.git("log", "-1", "--format=%s", new, check=False).stdout.strip()
         moved = f"Checked out {new[:7]}" if fresh else f"Updated {old[:7]} -> {new[:7]}"
-        return True, f"{moved} on {self.branch}: {subject}"
+        return f"{moved} on {self.branch}: {subject}"
+
+    def pull(self) -> tuple[bool, str]:
+        """Fetch the branch and move to it. Returns (changed, summary)."""
+        self._check_branch()  # before touching the repository, so a bad name changes nothing
+        fresh, shallow = self._open_repo()
+        old = self._head()
+        self.previous = old
+        has_local_code = bool(old) and not fresh
+        if has_local_code:
+            self._guard_dirty()  # before fetching, so a refused run leaves the refs as they were
+        # Asked before fetching: afterwards origin/<branch> points at the new commit.
+        old_was_fetched = has_local_code and self._is_known_remote_commit(old)
+        new = self._fetch_branch(shallow)
+        if old == new:
+            return False, f"Already up to date ({new[:7]} on {self.branch})."
+        if has_local_code:
+            self._guard_local_work(old, new, old_was_fetched)
+        return True, self._check_out(old, new, fresh)
 
     def rollback(self) -> str:
         """Go back to the commit from before pull(), e.g. when its requirements failed to install."""
@@ -340,13 +354,24 @@ def resolve_settings(stored: dict) -> tuple[str, str, str]:
     return token, repo, branch
 
 
-def main(argv: list[str] | None = None) -> int:
-    argv = sys.argv[1:] if argv is None else argv
-    repo_dir = Path(argv[0]).resolve() if argv else Path.cwd()
-    _load_dotenv(repo_dir)
-    if os.environ.get("AUTO_UPDATE", "true").strip().lower() in ("0", "false", "no", "off"):
-        print("AUTO_UPDATE is off; skipping the git pull.")
-        return EXIT_OK
+def _auto_update_off() -> bool:
+    return os.environ.get("AUTO_UPDATE", "true").strip().lower() in ("0", "false", "no", "off")
+
+
+def _roll_back(updater: Updater, repo_dir: Path) -> None:
+    """Return to the previous commit and its requirements after a failed install."""
+    try:
+        print(updater.rollback())
+        # The failed install may have upgraded some packages already; reinstall the
+        # old requirements so the environment matches the restored code again.
+        sync_requirements(repo_dir, force=True)
+        print("Reinstalled the previous requirements.")
+    except UpdateError as rollback_exc:
+        print(f"Rollback failed: {rollback_exc}")
+
+
+def _pull(repo_dir: Path) -> tuple[Updater, bool] | None:
+    """(updater, whether the code changed), or None after printing why the update failed."""
     try:
         token, repo, branch = resolve_settings(load_stored_git_config())
         updater = Updater(repo_dir, token, repo, branch)
@@ -354,7 +379,21 @@ def main(argv: list[str] | None = None) -> int:
         print(summary)
     except UpdateError as exc:
         print(f"Update failed: {exc}")
+        return None
+    return updater, changed
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    repo_dir = Path(argv[0]).resolve() if argv else Path.cwd()
+    _load_dotenv(repo_dir)
+    if _auto_update_off():
+        print("AUTO_UPDATE is off; skipping the git pull.")
+        return EXIT_OK
+    pulled = _pull(repo_dir)
+    if pulled is None:
         return EXIT_FAILED
+    updater, changed = pulled
     try:
         # A failed install leaves the stamp alone, so the next run retries it; a retry that
         # installs counts as an update, so /gitpull restarts onto the matching packages.
@@ -363,14 +402,7 @@ def main(argv: list[str] | None = None) -> int:
     except UpdateError as exc:
         print(f"Update failed: {exc}")
         if changed:
-            try:
-                print(updater.rollback())
-                # The failed install may have upgraded some packages already; reinstall the
-                # old requirements so the environment matches the restored code again.
-                sync_requirements(repo_dir, force=True)
-                print("Reinstalled the previous requirements.")
-            except UpdateError as rollback_exc:
-                print(f"Rollback failed: {rollback_exc}")
+            _roll_back(updater, repo_dir)
         return EXIT_FAILED
     return EXIT_UPDATED if changed or reinstalled else EXIT_OK
 

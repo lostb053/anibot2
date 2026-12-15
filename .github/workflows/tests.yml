@@ -48,3 +48,41 @@ jobs:
         with:
           project-token: ${{ secrets.CODACY_PROJECT_TOKEN }}
           coverage-reports: coverage.xml
+
+  docker-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build production image
+        run: docker build --build-arg ALLOW_SUDO=false -t anibot2:smoke .
+      - name: Verify runtime binaries and plugin loader
+        run: |
+          docker run --rm \
+            -e BOT_TOKEN=123:smoke \
+            -e API_ID=1 \
+            -e API_HASH=smoke \
+            -e DATABASE_URL=mongodb://127.0.0.1:27017 \
+            -e LOG_CHANNEL_ID=-100123 \
+            -e BOT_NAME=@smokebot \
+            -e OWNER_ID=1 \
+            -e ANILIST_CLIENT=1 \
+            -e ANILIST_SECRET=smoke \
+            -e ANILIST_REDIRECT_URL=https://anilist.co/api/v2/oauth/pin \
+            anibot2:smoke sh -c '
+              set -e
+              ffmpeg -version >/dev/null
+              ffprobe -version >/dev/null
+              lottie_convert.py --help >/dev/null
+              python -c "
+          import anibot
+          anibot.anibot.load_plugins()
+          handlers = [
+              (type(h).__name__, h.callback.__module__, h.callback.__qualname__)
+              for group in anibot.anibot.dispatcher.groups.values()
+              for h in group
+          ]
+          assert handlers, \"no handlers loaded\"
+          assert len(handlers) == len(set(handlers)), \"duplicate handlers registered\"
+          print(f\"Loaded {len(handlers)} unique handlers\")
+          "
+            '

@@ -12,4 +12,4 @@ ignore = [
 
 [lint.per-file-ignores]
 "anibot/client/hanabiClient.py" = ["N999"]  # module name predates this config
-"anibot/plugins/bot.py" = ["S102"]          # owner-only /eval runs exec by design
+"anibot/plugins/bot_maintenance.py" = ["S102"]  # owner-only /eval runs exec by design

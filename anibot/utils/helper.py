@@ -1,6 +1,4 @@
-"""Shared bot plumbing: handler guards (spam, bans, disabled commands), AniList
-GraphQL client, inline keyboards, log-channel reporting, media conversion for
-reverse search, and the optional link-preview refresh job."""
+"""Shared bot plumbing: DB caches, OAuth state, AniList GraphQL client, logging, and handler guards."""
 
 import asyncio
 import html
@@ -12,33 +10,62 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from functools import wraps
 from io import BytesIO
-from time import monotonic, time
+from time import monotonic
 from traceback import format_exc
 from typing import Any, cast
-from uuid import uuid4
 
 from aiohttp import ContentTypeError
 from pyrogram import filters
 from pyrogram.enums import ChatType, ParseMode
 from pyrogram.errors import FloodWait, MessageNotModified, RPCError
-from pyrogram.types import (
-    CallbackQuery,
-    Message,
-)
+from pyrogram.types import CallbackQuery, Message
 
-from .. import (
-    BOT_NAME,
-    LOG_CHANNEL_ID,
-    OWNER,
-    SUPPORT_CHAT,
-    TRIGGERS,
-    anibot,
-    get_session,
+from .. import BOT_NAME, LOG_CHANNEL_ID, OWNER, SUPPORT_CHAT, TRIGGERS, anibot, get_session
+from .db import get_collection
+from .formatting import (
+    _MAX_TG_TEXT_LEN,
+    LISTING_CHAR_BUDGET,
+    _chat_id_or_none,
+    _update_chat_id,
+    callback_chat_id,
+    callback_text,
+    chat_id_of,
+    chunk_lines,
+    country_to_flag,
+    extract_user_id,
+    format_countdown,
+    format_duration_ms,
+    get_current_season,
+    get_thread_id,
+    get_weekday_name,
+    is_int_text,
+    matched_command,
+    ordinal_suffix,
+    rand_key,
+    truncate_text,
 )
-from ..utils.db import get_collection
 from .tg import flood_wait_seconds
 
 logger = logging.getLogger(__name__)
+
+_MAX_CALLBACK_BYTES = 64
+
+
+def _checked_cb(callback_data: str) -> str:
+    """Warn if callback_data exceeds Telegram's 64-byte limit."""
+    byte_len = len(callback_data.encode("utf-8"))
+    if byte_len > _MAX_CALLBACK_BYTES:
+        logger.warning(
+            "callback_data exceeds %d bytes (%d bytes): %s",
+            _MAX_CALLBACK_BYTES,
+            byte_len,
+            callback_data,
+        )
+    return callback_data
+
+# ---------------------------------------------------------------------------
+# Collections, LRU caches, query cache, and OAuth state tokens
+# ---------------------------------------------------------------------------
 
 AUTH_USERS = get_collection("AUTH_USERS")
 IGNORE = get_collection("IGNORED_USERS")
@@ -53,82 +80,7 @@ SFW_GROUPS = get_collection("SFW_GROUPS")
 NSFW_UNSPOILED_GROUPS = get_collection("NSFW_UNSPOILED_GROUPS")
 
 OAUTH_STATE_TTL_SECONDS = 600
-
-_MAX_TG_TEXT_LEN = 4096
-LISTING_CHAR_BUDGET = 3800  # leaves room under Telegram's 4096-character limit
-_MAX_CALLBACK_BYTES = 64
 _GUARD_CACHE_TTL = 60.0
-
-
-def truncate_text(text: str, limit: int = _MAX_TG_TEXT_LEN) -> str:
-    """Truncate text cleanly to fit Telegram message limits."""
-    if len(text) <= limit:
-        return text
-    return text[: max(1, limit - 3)] + "..."
-
-
-def chunk_lines(
-    lines: list[str], budget: int = LISTING_CHAR_BUDGET, sep: str = "\n"
-) -> list[str]:
-    """Join `lines` with `sep` into messages of at most `budget` characters each.
-
-    Items are never split, so one item longer than `budget` gets a message of its own.
-    """
-    chunks: list[str] = []
-    current: list[str] = []
-    size = 0
-    for line in lines:
-        if current and size + len(sep) + len(line) > budget:
-            chunks.append(sep.join(current))
-            current, size = [], 0
-        size += len(line) + (len(sep) if current else 0)
-        current.append(line)
-    if current:
-        chunks.append(sep.join(current))
-    return chunks
-
-
-async def cache_set(key: str, value: Any) -> None:
-    """Persist callback query state to MongoDB (24h TTL) so buttons survive restarts."""
-    await QUERY_CACHE.update_one(
-        {"_id": key},
-        {"$set": {"value": value, "created_at": datetime.now(UTC)}},
-        upsert=True,
-    )
-
-
-async def cache_get(key: str) -> Any:
-    """Fetch persisted callback query state from MongoDB if evicted from RAM."""
-    doc = await QUERY_CACHE.find_one({"_id": key})
-    return doc.get("value") if doc else None
-
-
-async def create_oauth_state(user_id: int) -> str:
-    """Create a single-use AniList OAuth `state` token bound to a Telegram user."""
-    token = secrets.token_urlsafe(24)
-    await OAUTH_STATES.insert_one(
-        {"_id": token, "user": int(user_id), "created_at": datetime.now(UTC)}
-    )
-    return token
-
-
-async def consume_oauth_state(token: str) -> int | None:
-    """Redeem an OAuth `state` token once, returning its Telegram user ID if still valid."""
-    if not token:
-        return None
-    doc = await OAUTH_STATES.find_one_and_delete({"_id": token})
-    if not doc:
-        return None
-    created_at = doc.get("created_at")
-    if not isinstance(created_at, datetime):
-        return None
-    if created_at.tzinfo is None:  # PyMongo returns naive UTC datetimes by default
-        created_at = created_at.replace(tzinfo=UTC)
-    age_seconds = (datetime.now(UTC) - created_at).total_seconds()
-    if age_seconds > OAUTH_STATE_TTL_SECONDS:
-        return None
-    user_id = doc.get("user")
-    return int(user_id) if user_id is not None else None
 
 
 class BoundedDict(OrderedDict):
@@ -166,21 +118,95 @@ _DISABLED_CMDS_TTL_CACHE: BoundedDict = BoundedDict(maxsize=2000)
 # own (only /dbcleanup removes groups, and it clears this), so no TTL is needed;
 # it saves one MongoDB lookup per command sent in a group.
 _KNOWN_GROUPS: BoundedDict = BoundedDict(maxsize=5000)
+# Bumped on every ban/unban and /disable change, so a DB read that started before
+# the change can't cache the old answer (same pattern as `_SFW_GENERATION`).
+_IGNORED_GENERATION = [0]
+_DISABLED_CMDS_GENERATION = [0]
+
+_SFW_TTL_CACHE: BoundedDict = BoundedDict(maxsize=2000)
+# Bumped on every toggle or invalidation, so a slow DB read can't overwrite a newer state.
+_SFW_GENERATION = [0]
+
+_SPOILER_TTL_CACHE: BoundedDict = BoundedDict(maxsize=2000)
+# Bumped on every toggle or invalidation, so a slow DB read can't overwrite a newer state.
+_SPOILER_GENERATION = [0]
+
+
+async def cache_set(key: str, value: Any) -> None:
+    """Persist callback query state to MongoDB (24h TTL) so buttons survive restarts."""
+    await QUERY_CACHE.update_one(
+        {"_id": key},
+        {"$set": {"value": value, "created_at": datetime.now(UTC)}},
+        upsert=True,
+    )
+
+
+async def cache_delete(key: str) -> None:
+    """Drop persisted callback query state (cache_get then returns None, as when unset)."""
+    await QUERY_CACHE.delete_one({"_id": key})
+
+
+async def cache_get(key: str) -> Any:
+    """Fetch persisted callback query state from MongoDB if evicted from RAM."""
+    doc = await QUERY_CACHE.find_one({"_id": key})
+    return doc.get("value") if doc else None
+
+
+def _oauth_state_expired(created_at: Any) -> bool:
+    """Return True if an OAuth state timestamp is missing or past its TTL."""
+    if not isinstance(created_at, datetime):
+        return True
+    if created_at.tzinfo is None:  # PyMongo returns naive UTC datetimes by default
+        created_at = created_at.replace(tzinfo=UTC)
+    return (datetime.now(UTC) - created_at).total_seconds() > OAUTH_STATE_TTL_SECONDS
+
+
+async def create_oauth_state(user_id: int) -> str:
+    """Return an active AniList OAuth `state` token for `user_id`, or create a new one."""
+    uid = int(user_id)
+    existing = await OAUTH_STATES.find_one({"user": uid})
+    if existing:
+        if not _oauth_state_expired(existing.get("created_at")):
+            return str(existing["_id"])
+        await OAUTH_STATES.delete_one({"_id": existing["_id"]})
+    token = secrets.token_urlsafe(24)
+    await OAUTH_STATES.insert_one(
+        {"_id": token, "user": uid, "created_at": datetime.now(UTC)}
+    )
+    return token
+
+
+async def consume_oauth_state(token: str) -> int | None:
+    """Redeem an OAuth `state` token once, returning its Telegram user ID if still valid."""
+    if not token:
+        return None
+    doc = await OAUTH_STATES.find_one_and_delete({"_id": token})
+    if not doc or _oauth_state_expired(doc.get("created_at")):
+        return None
+    user_id = doc.get("user")
+    return int(user_id) if user_id is not None else None
+
+
+# ---------------------------------------------------------------------------
+# Guard caches, inline throttle, and connected-channel resolution
+# ---------------------------------------------------------------------------
 
 
 async def is_user_ignored(user_id: int) -> bool:
     """Check whether user_id is in IGNORED_USERS with a 60s in-memory TTL cache."""
-    now = monotonic()
     cached = _IGNORED_TTL_CACHE.get(user_id)
-    if cached is not None and now < cached[1]:
+    if cached is not None and monotonic() < cached[1]:
         return cached[0]
+    generation = _IGNORED_GENERATION[0]
     ignored = (await IGNORE.find_one({"_id": user_id})) is not None
-    _IGNORED_TTL_CACHE[user_id] = (ignored, now + _GUARD_CACHE_TTL)
+    if _IGNORED_GENERATION[0] == generation:  # no ban/unban landed while we read
+        _IGNORED_TTL_CACHE[user_id] = (ignored, monotonic() + _GUARD_CACHE_TTL)
     return ignored
 
 
 def invalidate_ignored_user_cache(user_id: int | None = None) -> None:
     """Invalidate cached IGNORED_USERS state for one user (or all users if None)."""
+    _IGNORED_GENERATION[0] += 1
     if user_id is None:
         _IGNORED_TTL_CACHE.clear()
     else:
@@ -189,14 +215,15 @@ def invalidate_ignored_user_cache(user_id: int | None = None) -> None:
 
 async def get_disabled_cmds(chat_id: int) -> frozenset[str]:
     """Fetch disabled commands for chat_id with a 60s in-memory TTL cache."""
-    now = monotonic()
     cached = _DISABLED_CMDS_TTL_CACHE.get(chat_id)
-    if cached is not None and now < cached[1]:
+    if cached is not None and monotonic() < cached[1]:
         return cached[0]
+    generation = _DISABLED_CMDS_GENERATION[0]
     doc = await DISABLED_CMDS.find_one({"_id": chat_id})
     raw_list = (doc.get("cmd_list") or "") if doc else ""
     cmds = frozenset(raw_list.split())
-    _DISABLED_CMDS_TTL_CACHE[chat_id] = (cmds, now + _GUARD_CACHE_TTL)
+    if _DISABLED_CMDS_GENERATION[0] == generation:  # no /disable or /enable landed while we read
+        _DISABLED_CMDS_TTL_CACHE[chat_id] = (cmds, monotonic() + _GUARD_CACHE_TTL)
     return cmds
 
 
@@ -209,38 +236,11 @@ async def is_cmd_disabled(chat_id: int, cmd_name: str) -> bool:
 
 def invalidate_disabled_cmds_cache(chat_id: int | None = None) -> None:
     """Invalidate cached DISABLED_CMDS set for one chat (or all chats if None)."""
+    _DISABLED_CMDS_GENERATION[0] += 1
     if chat_id is None:
         _DISABLED_CMDS_TTL_CACHE.clear()
     else:
         _DISABLED_CMDS_TTL_CACHE.pop(chat_id, None)
-
-
-_SFW_TTL_CACHE: BoundedDict = BoundedDict(maxsize=2000)
-# Bumped on every toggle or invalidation, so a slow DB read can't overwrite a newer state.
-_SFW_GENERATION = [0]
-
-
-def chat_id_of(message: Any) -> int:
-    """`message.chat.id`: Telegram always sends it, kurigram only types it as optional."""
-    return cast(int, message.chat.id)
-
-
-def callback_chat_id(cq: Any) -> int:
-    """Chat of a callback's message, or the presser's id for inline-message callbacks."""
-    return chat_id_of(cq.message) if cq.message else cq.from_user.id
-
-
-def callback_text(cq: Any) -> str:
-    """A callback query's data as text ("" when it has none)."""
-    data = getattr(cq, "data", None) or ""
-    return data if isinstance(data, str) else data.decode("utf-8", "replace")
-
-
-def _chat_id_or_none(chat_id: Any) -> int | None:
-    try:
-        return int(chat_id) if chat_id is not None else None
-    except (TypeError, ValueError):
-        return None
 
 
 async def is_sfw_chat(chat_id: Any) -> bool:
@@ -283,11 +283,6 @@ def invalidate_sfw_cache(chat_id: Any = None) -> None:
         _SFW_TTL_CACHE.pop(group_id, None)
 
 
-_SPOILER_TTL_CACHE: BoundedDict = BoundedDict(maxsize=2000)
-# Bumped on every toggle or invalidation, so a slow DB read can't overwrite a newer state.
-_SPOILER_GENERATION = [0]
-
-
 async def spoiler_nsfw_chat(chat_id: Any) -> bool:
     """True when 18+ media in this chat goes behind a spoiler ("Spoiler NSFW" in
     /settings). On by default, and always on outside groups. Cached like `is_sfw_chat`.
@@ -323,12 +318,6 @@ def invalidate_spoiler_cache(chat_id: Any = None) -> None:
         _SPOILER_TTL_CACHE.pop(group_id, None)
 
 
-def _update_chat_id(update: Any) -> int | None:
-    """Chat id of a Message or of a CallbackQuery's message (None for inline ones)."""
-    chat = getattr(update, "chat", None) or getattr(getattr(update, "message", None), "chat", None)
-    return getattr(chat, "id", None)
-
-
 async def nsfw_spoiler(update_or_chat: Any, adult: bool) -> bool:
     """Whether 18+ media sent in reply to `update_or_chat` (a Message, CallbackQuery
     or chat id) goes behind a spoiler: only when `adult` and the chat wants it."""
@@ -347,94 +336,9 @@ def clear_guard_caches() -> None:
     _KNOWN_GROUPS.clear()
 
 
-def _extract_raw_cmd(text: str) -> str:
-    """Extract lowercase command name from message text if prefixed by TRIGGERS."""
-    stripped = text.lstrip()
-    if not stripped:
-        return ""
-    for prefix in sorted(TRIGGERS, key=len, reverse=True):
-        if stripped.startswith(prefix):
-            remainder = stripped[len(prefix):]
-            if not remainder or remainder[0].isspace():
-                return ""
-            token = remainder.split(None, 1)[0]
-            return token.split("@", 1)[0].lower()
-    return ""
-
-
-def matched_command(message: Message) -> str:
-    """Name of the command the handler's filter matched, lowercased, without `@bot`.
-
-    Pyrogram's command filter stores it in `message.command[0]`. That is the name
-    to check against /disable: the raw text can differ, e.g. `/animeHanabiBot`
-    (the filter accepts the bot mention without `@`) or overlapping TRIGGERS.
-    """
-    matched = getattr(message, "command", None)
-    if isinstance(matched, list) and matched and isinstance(matched[0], str):
-        return matched[0].split("@", 1)[0].lower()
-    return ""
-
-
-def get_thread_id(message: Message | None) -> int | None:
-    """Return forum topic thread ID only if the message belongs to a forum topic.
-
-    Kurigram flags topic messages with `topic_message` (the Bot API's
-    `is_topic_message` is not set). Thread 1 is the General topic, which takes
-    no thread ID when sending, so it counts as no topic.
-    """
-    if message is None or not getattr(message, "topic_message", False):
-        return None
-    thread_id = getattr(message, "message_thread_id", None)
-    if not isinstance(thread_id, int) or thread_id <= 1:
-        return None
-    return thread_id
-
-
-###### credits to @deleteduser420 on tg, code from USERGE-X ######
-
-
-def rand_key() -> str:
-    """Return a short collision-resistant hex key safe for 64-byte callback_data."""
-    return uuid4().hex[:6]
-
-
-def _checked_cb(callback_data: str) -> str:
-    """Warn if callback_data exceeds Telegram's 64-byte limit."""
-    byte_len = len(callback_data.encode("utf-8"))
-    if byte_len > _MAX_CALLBACK_BYTES:
-        logger.warning(
-            "callback_data exceeds %d bytes (%d bytes): %s",
-            _MAX_CALLBACK_BYTES,
-            byte_len,
-            callback_data,
-        )
-    return callback_data
-
-
-async def _record_spam_and_check_ban(user_id: int) -> str | None:
-    """Track timestamps in a 10s sliding window; return 'ban' at >=10 events or 'warn' at 7."""
-    now = time()
-    history = USER_RATE_LIMITS.get(user_id)
-    if not isinstance(history, deque):
-        history = deque()
-    while history and now - history[0] > 10.0:
-        history.popleft()
-    history.append(now)
-    USER_RATE_LIMITS[user_id] = history
-    count = len(history)
-    if count >= 10:
-        await IGNORE.update_one(
-            {"_id": user_id},
-            {"$setOnInsert": {"_id": user_id}},
-            upsert=True,
-        )
-        _IGNORED_TTL_CACHE[user_id] = (True, monotonic() + _GUARD_CACHE_TTL)
-        await clog("ANIBOT", f"UserID: {user_id}", "BAN")
-        return "ban"
-    if count == 7:
-        await clog("ANIBOT", f"UserID: {user_id}", "SPAM")
-        return "warn"
-    return None
+def forget_known_group(chat_id: Any) -> None:
+    """Drop a group from the registered-groups cache, so its next command registers it again."""
+    _KNOWN_GROUPS.pop(chat_id, None)
 
 
 # Telegram sends an inline query on (almost) every keystroke, so typing a long title
@@ -462,352 +366,14 @@ def is_inline_throttled(user_id: int) -> bool:
     return False
 
 
-async def _safe_delete(message: Message | None) -> None:
-    if message is None:
-        return
-    try:
-        await message.delete()
-    except RPCError as exc:
-        logger.debug("Failed to delete message: %s", exc)
-
-
-async def _execute_with_retry(
-    call: Callable[[], Any],
-    error_header: str,
-    log_tag: str,
-    msg: Message | None = None,
-    cq: CallbackQuery | None = None,
-    replied: Message | None = None,
-) -> None:
-    """Execute a message or callback handler with FloodWait retry and safe error logging."""
-    for attempt in range(2):
-        try:
-            await call()
-            return
-        except FloodWait as exc:
-            if attempt == 0:
-                await asyncio.sleep(flood_wait_seconds(exc))
-            else:
-                return
-        except MessageNotModified:
-            return
-        except Exception:
-            tb = format_exc()
-            try:
-                await clog(
-                    "ANIBOT",
-                    f"{error_header}\n\n```{tb}```",
-                    log_tag,
-                    msg=msg,
-                    cq=cq,
-                    replied=replied,
-                )
-            except Exception:
-                try:
-                    await clog("ANIBOT", tb, "FAILURE", msg=msg, cq=cq)
-                except Exception:
-                    logger.exception("Failed to send error report to LOG_CHANNEL_ID")
-            return
-
-
-# Handlers whose message text holds a secret (AniList code, git token): never sent to the log.
-_SECRET_HANDLERS = {"man_code_cmd": "code", "git_cmd": "git"}
-
-
-async def _register_group(message: Message) -> None:
-    """Record a group the first time a command arrives from it (logged as NEW_GROUP)."""
-    chat_id, chat_type = message.chat.id, message.chat.type
-    if chat_type not in (ChatType.SUPERGROUP, ChatType.GROUP):
-        return
-    if chat_id not in _KNOWN_GROUPS and not await GROUPS.find_one({"_id": chat_id}):
-        chat_title = getattr(message.chat, "username", None) or getattr(
-            message.chat, "title", None
-        )
-        upsert_res = await GROUPS.update_one(
-            {"_id": chat_id},
-            {"$setOnInsert": {"grp": chat_title}},
-            upsert=True,
-        )
-        if upsert_res.upserted_id is not None:
-            await clog(
-                "ANIBOT",
-                f"Bot added to a new group\n\n{chat_title}\nID: `{chat_id}`",
-                "NEW_GROUP",
-            )
-    _KNOWN_GROUPS[chat_id] = True
-
-
-def forget_known_group(chat_id: Any) -> None:
-    """Drop a group from the registered-groups cache, so its next command registers it again."""
-    _KNOWN_GROUPS.pop(chat_id, None)
-
-
-async def _spam_blocked(message: Message, user_id: int) -> bool:
-    """Count this action toward the spam limit; warn, or ban and return True."""
-    if user_id in OWNER:
-        return False
-    spam_state = await _record_spam_and_check_ban(user_id)
-    if spam_state == "warn":
-        try:
-            await message.reply_text(
-                "Stop spamming bot!!!\nElse you will be blacklisted"
-            )
-        except RPCError as exc:
-            logger.debug("Failed to send spam warning: %s", exc)
-    elif spam_state == "ban":
-        try:
-            await message.reply_text(
-                "You have been exempted from using this bot "
-                "now due to spamming (10+ actions in 10s)!!!"
-                f"\nTo remove restriction plead to {html.escape(SUPPORT_CHAT)}",
-                parse_mode=ParseMode.HTML,  # keeps "__" in invite links literal
-            )
-        except RPCError as exc:
-            logger.debug("Failed to send ban notice: %s", exc)
-        return True
-    return False
-
-
-def _refresh_caches_after(raw_cmd: str, chat_id: int) -> None:
-    """Drop the guard caches a settings-changing command just made stale."""
-    if raw_cmd in ("disable", "enable"):
-        invalidate_disabled_cmds_cache(chat_id)
-    elif raw_cmd == "dbcleanup":
-        invalidate_disabled_cmds_cache(None)
-        invalidate_sfw_cache(None)
-        invalidate_spoiler_cache(None)
-        _KNOWN_GROUPS.clear()
-    elif raw_cmd in ("mute", "unmute"):
-        invalidate_ignored_user_cache(None)
-
-
-async def _command_disabled_here(message: Message, raw_cmd: str) -> bool:
-    """True when a group disabled this command (/connected and /disconnect follow /connect)."""
-    if message.chat.type == ChatType.PRIVATE:
-        return False
-    matched_cmd = matched_command(message) or raw_cmd
-    check_cmd = "connect" if matched_cmd in ("disconnect", "connected") else matched_cmd
-    return bool(check_cmd) and await is_cmd_disabled(chat_id_of(message), check_cmd)
-
-
-def _secret_command_name(func, raw_cmd: str) -> str:
-    """The command name to show redacted in error reports, or "" for a normal command.
-
-    /code carries an AniList authorization code: keep it out of error reports.
-    Classify by the dispatched handler too, since overlapping prefixes can
-    make the parsed command name differ from the one the filter matched.
-    """
-    return _SECRET_HANDLERS.get(func.__name__) or (raw_cmd if raw_cmd in ("code", "git") else "")
-
-
-def control_user(func):
-    """Enforce group registration, ban/disable gates, spam limits, and FloodWait retries."""
-    @wraps(func)
-    async def wrapper(client, message: Message):
-        if getattr(message, "chat", None) is None:
-            return
-        chat_id = chat_id_of(message)
-        await _register_group(message)
-        user_id = extract_user_id(message)
-        if await is_user_ignored(user_id):
-            return
-        msg_text = message.text or message.caption or ""
-        raw_cmd = _extract_raw_cmd(msg_text)
-        if await _command_disabled_here(message, raw_cmd):
-            return
-        if await _spam_blocked(message, user_id):
-            return
-        reply_msg = (
-            message.reply_to_message if func.__name__ == "reverse_search_cmd" else None
-        )
-        secret_name = _secret_command_name(func, raw_cmd)
-        secret_cmd = bool(secret_name)
-        await _execute_with_retry(
-            lambda: func(client, message),
-            f"Message:\n/{secret_name} [redacted]" if secret_cmd else f"Message:\n{msg_text}",
-            "COMMAND",
-            msg=None if secret_cmd else message,
-            replied=reply_msg,
-        )
-        _refresh_caches_after(raw_cmd, chat_id)
-
-    return wrapper
-
-
-async def _run_callback(
-    func, cq: CallbackQuery, log_tag: str, client=None
-) -> None:
-    """Run a callback handler with retry and error reporting.
-
-    Only the trace.moe button gets the replied-to media attached to error reports,
-    because that media is the input the handler failed on.
-    """
-    active_client = client if client is not None else anibot
-    reply_msg = (
-        cq.message.reply_to_message
-        if func.__name__ == "tracemoe_btn" and cq.message
-        else None
-    )
-    await _execute_with_retry(
-        lambda: func(active_client, cq),
-        f"Callback:\n{callback_text(cq)}",
-        log_tag,
-        cq=cq,
-        replied=reply_msg,
-    )
-
-
-async def _answer_quietly(cq: CallbackQuery, text: str, *, show_alert: bool, what: str) -> None:
-    """Answer a callback; a failed answer is only worth a debug line."""
-    try:
-        await cq.answer(text, show_alert=show_alert)
-    except RPCError as exc:
-        logger.debug("Failed to answer %s callback: %s", what, exc)
-
-
-def _callback_owner(cb_data: str, user_id: int) -> tuple[str, bool, bool]:
-    """(owner token, pressed by its owner, token is a chat ID) for a callback_data.
-
-    Every callback_data ends in `_<id of who asked>`. A user ID only lets that
-    user press it; a chat ID (negative: channels, supergroups and basic
-    groups) lets whoever /connect-ed that chat.
-    """
-    owner_token = cb_data.rsplit("_", 1)[-1] if "_" in cb_data else ""
-    is_numeric_token = bool(owner_token) and owner_token.removeprefix("-").isdigit()
-    is_channel_query = is_numeric_token and owner_token.startswith("-")
-    is_owner = user_id in OWNER or (is_numeric_token and user_id == int(owner_token))
-    return owner_token, is_owner, is_channel_query
-
-
-async def _non_owner_may_press(cq: CallbackQuery, user_id: int, owner_token: str, is_channel_query: bool) -> bool:
-    """A non-owner may press only a chat's buttons, and only if they /connect-ed that chat."""
-    if not is_channel_query:
-        await _answer_quietly(cq, "Not your query!!!", show_alert=True, what="non-owner")
-        return False
-    if await get_user_from_channel(owner_token) != user_id:
-        await _answer_quietly(
-            cq,
-            "No one can click buttons on queries made by "
-            "channels unless connected with /connect!!!",
-            show_alert=True,
-            what="channel",
-        )
-        return False
-    return True
-
-
-async def _callback_spam_blocked(cq: CallbackQuery, user_id: int) -> bool:
-    """Count the press toward spam limits; warn, or answer and return True once banned."""
-    spam_state = await _record_spam_and_check_ban(user_id)
-    if spam_state == "warn":
-        await _answer_quietly(
-            cq, "Stop spamming bot!!!\nElse you will be blacklisted", show_alert=False, what="spam warning"
-        )
-    elif spam_state == "ban":
-        await _answer_quietly(cq, "You have been blacklisted for spamming!", show_alert=True, what="spam ban")
-        return True
-    return False
-
-
-def check_user(func):
-    """Enforce callback ownership, connected-channel access, ban/spam checks, and retries."""
-    @wraps(func)
-    async def wrapper(client, cq: CallbackQuery):
-        if not cq.from_user:
-            return
-        user_id = cq.from_user.id
-        if await is_user_ignored(user_id):
-            return
-        owner_token, is_owner, is_channel_query = _callback_owner(callback_text(cq), user_id)
-        if not is_owner and not await _non_owner_may_press(cq, user_id, owner_token, is_channel_query):
-            return
-        if user_id not in OWNER and await _callback_spam_blocked(cq, user_id):
-            return
-        await _run_callback(
-            func,
-            cq,
-            "CALLBACK" if is_owner else "CALLBACK_ANON",
-            client=client,
-        )
-
-    return wrapper
-
-
-# ---------------------------------------------------------------------------
-# Handler registration shortcuts
-# ---------------------------------------------------------------------------
-
-# Chat/user restrictions for `on_command(..., only=...)`.
-OWNER_ONLY = filters.user(cast(list[int | str], OWNER))
-PRIVATE_ONLY = filters.private
-NOT_PRIVATE = ~filters.private  # groups, supergroups and channels
-
-
-def command_filter(*names: str):
-    """Match `/name` and `/name@BotName` for every name, under any of TRIGGERS."""
-    variants: list[str] = []
-    for name in names:
-        variants.append(name)
-        if BOT_NAME:
-            variants.append(f"{name}{BOT_NAME}")
-    return filters.command(variants, prefixes=TRIGGERS)
-
-
-def on_command(*names: str, only=None, edited: bool = True):
-    """Register a command handler behind `control_user`.
-
-    Replaces the usual four-line stack::
-
-        @anibot.on_message(flt)
-        @anibot.on_edited_message(flt)
-        @control_user
-        async def handler(client, message): ...
-
-    with ``@on_command("name")``. `only` is ANDed in front of the command filter
-    (e.g. OWNER_ONLY, NOT_PRIVATE). Edited messages re-run the command unless
-    `edited=False`. Disabled-command, ban and spam checks all live in
-    `control_user`, so handlers need not repeat them. The guarded function is
-    returned, so `handler.__wrapped__` still reaches the undecorated body.
-    """
-    flt = command_filter(*names)
-    if only is not None:
-        flt = only & flt
-
-    def decorator(func):
-        guarded = control_user(func)
-        anibot.on_message(flt)(guarded)
-        if edited:
-            anibot.on_edited_message(flt)(guarded)
-        return guarded
-
-    return decorator
-
-
-def on_button(pattern: str):
-    """Register a callback-query handler for `pattern` behind `check_user`.
-
-    Shorthand for ``@anibot.on_callback_query(filters.regex(pattern))`` followed
-    by ``@check_user`` (button ownership, connected channels, bans, spam).
-    """
-
-    def decorator(func):
-        guarded = check_user(func)
-        anibot.on_callback_query(filters.regex(pattern=pattern))(guarded)
-        return guarded
-
-    return decorator
-
-
-##################################################################
-
-
-def extract_user_id(message: Message) -> int:
-    """Return user ID from message, falling back to sender_chat or chat ID."""
-    if getattr(message, "from_user", None):
-        return message.from_user.id
-    if getattr(message, "sender_chat", None):
-        return cast(int, message.sender_chat.id)
-    return chat_id_of(message)
+async def get_user_from_channel(cid) -> int | None:
+    """Return the Telegram user ID that /connect-ed channel `cid`, or None."""
+    if cid is None:
+        return None
+    doc = await CONNECTED_CHANNELS.find_one({"_id": str(cid)})
+    # Links made before ownership checks keep working; a verified owner can
+    # replace them with /connect.
+    return doc.get("usr") if doc else None
 
 
 async def resolve_users(message: Message) -> tuple[int, int]:
@@ -820,14 +386,27 @@ async def resolve_users(message: Message) -> tuple[int, int]:
     return uid, (ufc if ufc is not None else uid)
 
 
-async def get_user_from_channel(cid) -> int | None:
-    """Return the Telegram user ID that /connect-ed channel `cid`, or None."""
-    if cid is None:
-        return None
-    doc = await CONNECTED_CHANNELS.find_one({"_id": str(cid)})
-    # Links made before ownership checks keep working; a verified owner can
-    # replace them with /connect.
-    return doc.get("usr") if doc else None
+# ---------------------------------------------------------------------------
+# AniList GraphQL HTTP client
+# ---------------------------------------------------------------------------
+
+
+async def _anilist_headers(auth: bool, user: int | None) -> dict[str, str]:
+    """JSON headers, plus the user's AniList bearer token when `auth` and they linked one."""
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+    }
+    if auth and user is not None:
+        auth_doc = await AUTH_USERS.find_one({"id": int(user)})
+        if auth_doc and auth_doc.get("token"):
+            headers["Authorization"] = f"Bearer {auth_doc['token']}"
+    return headers
+
+
+def _retry_delay(retry_header: str) -> int:
+    """Seconds to wait from a Retry-After header: 2 when it isn't a number, kept within 1-5."""
+    return min(max(int(retry_header) if retry_header.isdigit() else 2, 1), 5)
 
 
 async def query_anilist_graphql(
@@ -838,98 +417,39 @@ async def query_anilist_graphql(
 ) -> dict:
     """Execute an AniList GraphQL request with optional auth token and retry logic."""
     url = "https://graphql.anilist.co"
-    headers = {
-        "Content-Type": "application/json",
-        "Accept": "application/json",
-    }
-    if auth and user is not None:
-        auth_doc = await AUTH_USERS.find_one({"id": int(user)})
-        if auth_doc and auth_doc.get("token"):
-            headers["Authorization"] = f"Bearer {auth_doc['token']}"
+    headers = await _anilist_headers(auth, user)
     session = await get_session()
     payload = {"query": query, "variables": vars_}
     for attempt in range(2):
         async with session.post(url, json=payload, headers=headers) as resp:
-            if resp.status in (429, 502, 503, 504) and attempt == 0:
-                retry_header = resp.headers.get("Retry-After", "2")
-                delay = min(max(int(retry_header) if retry_header.isdigit() else 2, 1), 5)
-                await asyncio.sleep(delay)
-                continue
-            try:
-                data = await resp.json(content_type=None)
-            except (ContentTypeError, ValueError):  # ValueError covers JSONDecodeError
-                return {
-                    "errors": [
-                        {"message": f"AniList API error (HTTP {resp.status})"}
-                    ],
-                    "data": {},
-                }
-            if isinstance(data, dict):
-                return data
-            return {
-                "errors": [{"message": "Unexpected AniList API response"}],
-                "data": {},
-            }
+            if resp.status not in (429, 502, 503, 504) or attempt == 1:
+                return await _anilist_json(resp)
+            retry_header = resp.headers.get("Retry-After", "2")
+        # Wait outside the request, so the pooled connection is free meanwhile.
+        await asyncio.sleep(_retry_delay(retry_header))
     return {"errors": [{"message": "AniList API unavailable"}], "data": {}}
 
 
-_COUNTRY_FLAGS = {
-    "JP": "\U0001F1EF\U0001F1F5",
-    "CN": "\U0001F1E8\U0001F1F3",
-    "KR": "\U0001F1F0\U0001F1F7",
-    "TW": "\U0001F1F9\U0001F1FC",
-}
+async def _anilist_json(resp) -> dict:
+    """The JSON body of an AniList reply, or an `errors` dict when it isn't a JSON object."""
+    try:
+        data = await resp.json(content_type=None)
+    except (ContentTypeError, ValueError):  # ValueError covers JSONDecodeError
+        return {
+            "errors": [{"message": f"AniList API error (HTTP {resp.status})"}],
+            "data": {},
+        }
+    if isinstance(data, dict):
+        return data
+    return {
+        "errors": [{"message": "Unexpected AniList API response"}],
+        "data": {},
+    }
 
 
-def country_to_flag(country) -> str:
-    """Return Unicode regional flag emoji for a 2-letter country code, or ''."""
-    return _COUNTRY_FLAGS.get(country, "")
-
-
-def ordinal_suffix(num) -> str:
-    """Return English ordinal suffix ('st', 'nd', 'rd', 'th') for an integer."""
-    num_str = str(num).strip()
-    if not num_str:
-        return "th"
-    if len(num_str) >= 2 and num_str[-2] == "1":
-        return "th"
-    return {"1": "st", "2": "nd", "3": "rd"}.get(num_str[-1], "th")
-
-
-def format_duration_ms(duration_ms) -> str:
-    """Convert a millisecond duration into a human-readable string."""
-    total_ms = max(0, int(duration_ms))
-    if total_ms == 0:
-        return "0 Seconds"
-    seconds, milliseconds = divmod(total_ms, 1000)
-    minutes, seconds = divmod(seconds, 60)
-    hours, minutes = divmod(minutes, 60)
-    days, hours = divmod(hours, 24)
-    parts = []
-    if days:
-        parts.append(f"{days} Days")
-    if hours:
-        parts.append(f"{hours} Hours")
-    if minutes:
-        parts.append(f"{minutes} Minutes")
-    if seconds:
-        parts.append(f"{seconds} Seconds")
-    if milliseconds:
-        parts.append(f"{milliseconds} ms")
-    return ", ".join(parts)
-
-
-def format_countdown(seconds_left) -> str:
-    """Format an airing countdown in days, hours and minutes, dropping seconds.
-
-    Under a minute (and above zero) reads as "Less than a minute"; zero or less is "".
-    """
-    total = max(0, int(seconds_left))
-    if total == 0:
-        return ""
-    if total < 60:
-        return "Less than a minute"
-    return format_duration_ms((total // 60) * 60 * 1000)
+# ---------------------------------------------------------------------------
+# Log-channel reporting (`clog`)
+# ---------------------------------------------------------------------------
 
 
 async def _send_log_with_retry(coro_factory: Callable[[], Any]) -> None:
@@ -1006,27 +526,467 @@ async def _log_replied_media(replied: Message) -> None:
             os.remove(media_path)
 
 
-_DAYS = (
-    "Monday",
-    "Tuesday",
-    "Wednesday",
-    "Thursday",
-    "Friday",
-    "Saturday",
-    "Sunday",
-)
-_SEASONS = ("WINTER", "SPRING", "SUMMER", "FALL")
+# ---------------------------------------------------------------------------
+# Command & callback middleware (`control_user`, `check_user`, `on_command`, `on_button`)
+# ---------------------------------------------------------------------------
+
+# Handlers whose message text holds a secret (AniList code, git token): never sent to the log.
+_SECRET_HANDLERS = {"man_code_cmd": "code", "git_cmd": "git"}
 
 
-def get_weekday_name(day_index: int) -> str:
-    """Return weekday name for 0-based index (0=Monday .. 6=Sunday)."""
-    return _DAYS[day_index]
+def _extract_raw_cmd(text: str) -> str:
+    """Extract lowercase command name from message text if prefixed by TRIGGERS."""
+    stripped = text.lstrip()
+    if not stripped:
+        return ""
+    for prefix in sorted(TRIGGERS, key=len, reverse=True):
+        if stripped.startswith(prefix):
+            remainder = stripped[len(prefix):]
+            if not remainder or remainder[0].isspace():
+                return ""
+            token = remainder.split(None, 1)[0]
+            return token.split("@", 1)[0].lower()
+    return ""
 
 
-def get_current_season(future: bool = False) -> tuple[str, int]:
-    """Return the current (or next when `future=True`) AniList season and year."""
-    now = datetime.now(UTC)
-    month = now.month + (3 if future else 0)
-    year = now.year + (1 if month > 12 else 0)
-    month = ((month - 1) % 12) + 1
-    return _SEASONS[(month - 1) // 3], year
+async def _record_spam_and_check_ban(user_id: int) -> str | None:
+    """Track timestamps in a 10s sliding window; return 'ban' at >=10 events or 'warn' at 7."""
+    now = monotonic()
+    history = USER_RATE_LIMITS.get(user_id)
+    if not isinstance(history, deque):
+        history = deque()
+    while history and now - history[0] > 10.0:
+        history.popleft()
+    history.append(now)
+    USER_RATE_LIMITS[user_id] = history
+    count = len(history)
+    if count >= 10:
+        result = await IGNORE.update_one(
+            {"_id": user_id},
+            {"$setOnInsert": {"_id": user_id}},
+            upsert=True,
+        )
+        _IGNORED_GENERATION[0] += 1
+        _IGNORED_TTL_CACHE[user_id] = (True, monotonic() + _GUARD_CACHE_TTL)
+        # A burst can reach the limit in several handlers at once: log the ban once.
+        if getattr(result, "upserted_id", None) is not None:
+            await clog("ANIBOT", f"UserID: {user_id}", "BAN")
+        return "ban"
+    if count == 7:
+        await clog("ANIBOT", f"UserID: {user_id}", "SPAM")
+        return "warn"
+    return None
+
+
+async def _safe_delete(message: Message | None) -> None:
+    if message is None:
+        return
+    try:
+        await message.delete()
+    except RPCError as exc:
+        logger.debug("Failed to delete message: %s", exc)
+
+
+async def _execute_with_retry(
+    call: Callable[[], Any],
+    error_header: str,
+    log_tag: str,
+    msg: Message | None = None,
+    cq: CallbackQuery | None = None,
+    replied: Message | None = None,
+) -> None:
+    """Execute a message or callback handler with FloodWait retry and safe error logging."""
+    for attempt in range(2):
+        try:
+            await call()
+            return
+        except FloodWait as exc:
+            if attempt == 0:
+                await asyncio.sleep(flood_wait_seconds(exc))
+            else:
+                return
+        except MessageNotModified:
+            return
+        except Exception:
+            tb = format_exc()
+            try:
+                await clog(
+                    "ANIBOT",
+                    f"{error_header}\n\n```{tb}```",
+                    log_tag,
+                    msg=msg,
+                    cq=cq,
+                    replied=replied,
+                )
+            except Exception:
+                try:
+                    await clog("ANIBOT", tb, "FAILURE", msg=msg, cq=cq)
+                except Exception:
+                    logger.exception("Failed to send error report to LOG_CHANNEL_ID")
+            return
+
+
+async def _register_group(message: Message) -> None:
+    """Record a group the first time a command arrives from it (logged as NEW_GROUP)."""
+    chat_id, chat_type = message.chat.id, message.chat.type
+    if chat_type not in (ChatType.SUPERGROUP, ChatType.GROUP):
+        return
+    if chat_id not in _KNOWN_GROUPS and not await GROUPS.find_one({"_id": chat_id}):
+        chat_title = getattr(message.chat, "username", None) or getattr(
+            message.chat, "title", None
+        )
+        upsert_res = await GROUPS.update_one(
+            {"_id": chat_id},
+            {"$setOnInsert": {"grp": chat_title}},
+            upsert=True,
+        )
+        if upsert_res.upserted_id is not None:
+            await clog(
+                "ANIBOT",
+                f"Bot added to a new group\n\n{chat_title}\nID: `{chat_id}`",
+                "NEW_GROUP",
+            )
+    _KNOWN_GROUPS[chat_id] = True
+
+
+async def _spam_blocked(message: Message, user_id: int) -> bool:
+    """Count this action toward the spam limit; warn, or ban and return True."""
+    if user_id in OWNER:
+        return False
+    spam_state = await _record_spam_and_check_ban(user_id)
+    if spam_state == "warn":
+        try:
+            await message.reply_text(
+                "Stop spamming bot!!!\nElse you will be blacklisted"
+            )
+        except RPCError as exc:
+            logger.debug("Failed to send spam warning: %s", exc)
+    elif spam_state == "ban":
+        try:
+            await message.reply_text(
+                "You have been exempted from using this bot "
+                "now due to spamming (10+ actions in 10s)!!!"
+                f"\nTo remove restriction plead to {html.escape(SUPPORT_CHAT)}",
+                parse_mode=ParseMode.HTML,  # keeps "__" in invite links literal
+            )
+        except RPCError as exc:
+            logger.debug("Failed to send ban notice: %s", exc)
+        return True
+    return False
+
+
+def _refresh_caches_after(raw_cmd: str, chat_id: int) -> None:
+    """Drop the guard caches a settings-changing command just made stale."""
+    if raw_cmd in ("disable", "enable"):
+        invalidate_disabled_cmds_cache(chat_id)
+    elif raw_cmd == "dbcleanup":
+        invalidate_disabled_cmds_cache(None)
+        invalidate_sfw_cache(None)
+        invalidate_spoiler_cache(None)
+        _KNOWN_GROUPS.clear()
+
+
+async def _command_disabled_here(message: Message, raw_cmd: str) -> bool:
+    """True when a group disabled this command (/connected and /disconnect follow /connect)."""
+    if message.chat.type == ChatType.PRIVATE:
+        return False
+    matched_cmd = matched_command(message) or raw_cmd
+    check_cmd = "connect" if matched_cmd in ("disconnect", "connected") else matched_cmd
+    return bool(check_cmd) and await is_cmd_disabled(chat_id_of(message), check_cmd)
+
+
+def _secret_command_name(func, raw_cmd: str, msg_text: str = "") -> str:
+    """The command name to show redacted in error reports, or "" for a normal command.
+
+    /code carries an AniList authorization code: keep it out of error reports.
+    Classify by the dispatched handler too, since overlapping prefixes can
+    make the parsed command name differ from the one the filter matched.
+    """
+    if raw_cmd == "start" and "code_" in msg_text:
+        return "start"  # /start code_<token> finishes an AniList login
+    return _SECRET_HANDLERS.get(func.__name__) or (raw_cmd if raw_cmd in ("code", "git") else "")
+
+
+async def _sender_ignored(message: Message, user_id) -> tuple[bool, int | None]:
+    """(sender is banned, user who /connect-ed this channel or None).
+
+    A /connect-ed channel or anonymous admin acts for the user who connected
+    it, so that user's ban and spam count apply too.
+    """
+    if await is_user_ignored(user_id):
+        return True, None
+    connected_uid = None if getattr(message, "from_user", None) else await get_user_from_channel(user_id)
+    if connected_uid is not None and await is_user_ignored(connected_uid):
+        return True, connected_uid
+    return False, connected_uid
+
+
+async def _command_blocked(message: Message, user_id) -> bool:
+    """True when a ban, a group's disabled command, or the spam limit stops this command."""
+    ignored, connected_uid = await _sender_ignored(message, user_id)
+    if ignored:
+        return True
+    if await _command_disabled_here(message, _extract_raw_cmd(message.text or message.caption or "")):
+        return True
+    spam_id = connected_uid if connected_uid is not None else user_id
+    return await _spam_blocked(message, spam_id)
+
+
+def control_user(func):
+    """Enforce group registration, ban/disable gates, spam limits, and FloodWait retries."""
+    @wraps(func)
+    async def wrapper(client, message: Message):
+        if getattr(message, "chat", None) is None:
+            return
+        chat_id = chat_id_of(message)
+        await _register_group(message)
+        if await _command_blocked(message, extract_user_id(message)):
+            return
+        msg_text = message.text or message.caption or ""
+        raw_cmd = _extract_raw_cmd(msg_text)
+        reply_msg = (
+            message.reply_to_message if func.__name__ == "reverse_search_cmd" else None
+        )
+        secret_name = _secret_command_name(func, raw_cmd, msg_text)
+        await _execute_with_retry(
+            lambda: func(client, message),
+            f"Message:\n/{secret_name} [redacted]" if secret_name else f"Message:\n{msg_text}",
+            "COMMAND",
+            msg=None if secret_name else message,
+            replied=reply_msg,
+        )
+        _refresh_caches_after(raw_cmd, chat_id)
+
+    return wrapper
+
+
+async def _run_callback(
+    func, cq: CallbackQuery, log_tag: str, client=None
+) -> None:
+    """Run a callback handler with retry and error reporting.
+
+    Only the trace.moe button gets the replied-to media attached to error reports,
+    because that media is the input the handler failed on.
+    """
+    active_client = client if client is not None else anibot
+    reply_msg = (
+        cq.message.reply_to_message
+        if func.__name__ == "tracemoe_btn" and cq.message
+        else None
+    )
+    await _execute_with_retry(
+        lambda: func(active_client, cq),
+        f"Callback:\n{callback_text(cq)}",
+        log_tag,
+        cq=cq,
+        replied=reply_msg,
+    )
+
+
+async def _answer_quietly(cq: CallbackQuery, text: str, *, show_alert: bool, what: str) -> None:
+    """Answer a callback; a failed answer is only worth a debug line."""
+    try:
+        await cq.answer(text, show_alert=show_alert)
+    except RPCError as exc:
+        logger.debug("Failed to answer %s callback: %s", what, exc)
+
+
+def _callback_owner(cb_data: str, user_id: int) -> tuple[str, bool, bool]:
+    """(owner token, pressed by its owner, token is a chat ID) for a callback_data.
+
+    Every callback_data ends in `_<id of who asked>`. A user ID only lets that
+    user press it; a chat ID (negative: channels, supergroups and basic
+    groups) lets whoever /connect-ed that chat.
+    """
+    owner_token = cb_data.rsplit("_", 1)[-1] if "_" in cb_data else ""
+    is_numeric_token = bool(owner_token) and owner_token.removeprefix("-").isdigit()
+    is_channel_query = is_numeric_token and owner_token.startswith("-")
+    is_owner = user_id in OWNER or (is_numeric_token and user_id == int(owner_token))
+    return owner_token, is_owner, is_channel_query
+
+
+async def _non_owner_may_press(
+    cq: CallbackQuery, user_id: int, owner_token: str, is_channel_query: bool
+) -> bool:
+    """A non-owner may press only a chat's buttons, and only if they /connect-ed that chat."""
+    if not is_channel_query:
+        await _answer_quietly(cq, "Not your query!!!", show_alert=True, what="non-owner")
+        return False
+    if await get_user_from_channel(owner_token) != user_id:
+        await _answer_quietly(
+            cq,
+            "No one can click buttons on queries made by "
+            "channels unless connected with /connect!!!",
+            show_alert=True,
+            what="channel",
+        )
+        return False
+    return True
+
+
+async def _callback_spam_blocked(cq: CallbackQuery, user_id: int) -> bool:
+    """Count the press toward spam limits; warn, or answer and return True once banned."""
+    spam_state = await _record_spam_and_check_ban(user_id)
+    if spam_state == "warn":
+        await _answer_quietly(
+            cq, "Stop spamming bot!!!\nElse you will be blacklisted", show_alert=False, what="spam warning"
+        )
+    elif spam_state == "ban":
+        await _answer_quietly(cq, "You have been blacklisted for spamming!", show_alert=True, what="spam ban")
+        return True
+    return False
+
+
+def check_user(func):
+    """Enforce callback ownership, connected-channel access, ban/spam checks, and retries."""
+    @wraps(func)
+    async def wrapper(client, cq: CallbackQuery):
+        if not cq.from_user:
+            return
+        user_id = cq.from_user.id
+        if await is_user_ignored(user_id):
+            return
+        owner_token, is_owner, is_channel_query = _callback_owner(callback_text(cq), user_id)
+        if not is_owner and not await _non_owner_may_press(cq, user_id, owner_token, is_channel_query):
+            return
+        if user_id not in OWNER and await _callback_spam_blocked(cq, user_id):
+            return
+        await _run_callback(
+            func,
+            cq,
+            "CALLBACK" if is_owner else "CALLBACK_ANON",
+            client=client,
+        )
+
+    return wrapper
+
+
+# Chat/user restrictions for `on_command(..., only=...)`.
+OWNER_ONLY = filters.user(cast(list[int | str], OWNER))
+PRIVATE_ONLY = filters.private
+NOT_PRIVATE = ~filters.private  # groups, supergroups and channels
+
+
+def command_filter(*names: str):
+    """Match `/name` and `/name@BotName` for every name, under any of TRIGGERS."""
+    variants: list[str] = []
+    for name in names:
+        variants.append(name)
+        if BOT_NAME:
+            variants.append(f"{name}{BOT_NAME}")
+    return filters.command(variants, prefixes=TRIGGERS)
+
+
+def on_command(*names: str, only=None, edited: bool = True):
+    """Register a command handler behind `control_user`.
+
+    Replaces the usual four-line stack::
+
+        @anibot.on_message(flt)
+        @anibot.on_edited_message(flt)
+        @control_user
+        async def handler(client, message): ...
+
+    with ``@on_command("name")``. `only` is ANDed in front of the command filter
+    (e.g. OWNER_ONLY, NOT_PRIVATE). Edited messages re-run the command unless
+    `edited=False`. Disabled-command, ban and spam checks all live in
+    `control_user`, so handlers need not repeat them. The guarded function is
+    returned, so `handler.__wrapped__` still reaches the undecorated body.
+    """
+    flt = command_filter(*names)
+    if only is not None:
+        flt = only & flt
+
+    def decorator(func):
+        guarded = control_user(func)
+        anibot.on_message(flt)(guarded)
+        if edited:
+            anibot.on_edited_message(flt)(guarded)
+        return guarded
+
+    return decorator
+
+
+def on_button(pattern: str):
+    """Register a callback-query handler for `pattern` behind `check_user`.
+
+    Shorthand for ``@anibot.on_callback_query(filters.regex(pattern))`` followed
+    by ``@check_user`` (button ownership, connected channels, bans, spam).
+    """
+
+    def decorator(func):
+        guarded = check_user(func)
+        anibot.on_callback_query(filters.regex(pattern=pattern))(guarded)
+        return guarded
+
+    return decorator
+
+
+__all__ = [
+    "AUTH_USERS",
+    "CONNECTED_CHANNELS",
+    "DISABLED_CMDS",
+    "GROUPS",
+    "IGNORE",
+    "INLINE_RATE_LIMITS",
+    "LISTING_CHAR_BUDGET",
+    "NOT_PRIVATE",
+    "NSFW_UNSPOILED_GROUPS",
+    "OAUTH_STATES",
+    "OAUTH_STATE_TTL_SECONDS",
+    "OWNER_ONLY",
+    "PIC_DB",
+    "PRIVATE_ONLY",
+    "QUERY_CACHE",
+    "SFW_GROUPS",
+    "USER_RATE_LIMITS",
+    "_MAX_CALLBACK_BYTES",
+    "_MAX_TG_TEXT_LEN",
+    "BoundedDict",
+    "_checked_cb",
+    "cache_delete",
+    "cache_get",
+    "cache_set",
+    "callback_chat_id",
+    "callback_text",
+    "chat_id_of",
+    "check_user",
+    "chunk_lines",
+    "clear_guard_caches",
+    "clog",
+    "command_filter",
+    "consume_oauth_state",
+    "control_user",
+    "country_to_flag",
+    "create_oauth_state",
+    "extract_user_id",
+    "forget_known_group",
+    "format_countdown",
+    "format_duration_ms",
+    "get_current_season",
+    "get_disabled_cmds",
+    "get_thread_id",
+    "get_user_from_channel",
+    "get_weekday_name",
+    "invalidate_disabled_cmds_cache",
+    "invalidate_ignored_user_cache",
+    "invalidate_sfw_cache",
+    "invalidate_spoiler_cache",
+    "is_cmd_disabled",
+    "is_inline_throttled",
+    "is_int_text",
+    "is_sfw_chat",
+    "is_user_ignored",
+    "matched_command",
+    "nsfw_spoiler",
+    "on_button",
+    "on_command",
+    "ordinal_suffix",
+    "query_anilist_graphql",
+    "rand_key",
+    "remember_sfw_state",
+    "remember_spoiler_state",
+    "resolve_users",
+    "spoiler_nsfw_chat",
+    "truncate_text",
+]

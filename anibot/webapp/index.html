@@ -79,6 +79,8 @@
   .item { display: flex; gap: 12px; padding: 8px 0; align-items: center; width: 100%; text-align: left; }
   .item .thumb { width: 46px; height: 66px; border-radius: 8px; object-fit: cover; flex: none;
     background: var(--bg2); }
+  /* clip-path runs after filter, so the blur stays inside the rounded thumb */
+  .item .thumb.nsfw { filter: blur(8px); clip-path: inset(0 round 8px); }
   .item .time { width: 66px; flex: none; white-space: nowrap; font-size: 14px; color: var(--hint); font-variant-numeric: tabular-nums; }
   .tabs { position: fixed; left: 0; right: 0; bottom: 0; display: flex; background: var(--bg2);
     padding-bottom: env(safe-area-inset-bottom); z-index: 5; }
@@ -180,7 +182,7 @@ function applyTheme() {
   try {
     if (tg && tg.isVersionAtLeast && tg.isVersionAtLeast("6.1")) { tg.setHeaderColor(bg); tg.setBackgroundColor(bg); }
     if (tg && tg.isVersionAtLeast && tg.isVersionAtLeast("7.10")) tg.setBottomBarColor(bg);
-  } catch (e) {}
+  } catch {}
 }
 applyTheme();
 if (tg && tg.onEvent) tg.onEvent("themeChanged", applyTheme);
@@ -209,7 +211,7 @@ function statusName(s, type) {
   if (s !== "CURRENT") return pretty(s);
   return type === "MANGA" ? "Reading" : "Watching";
 }
-const haptic = (kind) => { try { tg && tg.HapticFeedback.impactOccurred(kind || "light"); } catch (e) {} };
+const haptic = (kind) => { try { if (tg) tg.HapticFeedback.impactOccurred(kind || "light"); } catch {} };
 function cleanText(raw) {
   // AniList text can carry <br>, <i> and ~!spoiler!~ markers; show plain text only.
   return (raw || "")
@@ -223,7 +225,7 @@ function siteChip(l) {
   const colour = /^#[0-9a-f]{3,8}$/i.test(l.color || "") ? l.color : null;
   const ico = h("span", { class: "ico", style: colour ? `--site:${colour}` : null });
   const initial = () => h("b", {}, (l.site || "?").trim().charAt(0).toUpperCase());
-  if (/^https:\/\//.test(l.icon || "")) {
+  if (typeof l.icon === "string" && l.icon.startsWith("https://")) {
     const img = h("img", { src: l.icon, alt: "", loading: "lazy", referrerpolicy: "no-referrer" });
     img.addEventListener("error", () => img.replaceWith(initial()));
     ico.append(img);
@@ -232,7 +234,7 @@ function siteChip(l) {
     ico, l.site + (l.language ? ` (${l.language})` : ""));
 }
 function openLink(url) {
-  if (!/^https:\/\//.test(url)) return;
+  if (typeof url !== "string" || !url.startsWith("https://")) return;
   if (tg && tg.openLink) tg.openLink(url); else window.open(url, "_blank", "noopener");
 }
 function toast(msg) {
@@ -256,7 +258,7 @@ async function api(op, body) {
     body: JSON.stringify(body || {}),
   });
   let data = {};
-  try { data = await res.json(); } catch (e) {}
+  try { data = await res.json(); } catch {}
   if (!res.ok) { const err = new Error(data.error || "Something went wrong"); err.status = res.status; throw err; }
   return data;
 }
@@ -327,7 +329,7 @@ function mediaCard(m) {
 function progressCap(m, current) {
   const total = m.episodes || m.chapters || null;
   const next = m.type === "ANIME" && !total && m.nextAiringEpisode && m.nextAiringEpisode.episode;
-  const aired = next > 1 ? next - 1 : null;
+  const aired = next >= 1 ? next - 1 : null;  // next episode 1: none aired yet
   const limit = total || (aired == null ? null : Math.max(aired, current || 0));
   const label = (p) => total ? `${p} / ${total}` : aired != null ? `${p} / ? (${aired} aired)` : String(p);
   return { total, aired, limit, label };
@@ -339,7 +341,6 @@ function miniCard(img, name, sub, onclick, adult) {
 }
 
 // ---------- Discover ----------
-const FILTER_LABELS = { format: "Format", status: "Status", season: "Season", sort: "Sort" };
 const OPTIONS = {
   ANIME_FORMAT: ["TV", "TV_SHORT", "MOVIE", "SPECIAL", "OVA", "ONA", "MUSIC"],
   MANGA_FORMAT: ["MANGA", "NOVEL", "ONE_SHOT"],
@@ -587,7 +588,7 @@ function browseBy(type, filters) {
 
 async function ensureViewer() {
   if (state.viewer === undefined) {
-    try { state.viewer = (await api("me")).viewer; } catch (e) { return null; }
+    try { state.viewer = (await api("me")).viewer; } catch { return null; }
   }
   return state.viewer;
 }
@@ -707,9 +708,11 @@ function openCharacter(id) { haptic(); push((view) => renderCharacter(view, id))
 
 async function renderCharacter(view, id) {
   view.append(spinner());
+  const nav = state.nav;
   let c;
   try { c = (await api("character", { id })).character; }
-  catch (err) { view.replaceChildren(errorBox(err, () => render())); return; }
+  catch (err) { if (nav === state.nav) { view.replaceChildren(errorBox(err, () => render())); } return; }
+  if (nav !== state.nav) return;
   const dob = c.dateOfBirth && c.dateOfBirth.month
     ? new Date(2000, c.dateOfBirth.month - 1, c.dateOfBirth.day || 1).toLocaleDateString([], { month: "long", day: c.dateOfBirth.day ? "numeric" : undefined })
     : null;
@@ -766,7 +769,7 @@ function renderSchedule(view) {
         const t = new Date(it.airingAt * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
         list.append(h("button", { class: "item", style: it.airingAt < now ? "opacity:.55" : null, onclick: () => openMedia(it.media.id) },
           h("span", { class: "time" }, t),
-          h("img", { class: "thumb", src: it.media.coverImage && it.media.coverImage.large, loading: "lazy", alt: "" }),
+          h("img", { class: blurAdult(it.media.isAdult) ? "thumb nsfw" : "thumb", src: it.media.coverImage && it.media.coverImage.large, loading: "lazy", alt: "" }),
           h("div", { class: "grow" }, h("div", {}, title(it.media.title)),
             h("div", { class: "hint" }, `Episode ${it.episode}` + (it.media.format ? " · " + pretty(it.media.format) : "")))));
       }
@@ -838,9 +841,9 @@ function renderList(view) {
           if (cap.limit != null && next > cap.limit) { toast(cap.total ? "Already finished" : "No newer episode has aired yet"); return; }
           plus.disabled = true;
           try {
-            const body = { mediaId: m.id, progress: next };
-            if (total && next === total) body.status = "COMPLETED";
-            const saved = (await api("save", body)).entry;
+            const payload = { mediaId: m.id, progress: next };
+            if (total && next === total) payload.status = "COMPLETED";
+            const saved = (await api("save", payload)).entry;
             Object.assign(e, saved); paint();
             if (saved.status === "COMPLETED") toast("Completed 🎉");
             if (L.status && saved.status && saved.status !== L.status) { row.remove(); return; }
@@ -849,7 +852,7 @@ function renderList(view) {
           plus.disabled = false;
         } }, "+1");
         const row = h("div", { class: "item", role: "button", onclick: () => openMedia(m.id) },
-          h("img", { class: "thumb", src: m.coverImage && m.coverImage.large, loading: "lazy", alt: "" }),
+          h("img", { class: blurAdult(m.isAdult) ? "thumb nsfw" : "thumb", src: m.coverImage && m.coverImage.large, loading: "lazy", alt: "" }),
           h("div", { class: "grow" }, h("div", {}, title(m.title)), prog), plus);
         body.append(row);
       }
@@ -863,7 +866,7 @@ function avatarEl(cls) {
   const u = tgUser();
   const el = h("span", { class: cls || "avatar" });
   const initial = h("span", {}, ((u.first_name || "?")[0] || "?").toUpperCase());
-  if (u.photo_url && /^https:\/\//.test(u.photo_url)) {
+  if (typeof u.photo_url === "string" && u.photo_url.startsWith("https://")) {
     const img = h("img", { src: u.photo_url, alt: "", onerror: () => img.replaceWith(initial) });
     el.append(img);
   } else el.append(initial);

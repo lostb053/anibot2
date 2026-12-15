@@ -223,6 +223,7 @@ query ($id: Int, $search: String, $page: Int) {
                 edges {
                     node {
                         id
+                        type
                         title {
                             romaji
                         }

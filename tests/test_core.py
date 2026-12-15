@@ -97,15 +97,45 @@ def _patch_dp(name, new=mock.DEFAULT, **kwargs):
 
 
 @contextlib.contextmanager
+def _patch_helper(name, new=mock.DEFAULT, **kwargs):
+    """Patch `name` in `anibot.utils.helper` (and `formatting` when shared)."""
+    from anibot.utils import formatting, helper
+
+    original = getattr(helper, name)
+    if new is mock.DEFAULT:
+        factory = mock.AsyncMock if inspect.iscoroutinefunction(original) else mock.MagicMock
+        new = factory(**kwargs)
+    with contextlib.ExitStack() as stack:
+        for module in (helper, formatting):
+            if getattr(module, name, None) is original:
+                stack.enter_context(mock.patch.object(module, name, new))
+        yield new
+
+
+@contextlib.contextmanager
 def _patch_anilist(name, new=mock.DEFAULT, **kwargs):
     """Patch `name` in every AniList plugin module that holds it.
 
     The AniList plugin is split into modules that import shared helpers by name,
     so patching only `anilist` would miss the copies the other modules use.
     """
-    from anibot.plugins import anilist, anilist_common, anilist_inline
+    from anibot.plugins import (
+        anilist,
+        anilist_auth,
+        anilist_common,
+        anilist_extras,
+        anilist_inline,
+        anilist_user,
+    )
 
-    modules = (anilist, anilist_common, anilist_inline)
+    modules = (
+        anilist,
+        anilist_auth,
+        anilist_common,
+        anilist_extras,
+        anilist_inline,
+        anilist_user,
+    )
     try:
         original = next(getattr(module, name) for module in modules if hasattr(module, name))
     except StopIteration:
@@ -320,6 +350,8 @@ def _install_simple_stubs() -> None:
     if _missing("tracemoepy"):
         tracemoepy = _register("tracemoepy", types.ModuleType("tracemoepy"))
         tracemoepy.AsyncTrace = mock.MagicMock(name="AsyncTrace")
+        async_trace_mod = _register("tracemoepy.async_trace", types.ModuleType("tracemoepy.async_trace"))
+        async_trace_mod.AsyncTrace = tracemoepy.AsyncTrace
         errors_mod = _register("tracemoepy.errors", types.ModuleType("tracemoepy.errors"))
         errors_mod.ServerError = type("ServerError", (Exception,), {})
 
@@ -472,7 +504,7 @@ class TestCoreRuntimeConfig(unittest.TestCase):
                 offenders.append(py_file.name)
         self.assertEqual(offenders, [])
 
-        from anibot.plugins.anilist import _bot_username, _extract_command_name
+        from anibot.plugins.anilist_common import _bot_username, _extract_command_name
         from anibot.utils.data_parser import _bot_username as parser_bot_username
 
         self.assertNotIn("@", _bot_username())
@@ -603,7 +635,7 @@ class TestHelperUtilities(unittest.TestCase):
         bot = mock.MagicMock()
         bot.send_message = mock.AsyncMock()
         bot.send_document = mock.AsyncMock(side_effect=lambda chat, doc: docs.append((doc.name, doc.getvalue())))
-        with mock.patch.object(helper, "anibot", bot):
+        with _patch_helper("anibot", bot):
             _drive(helper.clog("x", "y" * 5000, "t", msg="M", cq="C", send_as_file=42))
         sent = bot.send_message.await_args.kwargs["text"]
         self.assertTrue(sent.startswith("#X  #T\n\nyyy") and sent.endswith("\n...[truncated]"))
@@ -741,11 +773,11 @@ class TestHelperUtilities(unittest.TestCase):
 
     @async_test
     async def test_settopic_binds_the_current_forum_topic(self):
-        from anibot.plugins import bot
+        from anibot.plugins import bot_groups
 
         topics = mock.MagicMock(update_one=mock.AsyncMock(), delete_one=mock.AsyncMock())
         note = mock.MagicMock()
-        handler = bot.set_topic_cmd.__wrapped__
+        handler = bot_groups.set_topic_cmd.__wrapped__
         # Kurigram's fields for /settopic replying to the topic root (no
         # reply_to_top_message_id) and replying inside the topic.
         for msg_id, reply_to, top in ((88, 82, None), (90, 89, 82)):
@@ -755,9 +787,9 @@ class TestHelperUtilities(unittest.TestCase):
                 id=msg_id, text="/settopic", caption=None, topic_message=True, message_thread_id=82,
                 reply_to_message_id=reply_to, reply_to_top_message_id=top,
                 chat=types.SimpleNamespace(id=-1005978823107), reply_text=mock.AsyncMock())
-            with mock.patch.object(bot, "_is_chat_admin", mock.AsyncMock(return_value=True)), \
-                    mock.patch.object(bot, "TOPIC_GROUPS", topics), \
-                    mock.patch.object(bot, "note_topic_change", note):
+            with mock.patch.object(bot_groups, "_is_chat_admin", mock.AsyncMock(return_value=True)), \
+                    mock.patch.object(bot_groups, "TOPIC_GROUPS", topics), \
+                    mock.patch.object(bot_groups, "note_topic_change", note):
                 await handler(mock.MagicMock(), message)
             topics.update_one.assert_awaited_once_with(
                 {"_id": -1005978823107}, {"$set": {"thread_id": 82}}, upsert=True)
@@ -829,7 +861,7 @@ class TestHelperUtilities(unittest.TestCase):
 
     @async_test
     async def test_stats_counts_current_collections_and_anibot2_repo(self):
-        from anibot.plugins import bot
+        from anibot.plugins import bot_maintenance
 
         names = ("USERS", "AUTH_USERS", "GROUPS", "SFW_GROUPS", "HEADLINES_GROUPS",
                  "MAL_HEADLINES_GROUPS", "AIRING_GROUPS", "CRUNCHY_GROUPS",
@@ -846,11 +878,11 @@ class TestHelperUtilities(unittest.TestCase):
         message = mock.MagicMock(reply_text=mock.AsyncMock(return_value=status_msg))
         with contextlib.ExitStack() as stack:
             for name, coll in colls.items():
-                stack.enter_context(mock.patch.object(bot, name, coll))
-            stack.enter_context(mock.patch.object(bot, "get_session", mock.AsyncMock(return_value=session)))
+                stack.enter_context(mock.patch.object(bot_maintenance, name, coll))
+            stack.enter_context(mock.patch.object(bot_maintenance, "get_session", mock.AsyncMock(return_value=session)))
             # _drive runs without an event loop, so await the counts one by one.
-            stack.enter_context(mock.patch.object(bot.asyncio, "gather", _await_in_order))
-            await bot.stats_.__wrapped__(mock.MagicMock(), message)
+            stack.enter_context(mock.patch.object(bot_maintenance.asyncio, "gather", _await_in_order))
+            await bot_maintenance.stats_.__wrapped__(mock.MagicMock(), message)
         self.assertEqual(session.get.call_args.args[0], "https://api.github.com/repos/lostb053/anibot2")
         text = status_msg.edit_text.await_args.args[0]
         for label, count in (("Connected Channels", 9), ("Feed Topic Groups", 10),
@@ -873,7 +905,7 @@ class TestHelperUtilities(unittest.TestCase):
 
         mock_ignore = mock.MagicMock()
         mock_ignore.find_one = mock.AsyncMock(return_value={"_id": 42})
-        with mock.patch.object(helper, "IGNORE", mock_ignore):
+        with _patch_helper("IGNORE", mock_ignore):
             self.assertTrue(await helper.is_user_ignored(42))
             self.assertTrue(await helper.is_user_ignored(42))
             self.assertEqual(mock_ignore.find_one.await_count, 1)
@@ -883,7 +915,7 @@ class TestHelperUtilities(unittest.TestCase):
 
         mock_dc = mock.MagicMock()
         mock_dc.find_one = mock.AsyncMock(return_value={"_id": -1001, "cmd_list": "anime manga"})
-        with mock.patch.object(helper, "DISABLED_CMDS", mock_dc):
+        with _patch_helper("DISABLED_CMDS", mock_dc):
             self.assertTrue(await helper.is_cmd_disabled(-1001, "anime"))
             self.assertFalse(await helper.is_cmd_disabled(-1001, "staff"))
             self.assertEqual(mock_dc.find_one.await_count, 1)
@@ -907,20 +939,45 @@ class TestOAuthState(unittest.TestCase):
     async def test_create_and_consume_once(self):
         store = {}
 
+        async def find_one(query):
+            for doc in store.values():
+                if doc.get("user") == query.get("user"):
+                    return doc
+            return None
+
+        async def delete_one(query):
+            store.pop(query["_id"], None)
+
         async def insert_one(doc):
             store[doc["_id"]] = doc
 
         async def find_one_and_delete(query):
             return store.pop(query["_id"], None)
 
-        coll = mock.MagicMock(insert_one=insert_one, find_one_and_delete=find_one_and_delete)
-        with mock.patch.object(self.helper, "OAUTH_STATES", coll):
+        coll = mock.MagicMock(
+            find_one=find_one,
+            delete_one=delete_one,
+            insert_one=insert_one,
+            find_one_and_delete=find_one_and_delete,
+        )
+        with _patch_helper("OAUTH_STATES", coll):
             token = await self.helper.create_oauth_state(4242)
             self.assertGreaterEqual(len(token), 32)
             self.assertRegex(token, r"^[A-Za-z0-9_-]+$")  # safe in a URL without encoding
+            # Calling /auth again while active reuses the exact same session token.
+            self.assertEqual(await self.helper.create_oauth_state(4242), token)
+            self.assertEqual(len(store), 1)
             self.assertEqual(await self.helper.consume_oauth_state(token), 4242)
             self.assertIsNone(await self.helper.consume_oauth_state(token))
             self.assertIsNone(await self.helper.consume_oauth_state(""))
+
+            # An expired active token is replaced on a fresh /auth call.
+            stale_token = await self.helper.create_oauth_state(4242)
+            store[stale_token]["created_at"] = datetime(2000, 1, 1, tzinfo=UTC)
+            fresh_token = await self.helper.create_oauth_state(4242)
+            self.assertNotEqual(fresh_token, stale_token)
+            self.assertNotIn(stale_token, store)
+            self.assertEqual(await self.helper.consume_oauth_state(fresh_token), 4242)
 
             token = await self.helper.create_oauth_state(4242)
             store[token]["created_at"] = datetime(2000, 1, 1, tzinfo=UTC)
@@ -967,11 +1024,28 @@ class TestOAuthState(unittest.TestCase):
         )
 
 
+class TestSettingsButtonBan(unittest.TestCase):
+    @async_test
+    async def test_banned_admin_is_ignored_without_an_answer(self):
+        from anibot.plugins import anilist_common
+
+        client = mock.MagicMock()
+        client.get_chat_member = mock.AsyncMock()
+        cq = mock.MagicMock()
+        cq.from_user.id = 777
+        cq.answer = mock.AsyncMock()
+        with mock.patch.object(anilist_common, "is_user_ignored", mock.AsyncMock(return_value=True)):
+            allowed = await anilist_common._require_callback_admin(client, cq, -100123)
+        self.assertFalse(allowed)
+        cq.answer.assert_not_awaited()
+        client.get_chat_member.assert_not_awaited()
+
+
 class TestOAuthCodeExchange(unittest.TestCase):
     def setUp(self):
-        from anibot.plugins import anilist, anilist_common
+        from anibot.plugins import anilist_auth, anilist_common
 
-        self.anilist = anilist
+        self.anilist = anilist_auth
         self.anilist_common = anilist_common
         self.message = mock.MagicMock()
         self.message.from_user.id = 4242
@@ -1017,11 +1091,13 @@ class TestOAuthCodeExchange(unittest.TestCase):
                 mock.patch.object(self.anilist, "_fetch_viewer_profile", mock.AsyncMock(return_value=profile)), \
                 _patch_anilist("OAUTH_PENDING_LINKS") as pending, \
                 _patch_anilist("AUTH_USERS") as auth_users:
+            pending.delete_many = mock.AsyncMock()
             pending.insert_one = mock.AsyncMock()
             auth_users.find_one_and_delete = mock.AsyncMock()
             auth_users.update_one = mock.AsyncMock()
             await self.anilist.code_cmd("abc", self.message)
         auth_users.update_one.assert_not_awaited()
+        pending.delete_many.assert_awaited_once_with({"user": 4242})
         doc = pending.insert_one.await_args.args[0]
         self.assertEqual((doc["user"], doc["token"], doc["name"]), (4242, FAKE_BEARER, "SomeUser"))
         reply = self.message.reply_text.await_args
@@ -1048,12 +1124,13 @@ class TestOAuthCodeExchange(unittest.TestCase):
         with _patch_anilist("OAUTH_PENDING_LINKS") as pending, \
                 _patch_anilist("AUTH_USERS") as auth_users:
             pending.find_one_and_delete = mock.AsyncMock(return_value=doc)
-            auth_users.find_one = mock.AsyncMock(return_value=None)
-            auth_users.update_one = mock.AsyncMock()
+            auth_users.update_one = mock.AsyncMock(return_value=SimpleNamespace(upserted_id="new"))
             await self.anilist.auth_confirm_btn.__wrapped__(None, cq)
         pending.find_one_and_delete.assert_awaited_once_with({"_id": "k1", "user": 4242})
         auth_users.update_one.assert_awaited_once_with(
-            {"id": 4242}, {"$set": {"token": FAKE_BEARER}}, upsert=True
+            {"id": 4242},
+            {"$setOnInsert": {"id": 4242, "token": FAKE_BEARER}},
+            upsert=True,
         )
         self.assertIn("SomeUser", cq.edit_message_text.await_args.args[0])
 
@@ -1083,10 +1160,13 @@ class TestOAuthCodeExchange(unittest.TestCase):
         with _patch_anilist("OAUTH_PENDING_LINKS") as pending, \
                 _patch_anilist("AUTH_USERS") as auth_users:
             pending.find_one_and_delete = mock.AsyncMock(return_value=doc)
-            auth_users.find_one = mock.AsyncMock(return_value={"id": 4242, "token": FAKE_BEARER})
-            auth_users.update_one = mock.AsyncMock()
+            auth_users.update_one = mock.AsyncMock(return_value=SimpleNamespace(upserted_id=None))
             await self.anilist.auth_confirm_btn.__wrapped__(None, cq)
-        auth_users.update_one.assert_not_awaited()
+        auth_users.update_one.assert_awaited_once_with(
+            {"id": 4242},
+            {"$setOnInsert": {"id": 4242, "token": FAKE_BEARER}},
+            upsert=True,
+        )
         self.assertIn("/logout first", cq.edit_message_text.await_args.args[0])
 
     @async_test
@@ -1135,10 +1215,10 @@ class TestOAuthCodeExchange(unittest.TestCase):
         self.message.text = "/code example-pin"
         self.message.caption = None
         self.message.chat.type = ChatType.PRIVATE
-        with mock.patch.object(helper, "TRIGGERS", ["/", "/c"]), \
-                mock.patch.object(helper, "is_user_ignored", mock.AsyncMock(return_value=False)), \
-                mock.patch.object(helper, "_record_spam_and_check_ban", mock.AsyncMock(return_value=None)), \
-                mock.patch.object(helper, "clog", mock.AsyncMock()) as clog:
+        with _patch_helper("TRIGGERS", ["/", "/c"]), \
+                _patch_helper("is_user_ignored", mock.AsyncMock(return_value=False)), \
+                _patch_helper("_record_spam_and_check_ban", mock.AsyncMock(return_value=None)), \
+                _patch_helper("clog", mock.AsyncMock()) as clog:
             self.assertEqual(helper._extract_raw_cmd(self.message.text), "ode")
             await helper.control_user(man_code_cmd)(None, self.message)
         clog.assert_awaited_once()
@@ -1160,9 +1240,9 @@ class TestOAuthCodeExchange(unittest.TestCase):
         self.message.text = "/git token ghp_example"
         self.message.caption = None
         self.message.chat.type = ChatType.PRIVATE
-        with mock.patch.object(helper, "is_user_ignored", mock.AsyncMock(return_value=False)), \
-                mock.patch.object(helper, "_record_spam_and_check_ban", mock.AsyncMock(return_value=None)), \
-                mock.patch.object(helper, "clog", mock.AsyncMock()) as clog:
+        with _patch_helper("is_user_ignored", mock.AsyncMock(return_value=False)), \
+                _patch_helper("_record_spam_and_check_ban", mock.AsyncMock(return_value=None)), \
+                _patch_helper("clog", mock.AsyncMock()) as clog:
             await helper.control_user(git_cmd)(None, self.message)
         report = clog.await_args
         self.assertIn("/git [redacted]", report.args[1])
@@ -1232,6 +1312,7 @@ class TestMediaToImage(unittest.TestCase):
             conversions.append(args)
             if convert_ok:
                 Path(args[-1]).write_bytes(b"img")
+            return ("", "", 0 if convert_ok else 1, 0)
 
         client.download_media = mock.AsyncMock(side_effect=download)
         replace = os.replace if replace_ok else mock.MagicMock(side_effect=OSError)
@@ -1244,13 +1325,22 @@ class TestMediaToImage(unittest.TestCase):
         edits = [c.args[0] for c in status.edit_text.await_args_list]
         leftovers = sorted(name.rsplit(".", 1)[-1] for name in os.listdir(tmp))
         suffix = os.path.splitext(result)[1] if result else None
+        lottie_svg = None
         for args in conversions:
-            # Every converter reads the downloaded file and writes the path that gets returned.
-            source, target = (args[-2], args[-1]) if len(args) > 3 else (args[0], args[2])
-            self.assertTrue(source.startswith(os.path.join(tmp, "")) and source.endswith(download_ext))
+            if args[0] == "lottie_convert.py":
+                # Animated stickers go Lottie -> SVG -> PNG (ffmpeg rasterizes the SVG).
+                self.assertEqual(args[:-2], ("lottie_convert.py", "--frame", "0", "-if", "lottie", "-of", "svg"))
+                source, lottie_svg = args[-2], args[-1]
+                self.assertTrue(source.startswith(os.path.join(tmp, "")) and source.endswith(download_ext))
+                continue
+            if args[0] == "ffmpeg":
+                self.assertEqual(args[args.index("-i") + 1], lottie_svg)
+                target = args[-1]
+            else:
+                # The other converters read the downloaded file and write the path that gets returned.
+                source, target = args[0], args[2]
+                self.assertTrue(source.startswith(os.path.join(tmp, "")) and source.endswith(download_ext))
             self.assertEqual(target if convert_ok else None, result)
-            if len(args) > 3:
-                self.assertEqual(args[:-2], ("lottie_convert.py", "--frame", "0", "-if", "lottie", "-of", "png"))
         return suffix, edits, leftovers, status.delete.await_count
 
     @staticmethod
@@ -1262,6 +1352,15 @@ class TestMediaToImage(unittest.TestCase):
     @staticmethod
     def _sticker(file_name="s.webp", animated=False, video=False):
         return SimpleNamespace(file_name=file_name, is_animated=animated, is_video=video)
+
+    def test_media_over_10_mb_is_not_downloaded(self):
+        big = self._replied(video=SimpleNamespace(file_size=self.convert.MAX_MEDIA_BYTES + 1))
+        suffix, edits, leftovers, _ = self._run(big)
+        self.assertIsNone(suffix)
+        self.assertEqual(edits, [self.convert.TOO_BIG_TEXT])
+        self.assertEqual(leftovers, [])
+        self.assertFalse(self.convert.media_too_big(SimpleNamespace(file_size=self.convert.MAX_MEDIA_BYTES)))
+        self.assertFalse(self.convert.media_too_big(object()))
 
     def test_branches(self):
         photo = self._replied(photo=object())
@@ -1290,12 +1389,17 @@ class TestMediaToImage(unittest.TestCase):
 
 class TestNewAniListFeatures(unittest.TestCase):
     def setUp(self):
-        from anibot.plugins import anilist, anilist_common
+        from anibot.plugins import (
+            anilist,
+            anilist_common,
+            anilist_user,
+        )
         from anibot.utils import data_parser
 
         self.dp = data_parser
         self.anilist = anilist
         self.anilist_common = anilist_common
+        self.anilist_user = anilist_user
 
     @staticmethod
     def _query(payload):
@@ -1343,7 +1447,7 @@ class TestNewAniListFeatures(unittest.TestCase):
                 )
                 _reset_sfw_cache()
                 with mock.patch.object(self.anilist_common.SFW_GROUPS, "find_one", lookup):
-                    await self.anilist._refresh_media_message(
+                    await self.anilist_common._refresh_media_message(
                         cq, media_type, result, query, 1 if query else None, 7
                     )
                 if chat_id is None:
@@ -1488,8 +1592,8 @@ class TestNewAniListFeatures(unittest.TestCase):
             result = _drive(self.dp.set_media_score(9, "ANIME", 8.5, 1))
         self.assertEqual(query.await_args.args[1], {"id": 9, "scoreRaw": 85})
         self.assertEqual(result["score"], 8.5)
-        self.assertEqual(self.anilist._format_score_result(result), "Scored **T** `8.5/10`.")
-        self.assertIn("Cleared", self.anilist._format_score_result(dict(result, score=0)))
+        self.assertEqual(self.anilist_user._format_score_result(result), "Scored **T** `8.5/10`.")
+        self.assertIn("Cleared", self.anilist_user._format_score_result(dict(result, score=0)))
 
     def test_progress_capped_at_aired_episodes_when_total_unknown(self):
         media = {"data": {"Media": {"id": 9, "type": "ANIME", "title": {"romaji": "T"}, "episodes": None,
@@ -1502,7 +1606,7 @@ class TestNewAniListFeatures(unittest.TestCase):
         self.assertEqual(self.dp.progress_limit(dict(info, aired=None)), None)
         self.assertEqual(self.dp.progress_limit(dict(info, total=12)), 12)
         self.assertIsNone(self.dp._aired_episodes({"nextAiringEpisode": {"episode": 1}}, "ANIME", None))
-        self.assertIn("`3 / ?` (7 aired)", self.anilist._format_progress_text(info))
+        self.assertIn("`3 / ?` (7 aired)", self.anilist_user._format_progress_text(info))
 
         saved = {"data": {"SaveMediaListEntry": {"progress": 7, "status": "CURRENT"}}}
         with _patch_dp("get_media_progress", mock.AsyncMock(return_value=dict(info))), \
@@ -1516,7 +1620,7 @@ class TestNewAniListFeatures(unittest.TestCase):
             self.assertIsNone(_drive(self.dp.get_media_progress(2, "MANGA", 1))["aired"])
 
     def test_progress_panel_rebuilds_from_its_own_text(self):
-        view = self.anilist._pending_progress_view
+        view = self.anilist_user._pending_progress_view
         text, limit = view("Frieren\nEpisodes: 3 / ? (7 aired)\nStatus: CURRENT", 5)
         self.assertEqual(limit, 7)
         self.assertEqual(text, "**Frieren**\n**Episodes:** `5 / ?` (7 aired)\n**Status:** `CURRENT`")
@@ -1527,7 +1631,7 @@ class TestNewAniListFeatures(unittest.TestCase):
         self.assertIsNone(view("Closed.", 1))
 
     def test_parse_score(self):
-        parse = self.anilist._parse_score
+        parse = self.anilist_user._parse_score
         self.assertEqual([parse(v) for v in ("0", "7", "8.5", "10")], [0, 7, 8.5, 10])
         self.assertEqual([parse(v) for v in ("-1", "10.5", "8.25", "x")], [None] * 4)
 
@@ -1540,7 +1644,7 @@ class TestNewAniListFeatures(unittest.TestCase):
         self.assertFalse(any(d.startswith("scoremenu_") for d in unlisted))
 
     def test_score_keypad_fits_callback_limit(self):
-        keypad = self.anilist._score_keypad("MANGA", 123456789, CHANNEL_ID)
+        keypad = self.anilist_user._score_keypad("MANGA", 123456789, CHANNEL_ID)
         data = _all_callback_data(keypad)
         self.assertEqual(len(data), 12)
         self.assertTrue(all(len(d.encode()) <= MAX_CALLBACK_BYTES for d in data))
@@ -1622,7 +1726,7 @@ class TestTraceMoeFrames(unittest.TestCase):
             {"result": []},                            # frame 3: no match
         ])
         with mock.patch.object(tm, "get_session", mock.AsyncMock()), \
-                mock.patch.object(tm.tracemoepy, "AsyncTrace", return_value=tracer):
+                mock.patch.object(tm, "AsyncTrace", return_value=tracer):
             self.assertEqual(_drive(tm._search_frames(["f1", "f2", "f3"])), [[{"a": 1}]])
 
     def test_frame_timestamps_scale_with_duration(self):
@@ -1638,18 +1742,31 @@ class TestTraceMoeFrames(unittest.TestCase):
         self.assertEqual(len(frame_timestamps(5.01)), 6)
 
 
+class TestIsIntText(unittest.TestCase):
+    def test_only_what_int_accepts(self):
+        from anibot.utils.helper import is_int_text
+
+        for text in ("0", "154587"):
+            self.assertTrue(is_int_text(text))
+        for text in ("", "-5", "²", "1²", "１２", "--5", "5-", "1.0", " 5"):
+            self.assertFalse(is_int_text(text), text)
+        self.assertTrue(is_int_text("-5", signed=True))
+        for text in ("--5", "-", "-²"):
+            self.assertFalse(is_int_text(text, signed=True), text)
+
+
 class TestInlineThrottle(unittest.TestCase):
     def test_soft_limit_without_ban(self):
         from anibot.utils import helper
 
         user_id = 987654321
         helper.INLINE_RATE_LIMITS.pop(user_id, None)
-        with mock.patch.object(helper, "monotonic", return_value=1000.0):
+        with _patch_helper("monotonic", mock.MagicMock(return_value=1000.0)):
             results = [helper.is_inline_throttled(user_id) for _ in range(helper._INLINE_MAX_QUERIES + 5)]
         self.assertEqual(results.count(False), helper._INLINE_MAX_QUERIES)
         self.assertTrue(all(results[helper._INLINE_MAX_QUERIES:]))
         self.assertNotIn(user_id, helper.USER_RATE_LIMITS)
-        with mock.patch.object(helper, "monotonic", return_value=1000.0 + helper._INLINE_WINDOW_SECONDS + 1):
+        with _patch_helper("monotonic", mock.MagicMock(return_value=1000.0 + helper._INLINE_WINDOW_SECONDS + 1)):
             self.assertFalse(helper.is_inline_throttled(user_id))
 
     def test_owner_never_throttled(self):
@@ -1801,7 +1918,7 @@ class TestResourceUse(unittest.TestCase):
 
     @async_test
     async def test_group_upgrade_moves_settings_to_the_new_id(self):
-        from anibot.plugins import bot
+        from anibot.plugins import bot_groups as bot
 
         old_id, new_id = -5429064460, -1005429064460
 
@@ -1882,7 +1999,7 @@ class TestResourceUse(unittest.TestCase):
 
     @async_test
     async def test_crunchyroll_toggle_lives_under_headlines(self):
-        from anibot.plugins import anilist
+        from anibot.plugins import anilist_extras as anilist
 
         chat_id = -100778
 
@@ -1961,7 +2078,7 @@ class TestResourceUse(unittest.TestCase):
 
     @async_test
     async def test_sfw_check_is_cached_and_settings_toggle_applies_at_once(self):
-        from anibot.plugins import anilist
+        from anibot.plugins import anilist_extras as anilist
         from anibot.utils import helper
 
         chat_id = -100777
@@ -1982,7 +2099,7 @@ class TestResourceUse(unittest.TestCase):
                              find_one_and_delete=mock.AsyncMock(side_effect=find_one_and_delete))
         cq = SimpleNamespace(data=f"settogl_sfw_{chat_id}", answer=mock.AsyncMock())
         toggles = dict(anilist._SETTINGS_TOGGLE_COLLECTIONS, sfw=(sfw, "_id"))
-        with mock.patch.object(helper, "SFW_GROUPS", sfw), \
+        with _patch_helper("SFW_GROUPS", sfw), \
                 _patch_anilist("_SETTINGS_TOGGLE_COLLECTIONS", toggles), \
                 _patch_anilist("_require_callback_admin", mock.AsyncMock(return_value=True)), \
                 _patch_anilist("_build_settings_keyboard", mock.AsyncMock()), \
@@ -2000,7 +2117,7 @@ class TestResourceUse(unittest.TestCase):
 
     @async_test
     async def test_spoiler_nsfw_is_on_by_default_and_toggles_off(self):
-        from anibot.plugins import anilist
+        from anibot.plugins import anilist_extras as anilist
         from anibot.utils import helper
 
         chat_id = -100778
@@ -2021,7 +2138,7 @@ class TestResourceUse(unittest.TestCase):
                               find_one_and_delete=mock.AsyncMock(side_effect=find_one_and_delete))
         cq = SimpleNamespace(data=f"settogl_spoil_{chat_id}", answer=mock.AsyncMock())
         message = SimpleNamespace(chat=SimpleNamespace(id=chat_id))
-        with mock.patch.object(helper, "NSFW_UNSPOILED_GROUPS", coll), \
+        with _patch_helper("NSFW_UNSPOILED_GROUPS", coll), \
                 mock.patch.object(anilist, "NSFW_UNSPOILED_GROUPS", coll), \
                 _patch_anilist("is_sfw_chat", mock.AsyncMock(return_value=False)), \
                 _patch_anilist("_require_callback_admin", mock.AsyncMock(return_value=True)), \
@@ -2082,7 +2199,7 @@ class TestResourceUse(unittest.TestCase):
 
     def test_resetcache_clears_reference_and_guard_caches(self):
         from anibot import webapp
-        from anibot.plugins import bot
+        from anibot.plugins import bot_maintenance
         from anibot.utils import data_parser as dp
         from anibot.utils import helper
 
@@ -2092,7 +2209,7 @@ class TestResourceUse(unittest.TestCase):
         helper._KNOWN_GROUPS[-1] = True
         helper.remember_sfw_state(-1, True)
         message = SimpleNamespace(reply_text=mock.AsyncMock())
-        _drive(bot.reset_cache_cmd.__wrapped__(None, message))
+        _drive(bot_maintenance.reset_cache_cmd.__wrapped__(None, message))
         self.assertEqual(dp._SCHEDULE_CACHE, {})
         self.assertEqual(dp._TAG_CACHE["sfw"], [])
         self.assertIsNone(webapp._taxonomy_cache["data"])
@@ -2117,9 +2234,9 @@ class TestResourceUse(unittest.TestCase):
         handler = mock.AsyncMock()
         handler.__name__ = "pong_"
         wrapped = helper.control_user(handler)
-        with mock.patch.object(helper, "GROUPS", groups), \
-                mock.patch.object(helper, "is_user_ignored", mock.AsyncMock(return_value=False)), \
-                mock.patch.object(helper, "is_cmd_disabled", mock.AsyncMock(return_value=False)):
+        with _patch_helper("GROUPS", groups), \
+                _patch_helper("is_user_ignored", mock.AsyncMock(return_value=False)), \
+                _patch_helper("is_cmd_disabled", mock.AsyncMock(return_value=False)):
             await wrapped(None, message)
             await wrapped(None, message)
         groups.find_one.assert_awaited_once()
@@ -2158,7 +2275,7 @@ class TestHandlerShortcuts(unittest.TestCase):
         async def sample_cmd(client, message):
             return None
 
-        with mock.patch.object(self.helper, "control_user", wraps=self.helper.control_user) as guard:
+        with _patch_helper("control_user", mock.MagicMock(wraps=self.helper.control_user)) as guard:
             guarded = self.helper.on_command("sample", only=self.helper.OWNER_ONLY)(sample_cmd)
         guard.assert_called_once_with(sample_cmd)
         self.assertEqual([kind for kind, _, _ in self.registered], ["on_message", "on_edited_message"])
@@ -2175,13 +2292,13 @@ class TestHandlerShortcuts(unittest.TestCase):
         self.assertEqual([kind for kind, _, _ in self.registered], ["on_message"])
 
     def test_command_filter_adds_bot_mention_variants(self):
-        with mock.patch.object(self.helper, "BOT_NAME", "@HanabiBot"), \
+        with _patch_helper("BOT_NAME", "@HanabiBot"), \
                 mock.patch.object(self.helper.filters, "command", mock.Mock()) as command:
             self.helper.command_filter("flex", "user")
         command.assert_called_once_with(
             ["flex", "flex@HanabiBot", "user", "user@HanabiBot"], prefixes=self.helper.TRIGGERS
         )
-        with mock.patch.object(self.helper, "BOT_NAME", ""), \
+        with _patch_helper("BOT_NAME", ""), \
                 mock.patch.object(self.helper.filters, "command", mock.Mock()) as command:
             self.helper.command_filter("flex")
         command.assert_called_once_with(["flex"], prefixes=self.helper.TRIGGERS)
@@ -2190,7 +2307,7 @@ class TestHandlerShortcuts(unittest.TestCase):
         async def sample_btn(client, cq):
             return None
 
-        with mock.patch.object(self.helper, "check_user", wraps=self.helper.check_user) as guard, \
+        with _patch_helper("check_user", mock.MagicMock(wraps=self.helper.check_user)) as guard, \
                 mock.patch.object(self.helper.filters, "regex", mock.Mock()) as regex:
             guarded = self.helper.on_button(r"^sample_(.*)")(sample_btn)
         guard.assert_called_once_with(sample_btn)
@@ -2211,8 +2328,8 @@ class TestHandlerShortcuts(unittest.TestCase):
         check = mock.AsyncMock(return_value=disabled)
         helper._KNOWN_GROUPS[message.chat.id] = True
         self.addCleanup(helper._KNOWN_GROUPS.pop, message.chat.id, None)
-        with mock.patch.object(helper, "is_user_ignored", mock.AsyncMock(return_value=False)), \
-                mock.patch.object(helper, "is_cmd_disabled", check):
+        with _patch_helper("is_user_ignored", mock.AsyncMock(return_value=False)), \
+                _patch_helper("is_cmd_disabled", check):
             _drive(helper.control_user(handler)(None, message))
         return handler, check
 
@@ -2237,8 +2354,8 @@ class TestHandlerShortcuts(unittest.TestCase):
         handler = mock.AsyncMock()
         handler.__name__ = "connect_"
         check = mock.AsyncMock(return_value=True)
-        with mock.patch.object(self.helper, "is_user_ignored", mock.AsyncMock(return_value=False)), \
-                mock.patch.object(self.helper, "is_cmd_disabled", check):
+        with _patch_helper("is_user_ignored", mock.AsyncMock(return_value=False)), \
+                _patch_helper("is_cmd_disabled", check):
             _drive(self.helper.control_user(handler)(None, message))
         check.assert_awaited_once_with(-100778, "connect")
         handler.assert_not_awaited()
@@ -2257,8 +2374,8 @@ class TestHandlerShortcuts(unittest.TestCase):
         handler = mock.AsyncMock()
         handler.__name__ = "anime_cmd"
         check = mock.AsyncMock(return_value=True)
-        with mock.patch.object(self.helper, "is_user_ignored", mock.AsyncMock(return_value=False)), \
-                mock.patch.object(self.helper, "is_cmd_disabled", check):
+        with _patch_helper("is_user_ignored", mock.AsyncMock(return_value=False)), \
+                _patch_helper("is_cmd_disabled", check):
             _drive(self.helper.control_user(handler)(None, message))
         check.assert_awaited_once_with(-100779, "anime")
         handler.assert_not_awaited()
@@ -2268,7 +2385,7 @@ class TestHandlerShortcuts(unittest.TestCase):
 
     def test_flex_and_user_branch_on_the_matched_command(self):
         # `/userHanabiBot` passes the "user" disable check, so it must not run the /flex branch.
-        from anibot.plugins import anilist
+        from anibot.plugins import anilist_user as anilist
 
         message = SimpleNamespace(
             text="/userHanabiBot", caption=None, command=["user"], reply_text=mock.AsyncMock()
@@ -2620,6 +2737,41 @@ class TestDataParserAsync(unittest.TestCase):
                 self.assertEqual(await self.dp.check_if_adult(101), expected)
 
     @async_test
+    async def test_update_anilist_reports_failed_mutations(self):
+        for req, payload, expected in (
+            ("lsas", {"id": 1}, "ok"),
+            ("lsas", None, "failed"),
+            ("lsus", [{"id": 1}], "ok"),
+            ("lsus", [], "failed"),
+            ("dlt", {"deleted": True}, "ok"),
+            ("dlt", {"deleted": False}, "failed"),
+            ("dlt", None, "failed"),
+        ):
+            field = {"lsas": "SaveMediaListEntry", "lsus": "UpdateMediaListEntries"}.get(
+                req, "DeleteMediaListEntry"
+            )
+            response = {"data": {field: payload}}
+            with _patch_dp("_query_anilist", mock.AsyncMock(return_value=response)):
+                result = await self.dp.update_anilist(5, req, 9, eid=7, status="CURRENT")
+            self.assertEqual(result, expected, (req, payload))
+
+    @async_test
+    async def test_check_if_adult_fail_closed(self):
+        for response, expected in (
+            ({"data": None, "errors": [{"message": "x"}]}, "True"),
+            ({}, "True"),
+            ({"data": {"Media": None}}, "True"),
+            ({"data": {"Media": {}}}, "True"),
+            ({"data": {"Media": {"isAdult": None}}}, "True"),
+            ({"data": {"Media": {"isAdult": False}}}, "False"),
+            ({"data": {"Media": {"isAdult": True}}}, "True"),
+        ):
+            with _patch_dp("_query_anilist", mock.AsyncMock(return_value=response)):
+                self.assertEqual(
+                    await self.dp.check_if_adult(101, fail_closed=True), expected
+                )
+
+    @async_test
     async def test_get_scheduled_empty_and_error(self):
         self.dp._SCHEDULE_CACHE.clear()
         down = {"errors": [{"message": "AniList API is temporarily unreachable."}]}
@@ -2923,7 +3075,7 @@ class TestFavouritesCoverage(unittest.TestCase):
 
     @async_test
     async def test_staff_lookup_falls_back_to_public_when_token_fails(self):
-        from anibot.plugins import anilist
+        from anibot.plugins import anilist_extras as anilist
 
         public = {"id": 1, "is_fav": False}
         with (
@@ -2953,7 +3105,7 @@ class TestFavouritesCoverage(unittest.TestCase):
     async def test_favourite_toggle_is_not_replayed_when_redraw_hits_floodwait(self):
         from pyrogram.errors import FloodWait
 
-        from anibot.plugins import anilist
+        from anibot.plugins import anilist_user as anilist
 
         cq = SimpleNamespace(
             data=f"fav_STAFF_5_abcdef_1_{CHANNEL_ID}", answer=mock.AsyncMock(),
@@ -2973,10 +3125,10 @@ class TestFavouritesCoverage(unittest.TestCase):
         self.assertEqual(view.await_count, 2)
 
     def test_staff_and_favourites_buttons_fit_callback_limit(self):
-        from anibot.plugins import anilist
+        from anibot.plugins import anilist_extras, anilist_user
 
         page_info = {"hasNextPage": True, "lastPage": 12}
-        markup = anilist._staff_buttons(
+        markup = anilist_extras._staff_buttons(
             "abcdef", "info", 3, page_info, "https://anilist.co/staff/1", CHANNEL_ID, fav=(9999999, True)
         )
         # Tabs, then Favs/More Info, then the page row at the bottom.
@@ -2986,12 +3138,12 @@ class TestFavouritesCoverage(unittest.TestCase):
         self.assertEqual([b.text for b in markup.inline_keyboard[-1]], ["«", "Prev", "Next", "»"])
         # /staff fetches at most 5 pages, so » stops there; page 5 has no Next.
         self.assertEqual(markup.inline_keyboard[-1][-1].callback_data, f"stf_info_abcdef_5_{CHANNEL_ID}")
-        last = anilist._staff_buttons("abcdef", "info", 5, page_info, None, CHANNEL_ID)
+        last = anilist_extras._staff_buttons("abcdef", "info", 5, page_info, None, CHANNEL_ID)
         self.assertEqual([b.text for b in last.inline_keyboard[-1]], ["«", "Prev"])
-        no_fav = anilist._staff_buttons("abcdef", "info", 1, {"hasNextPage": False}, None, CHANNEL_ID)
+        no_fav = anilist_extras._staff_buttons("abcdef", "info", 1, {"hasNextPage": False}, None, CHANNEL_ID)
         self.assertFalse(any("fav_" in (b.callback_data or "") for r in no_fav.inline_keyboard for b in r))
 
-        rows = anilist._fav_category_rows(99999999, "yes", CHANNEL_ID)
+        rows = anilist_user._fav_category_rows(99999999, "yes", CHANNEL_ID)
         keys = [b.callback_data.split("_")[1] for row in rows for b in row]
         self.assertEqual(keys, ["ANIME", "MANGA", "CHAR", "STAFF", "STUDIO"])
         for row in rows:
@@ -3111,15 +3263,17 @@ def _utcnow():
 
 class TestBotPlugin(unittest.TestCase):
     def setUp(self):
-        from anibot.plugins import bot
+        from anibot.plugins import bot, bot_groups, bot_maintenance
 
         self.bot = bot
+        self.bot_groups = bot_groups
+        self.bot_maintenance = bot_maintenance
         self.client = mock.AsyncMock()
         self.message = mock.MagicMock()
 
     def test_disable_registry_covers_newer_commands(self):
         for cmd in ("archive", "staff", "progress", "sauce", "studio", "reverse"):
-            self.assertIn(cmd, self.bot.CMD)
+            self.assertIn(cmd, self.bot_groups.CMD)
 
     @async_test
     async def test_connect_checks_owner_before_each_enrollment(self):
@@ -3129,7 +3283,7 @@ class TestBotPlugin(unittest.TestCase):
         user_id = 4242
         self.message.from_user.id = user_id
         self.message.reply_text = mock.AsyncMock()
-        handler = inspect.unwrap(self.bot.connect_)
+        handler = inspect.unwrap(self.bot_groups.connect_)
         for chat_type in (ChatType.PRIVATE, ChatType.SUPERGROUP):
             for status in (ChatMemberStatus.ADMINISTRATOR, None, ChatMemberStatus.OWNER):
                 with self.subTest(chat_type=chat_type, status=status):
@@ -3144,8 +3298,8 @@ class TestBotPlugin(unittest.TestCase):
                     )
                     collection = mock.AsyncMock()
                     with (
-                        mock.patch.object(self.bot, "OWNER", {user_id}),
-                        mock.patch.object(self.bot, "CONNECTED_CHANNELS", collection),
+                        mock.patch.object(self.bot_groups, "OWNER", {user_id}),
+                        mock.patch.object(self.bot_groups, "CONNECTED_CHANNELS", collection),
                     ):
                         await handler(self.client, self.message)
                     self.client.get_chat_member.assert_awaited_once_with(CHANNEL_ID, user_id)
@@ -3169,13 +3323,13 @@ class TestBotPlugin(unittest.TestCase):
         self.message.reply_text = mock.AsyncMock()
         self.message.chat = SimpleNamespace(id=user_id, type=ChatType.PRIVATE)
         self.message.text = f"/connect {CHANNEL_ID}"
-        handler = inspect.unwrap(self.bot.connect_)
+        handler = inspect.unwrap(self.bot_groups.connect_)
         collection = mock.AsyncMock()
         self.client.get_chat_member = mock.AsyncMock(
             return_value=SimpleNamespace(status=ChatMemberStatus.OWNER)
         )
         with (
-            mock.patch.object(self.bot, "CONNECTED_CHANNELS", collection),
+            mock.patch.object(self.bot_groups, "CONNECTED_CHANNELS", collection),
         ):
             await handler(self.client, self.message)
             # The whole link is replaced, whoever held it before.
@@ -3206,8 +3360,8 @@ class TestBotPlugin(unittest.TestCase):
         )
         self.client.get_chat = mock.AsyncMock(return_value=SimpleNamespace(title="Chan"))
         collection = mock.AsyncMock()
-        with mock.patch.object(self.bot, "CONNECTED_CHANNELS", collection):
-            await inspect.unwrap(self.bot.connect_)(self.client, msg)
+        with mock.patch.object(self.bot_groups, "CONNECTED_CHANNELS", collection):
+            await inspect.unwrap(self.bot_groups.connect_)(self.client, msg)
         stored = [c.args[0]["_id"] for c in collection.update_one.await_args_list]
         self.assertEqual(stored, [str(CHANNEL_ID), str(other)])
         self.assertEqual(collection.update_one.await_args.args[1]["$set"]["title"], "Chan")
@@ -3222,9 +3376,9 @@ class TestBotPlugin(unittest.TestCase):
         for cmd in ("/connect", "/disconnect"):
             msg = self._connect_msg(cmd, 4242, ChatType.PRIVATE)
             collection = mock.AsyncMock()
-            with mock.patch.object(self.bot, "CONNECTED_CHANNELS", collection):
-                await inspect.unwrap(self.bot.connect_)(self.client, msg)
-            msg.reply_text.assert_awaited_once_with(self.bot.CONNECT_HELP_TEXT)
+            with mock.patch.object(self.bot_groups, "CONNECTED_CHANNELS", collection):
+                await inspect.unwrap(self.bot_groups.connect_)(self.client, msg)
+            msg.reply_text.assert_awaited_once_with(self.bot_groups.CONNECT_HELP_TEXT)
             self.assertEqual(collection.mock_calls, [])
 
     @async_test
@@ -3236,10 +3390,10 @@ class TestBotPlugin(unittest.TestCase):
         collection.find_one.return_value = {"_id": str(CHANNEL_ID), "usr": 4242}
         self.client.get_chat_member = mock.AsyncMock()
         with (
-            mock.patch.object(self.bot, "OWNER", set()),
-            mock.patch.object(self.bot, "CONNECTED_CHANNELS", collection),
+            mock.patch.object(self.bot_groups, "OWNER", set()),
+            mock.patch.object(self.bot_groups, "CONNECTED_CHANNELS", collection),
         ):
-            await inspect.unwrap(self.bot.connect_)(self.client, msg)
+            await inspect.unwrap(self.bot_groups.connect_)(self.client, msg)
         # Whoever made the link may remove it without a Telegram ownership check.
         self.client.get_chat_member.assert_not_awaited()
         collection.delete_one.assert_awaited_once_with({"_id": str(CHANNEL_ID), "usr": 4242})
@@ -3255,10 +3409,10 @@ class TestBotPlugin(unittest.TestCase):
             return_value=SimpleNamespace(status=ChatMemberStatus.MEMBER)
         )
         with (
-            mock.patch.object(self.bot, "OWNER", set()),
-            mock.patch.object(self.bot, "CONNECTED_CHANNELS", collection),
+            mock.patch.object(self.bot_groups, "OWNER", set()),
+            mock.patch.object(self.bot_groups, "CONNECTED_CHANNELS", collection),
         ):
-            await inspect.unwrap(self.bot.connect_)(self.client, msg)
+            await inspect.unwrap(self.bot_groups.connect_)(self.client, msg)
         collection.delete_one.assert_not_awaited()
         self.assertIn("someone else", msg.reply_text.await_args.args[0])
 
@@ -3275,10 +3429,10 @@ class TestBotPlugin(unittest.TestCase):
                     return_value=SimpleNamespace(status=status)
                 )
                 with (
-                    mock.patch.object(self.bot, "OWNER", owners),
-                    mock.patch.object(self.bot, "CONNECTED_CHANNELS", collection),
+                    mock.patch.object(self.bot_groups, "OWNER", owners),
+                    mock.patch.object(self.bot_groups, "CONNECTED_CHANNELS", collection),
                 ):
-                    await inspect.unwrap(self.bot.connect_)(self.client, msg)
+                    await inspect.unwrap(self.bot_groups.connect_)(self.client, msg)
                 collection.delete_one.assert_awaited_once_with({"_id": str(CHANNEL_ID), "usr": 999})
 
     @async_test
@@ -3291,8 +3445,8 @@ class TestBotPlugin(unittest.TestCase):
             return_value=SimpleNamespace(status=ChatMemberStatus.OWNER)
         )
         collection = mock.AsyncMock()
-        with mock.patch.object(self.bot, "CONNECTED_CHANNELS", collection):
-            await inspect.unwrap(self.bot.connect_)(self.client, msg)
+        with mock.patch.object(self.bot_groups, "CONNECTED_CHANNELS", collection):
+            await inspect.unwrap(self.bot_groups.connect_)(self.client, msg)
         self.assertEqual(collection.update_one.await_count, 10)
         self.assertIn("first 10 IDs", msg.reply_text.await_args.args[0])
 
@@ -3304,10 +3458,10 @@ class TestBotPlugin(unittest.TestCase):
         collection = mock.AsyncMock()
         collection.find_one.return_value = {"_id": "-123456789", "usr": 4242}
         with (
-            mock.patch.object(self.bot, "OWNER", set()),
-            mock.patch.object(self.bot, "CONNECTED_CHANNELS", collection),
+            mock.patch.object(self.bot_groups, "OWNER", set()),
+            mock.patch.object(self.bot_groups, "CONNECTED_CHANNELS", collection),
         ):
-            await inspect.unwrap(self.bot.connect_)(self.client, msg)
+            await inspect.unwrap(self.bot_groups.connect_)(self.client, msg)
         collection.delete_one.assert_awaited_once_with({"_id": "-123456789", "usr": 4242})
 
     @async_test
@@ -3329,8 +3483,8 @@ class TestBotPlugin(unittest.TestCase):
 
         collection = mock.MagicMock()
         collection.find.return_value = _Cursor()
-        with mock.patch.object(self.bot, "CONNECTED_CHANNELS", collection):
-            await inspect.unwrap(self.bot.connected_cmd)(self.client, msg)
+        with mock.patch.object(self.bot_groups, "CONNECTED_CHANNELS", collection):
+            await inspect.unwrap(self.bot_groups.connected_cmd)(self.client, msg)
         texts = [c.args[0] for c in msg.reply_text.await_args_list]
         self.assertGreater(len(texts), 1)
         self.assertTrue(all(len(t) < 4096 for t in texts))
@@ -3347,8 +3501,8 @@ class TestBotPlugin(unittest.TestCase):
             return_value=SimpleNamespace(status=ChatMemberStatus.OWNER)
         )
         collection = mock.AsyncMock()
-        with mock.patch.object(self.bot, "CONNECTED_CHANNELS", collection):
-            await inspect.unwrap(self.bot.connect_)(self.client, msg)
+        with mock.patch.object(self.bot_groups, "CONNECTED_CHANNELS", collection):
+            await inspect.unwrap(self.bot_groups.connect_)(self.client, msg)
         collection.update_one.assert_awaited_once()
         self.assertEqual(collection.update_one.await_args.args[0], {"_id": str(CHANNEL_ID)})
         texts = [c.args[0] for c in msg.reply_text.await_args_list]
@@ -3374,8 +3528,8 @@ class TestBotPlugin(unittest.TestCase):
 
         collection = mock.MagicMock()
         collection.find.return_value = _Cursor()
-        with mock.patch.object(self.bot, "CONNECTED_CHANNELS", collection):
-            await inspect.unwrap(self.bot.connected_cmd)(self.client, msg)
+        with mock.patch.object(self.bot_groups, "CONNECTED_CHANNELS", collection):
+            await inspect.unwrap(self.bot_groups.connected_cmd)(self.client, msg)
         collection.find.assert_called_once_with({"usr": 4242})
         text = msg.reply_text.await_args.args[0]
         self.assertIn("&lt;b&gt;x&lt;/b&gt;", text)
@@ -3394,11 +3548,11 @@ class TestBotPlugin(unittest.TestCase):
             answer=mock.AsyncMock(),
         )
         with (
-            mock.patch.object(helper, "CONNECTED_CHANNELS", mock.AsyncMock()) as collection,
-            mock.patch.object(helper, "OWNER", set()),
-            mock.patch.object(helper, "is_user_ignored", mock.AsyncMock(return_value=False)),
-            mock.patch.object(helper, "_record_spam_and_check_ban", mock.AsyncMock()),
-            mock.patch.object(helper, "_run_callback", mock.AsyncMock()) as run_callback,
+            _patch_helper("CONNECTED_CHANNELS", mock.AsyncMock()) as collection,
+            _patch_helper("OWNER", set()),
+            _patch_helper("is_user_ignored", mock.AsyncMock(return_value=False)),
+            _patch_helper("_record_spam_and_check_ban", mock.AsyncMock()),
+            _patch_helper("_run_callback", mock.AsyncMock()) as run_callback,
         ):
             guarded = helper.check_user(mock.AsyncMock())
             for verified in (False, True):
@@ -3440,9 +3594,9 @@ class TestBotPlugin(unittest.TestCase):
 
         with contextlib.ExitStack() as stack:
             for name in names:
-                stack.enter_context(mock.patch.object(self.bot, name, mock.AsyncMock()))
-            self.bot.GROUPS.delete_one = mock.AsyncMock(side_effect=registry_delete)
-            await self.bot._purge_group(-100)
+                stack.enter_context(mock.patch.object(self.bot_maintenance, name, mock.AsyncMock()))
+            self.bot_maintenance.GROUPS.delete_one = mock.AsyncMock(side_effect=registry_delete)
+            await self.bot_maintenance._purge_group(-100)
         self.assertEqual(seen_mid_purge, [True])  # old filter still cached until the purge ends
         self.assertNotIn(-100, helper._KNOWN_GROUPS)
         self.assertNotIn(-100, helper._SFW_TTL_CACHE)
@@ -3457,7 +3611,7 @@ class TestBotPlugin(unittest.TestCase):
             helper.remember_sfw_state(-101, True)  # an admin turns the filter on mid-read
 
         sfw = mock.MagicMock(find_one=mock.AsyncMock(side_effect=slow_find_one))
-        with mock.patch.object(helper, "SFW_GROUPS", sfw):
+        with _patch_helper("SFW_GROUPS", sfw):
             self.assertFalse(await helper.is_sfw_chat(-101))
             self.assertTrue(await helper.is_sfw_chat(-101))
         helper.invalidate_sfw_cache(-101)
@@ -3467,13 +3621,13 @@ class TestBotPlugin(unittest.TestCase):
         from pyrogram.errors import FloodWait, PeerIdInvalid
 
         errors = (PeerIdInvalid,)
-        with mock.patch.object(self.bot.asyncio, "sleep", mock.AsyncMock()) as sleep:
-            self.assertTrue(await self.bot._is_gone(mock.AsyncMock(side_effect=PeerIdInvalid()), 1, errors))
-            self.assertFalse(await self.bot._is_gone(mock.AsyncMock(), 1, errors))
+        with mock.patch.object(self.bot_maintenance.asyncio, "sleep", mock.AsyncMock()) as sleep:
+            self.assertTrue(await self.bot_maintenance._is_gone(mock.AsyncMock(side_effect=PeerIdInvalid()), 1, errors))
+            self.assertFalse(await self.bot_maintenance._is_gone(mock.AsyncMock(), 1, errors))
             fetch = mock.AsyncMock(side_effect=[FloodWait(value=3), PeerIdInvalid()])
-            self.assertTrue(await self.bot._is_gone(fetch, 1, errors))
+            self.assertTrue(await self.bot_maintenance._is_gone(fetch, 1, errors))
             fetch = mock.AsyncMock(side_effect=FloodWait(value=3))
-            self.assertFalse(await self.bot._is_gone(fetch, 1, errors))
+            self.assertFalse(await self.bot_maintenance._is_gone(fetch, 1, errors))
         self.assertEqual(fetch.await_count, 2)
         sleep.assert_awaited_with(8)
 
@@ -3490,8 +3644,8 @@ class TestBotPlugin(unittest.TestCase):
                 groups = [] if group_title is None else [{"_id": -1001, "grp": group_title}]
                 status = mock.AsyncMock()
                 self.message.reply_text = mock.AsyncMock(return_value=status)
-                self.client.get_chat.side_effect = self.bot.PeerIdInvalid
-                self.client.get_users.side_effect = self.bot.PeerIdInvalid
+                self.client.get_chat.side_effect = self.bot_maintenance.PeerIdInvalid
+                self.client.get_users.side_effect = self.bot_maintenance.PeerIdInvalid
 
                 def collection(docs=()):
                     coll = mock.MagicMock()
@@ -3507,15 +3661,15 @@ class TestBotPlugin(unittest.TestCase):
                         "CRUNCHY_GROUPS", "TOPIC_GROUPS", "AUTH_USERS",
                     ):
                         docs = groups if name == "GROUPS" else auth_docs if name == "AUTH_USERS" else ()
-                        stack.enter_context(mock.patch.object(self.bot, name, collection(docs)))
-                    stack.enter_context(mock.patch.object(self.bot.asyncio, "sleep", mock.AsyncMock()))
+                        stack.enter_context(mock.patch.object(self.bot_maintenance, name, collection(docs)))
+                    stack.enter_context(mock.patch.object(self.bot_maintenance.asyncio, "sleep", mock.AsyncMock()))
 
                     async def read_attachment(document, expected=str(groups[0]) if groups else ""):
                         self.assertEqual(document.read().decode("utf-8"), expected)
 
                     status.reply_document.side_effect = read_attachment
-                    await self.bot.db_cleanup.__wrapped__(self.client, self.message)
-                    self.assertEqual(self.bot.AUTH_USERS.delete_one.await_args_list, [
+                    await self.bot_maintenance.db_cleanup.__wrapped__(self.client, self.message)
+                    self.assertEqual(self.bot_maintenance.AUTH_USERS.delete_one.await_args_list, [
                         mock.call({"_id": "pending"}), mock.call({"_id": "linked"}),
                     ])
 
@@ -3863,6 +4017,42 @@ class TestWebApp(unittest.TestCase):
         future = _signed_init_data(self.SIGNING_KEY, {"id": 42}, self.now + 3600)
         self.assertIsNone(verify(future, self.SIGNING_KEY, now=self.now))
         self.assertEqual(verify(future, self.SIGNING_KEY, now=self.now + 3500)["id"], 42)
+
+    def test_banned_user_is_refused_before_any_query(self):
+        query = mock.AsyncMock()
+        banned = mock.AsyncMock(return_value=True)
+        with mock.patch.object(self.wa.time, "time", return_value=self.now + 5):
+            result = _drive(self.wa.handle_api_call(
+                "search", self.init, {}, self.SIGNING_KEY, query, mock.AsyncMock(), None, banned
+            ))
+        self.assertEqual(result, (403, {"error": "Forbidden"}))
+        banned.assert_awaited_once_with(42)
+        query.assert_not_awaited()
+
+    def test_required_ids_and_non_finite_numbers_are_rejected(self):
+        query = mock.AsyncMock()
+        self.assertEqual(self.call("media", {}, query), (400, {"error": "Invalid id"}))
+        self.assertEqual(self.call("character", {}, query), (400, {"error": "Invalid id"}))
+        self.assertEqual(
+            self.call("save", {"status": "CURRENT"}, query, linked=True),
+            (400, {"error": "Invalid mediaId"}),
+        )
+        self.assertEqual(self.call("media", {"id": float("inf")}, query), (400, {"error": "Invalid id"}))
+        query.assert_not_awaited()
+
+    def test_anilist_outage_is_a_json_502(self):
+        import aiohttp
+
+        query = mock.AsyncMock(side_effect=aiohttp.ClientError())
+        self.assertEqual(
+            self.call("media", {"id": 1}, query),
+            (502, {"error": "AniList is temporarily unreachable."}),
+        )
+
+    def test_media_does_not_fall_back_on_other_errors(self):
+        query = mock.AsyncMock(return_value={"errors": [{"message": "Internal Server Error"}], "data": None})
+        self.assertEqual(self.call("media", {"id": 1}, query)[0], 502)
+        query.assert_awaited_once()
 
     def test_rejects_unsigned_unknown_and_malformed_calls(self):
         query = mock.AsyncMock()
@@ -4686,7 +4876,7 @@ class TestRichMessages(unittest.TestCase):
         self.assertNotIn(" tg-spoiler", unspoiled)
 
     def test_close_keeps_the_picker_when_restoring_the_cards_buttons_fails(self):
-        from anibot.plugins import anilist
+        from anibot.plugins import anilist_user as anilist
 
         cq = SimpleNamespace(message=SimpleNamespace(chat=SimpleNamespace(id=-100), id=7))
         rows = ["card rows"]
@@ -4705,7 +4895,7 @@ class TestRichMessages(unittest.TestCase):
 
     @staticmethod
     def test_close_never_deletes_a_rich_card_when_picker_state_is_gone():
-        from anibot.plugins import anilist
+        from anibot.plugins import anilist_user as anilist
 
         message = SimpleNamespace(delete=mock.AsyncMock(), chat=SimpleNamespace(id=-100), id=7)
         cq = SimpleNamespace(message=message)
@@ -4726,7 +4916,7 @@ class TestRichMessages(unittest.TestCase):
             self.assertTrue(_drive(tm._match_is_adult(21, None)))
             self.assertFalse(_drive(tm._match_is_adult(21, False)))
             self.assertFalse(_drive(tm._match_is_adult(None, None)))
-        lookup.assert_awaited_once_with(21)
+        lookup.assert_awaited_once_with(21, fail_closed=True)
 
     def test_airing_and_section_banners_remember_adult_media(self):
         from anibot.utils.data_parser import _core
@@ -4755,7 +4945,7 @@ class TestRichMessages(unittest.TestCase):
     def test_save_in_a_picker_refetches_once_and_keeps_the_cards_buttons(self):
         from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
-        from anibot.plugins import anilist
+        from anibot.plugins import anilist_user as anilist
 
         rows = self.rich.markup_to_raw_rows(
             InlineKeyboardMarkup([
@@ -4790,7 +4980,7 @@ class TestRichMessages(unittest.TestCase):
     def test_save_in_a_picker_honours_filter_nsfw(self):
         from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
-        from anibot.plugins import anilist
+        from anibot.plugins import anilist_user as anilist
 
         rows = self.rich.markup_to_raw_rows(
             InlineKeyboardMarkup([[InlineKeyboardButton("Add to Favs", callback_data="fav_MANGA_9_5")]])
@@ -4906,7 +5096,7 @@ class TestRichMessages(unittest.TestCase):
         self.assertEqual(media[0].media.media, "b")
 
     def test_archive_page_becomes_a_table(self):
-        from anibot.plugins import anilist
+        from anibot.plugins import anilist_extras as anilist
 
         text = (
             "**Archive: Spring 2020** (Page 1/5, Total: 50)\n"
@@ -5201,9 +5391,9 @@ class TestRichMessages(unittest.TestCase):
     def test_list_status_picker_opens_inside_a_rich_card_else_redraws(self):
         from pyrogram import raw
 
-        from anibot.plugins import anilist, anilist_common
+        from anibot.plugins import anilist_common, anilist_user
 
-        for helper_name in ("cache_get", "cache_set"):
+        for helper_name in ("cache_delete", "cache_get", "cache_set"):
             patcher = mock.patch.object(anilist_common, helper_name, mock.AsyncMock(return_value=None))
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -5215,9 +5405,9 @@ class TestRichMessages(unittest.TestCase):
         cq.message.rich_message = object()
         cq.message.chat.id, cq.message.id = -5, 77
         anilist_common._CARD_PICKERS.clear()
-        with mock.patch.object(anilist.rich, "swap_buttons", mock.AsyncMock(return_value=[own_row])) as swap, \
+        with mock.patch.object(anilist_user.rich, "swap_buttons", mock.AsyncMock(return_value=[own_row])) as swap, \
                 _patch_anilist("_fetch_media_result", mock.AsyncMock()) as fetch:
-            _drive(anilist.list_update_anilist_btn.__wrapped__(None, cq))
+            _drive(anilist_user.list_update_anilist_btn.__wrapped__(None, cq))
         fetch.assert_not_awaited()
         rows = swap.await_args.args[1].inline_keyboard
         self.assertEqual(rows[0][0].text, "Pick a list status")
@@ -5226,30 +5416,31 @@ class TestRichMessages(unittest.TestCase):
         self.assertEqual(rows[-1][0].callback_data, "progclose_123")
         self.assertEqual(anilist_common._CARD_PICKERS[(-5, 77)], {"rows": [own_row]})
         stored = anilist_common.cache_set.await_args.args[1]
-        self.assertEqual([row.write() for row in anilist.rich.rows_from_bytes(stored["rows"])], [own_row.write()])
+        self.assertEqual([row.write() for row in anilist_user.rich.rows_from_bytes(stored["rows"])], [own_row.write()])
 
         # Close puts the card's own button rows back.
         cq.data = "progclose_123"
-        with mock.patch.object(anilist.rich, "swap_buttons", mock.AsyncMock(return_value=[])) as swap:
-            _drive(anilist.progress_btn_cb.__wrapped__(None, cq))
+        with mock.patch.object(anilist_user.rich, "swap_buttons", mock.AsyncMock(return_value=[])) as swap:
+            _drive(anilist_user.progress_btn_cb.__wrapped__(None, cq))
         self.assertEqual(swap.await_args.kwargs["raw_rows"], [own_row])
         self.assertNotIn((-5, 77), anilist_common._CARD_PICKERS)
 
         cq.data = "lsadd_ANIME_101_123"
-        with mock.patch.object(anilist.rich, "swap_buttons", mock.AsyncMock(return_value=None)), \
+        with mock.patch.object(anilist_user.rich, "swap_buttons", mock.AsyncMock(return_value=None)), \
                 _patch_anilist("_fetch_media_result", mock.AsyncMock(return_value=("u", "c"))) as fetch, \
                 _patch_anilist("_resolve_auth_user", mock.AsyncMock(return_value=9)), \
                 _patch_anilist("_refresh_media_message", mock.AsyncMock()) as refresh:
-            _drive(anilist.list_update_anilist_btn.__wrapped__(None, cq))
+            _drive(anilist_user.list_update_anilist_btn.__wrapped__(None, cq))
         fetch.assert_awaited_once_with("ANIME", 101, None, None, 9, 123)
         self.assertTrue(refresh.await_args.kwargs["buttons"].inline_keyboard[0][0].callback_data.startswith("lsas_"))
 
     def test_progress_picker_steps_inside_the_card_without_fetching(self):
         from pyrogram import raw
 
-        from anibot.plugins import anilist, anilist_common
+        from anibot.plugins import anilist_common
+        from anibot.plugins import anilist_user as anilist
 
-        for helper_name in ("cache_get", "cache_set"):
+        for helper_name in ("cache_delete", "cache_get", "cache_set"):
             patcher = mock.patch.object(anilist_common, helper_name, mock.AsyncMock(return_value=None))
             patcher.start()
             self.addCleanup(patcher.stop)

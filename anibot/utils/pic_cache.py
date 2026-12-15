@@ -69,7 +69,7 @@ async def _cleanup_pic_refresh(paths, messages) -> None:
             except OSError:
                 pass
     msg_ids = [msg.id for msg in messages if msg is not None]
-    if msg_ids:
+    if msg_ids and user_client is not None:
         try:
             await user_client.delete_messages("me", msg_ids)
         except RPCError as exc:
@@ -79,6 +79,8 @@ async def _cleanup_pic_refresh(paths, messages) -> None:
 async def _refresh_pic_link(link: str, cur_ts: float) -> None:
     """Compare a poster with a cache-busted copy and ask @webpagebot to refresh it if they differ."""
     user_client = anibot.user_client
+    if user_client is None:
+        return
     me_msg = None
     orig_msg = None
     orig_path = None

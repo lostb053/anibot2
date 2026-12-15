@@ -8,6 +8,8 @@ __pycache__/
 anibot/downloads/
 .anibot-requirements.sha256
 
-# Coverage
+# Coverage and local tool caches
 .coverage
 coverage.xml
+.mypy_cache/
+.ruff_cache/

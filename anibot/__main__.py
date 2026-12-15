@@ -15,7 +15,7 @@ from .plugins.livechartme import start_livechart_scheduler, stop_livechart_sched
 from .utils.bot_config import get_stored_user_session
 from .utils.data_parser import get_taxonomy_response
 from .utils.db import _close_db, get_collection, init_db
-from .utils.helper import AUTH_USERS, consume_oauth_state, query_anilist_graphql
+from .utils.helper import AUTH_USERS, consume_oauth_state, is_user_ignored, query_anilist_graphql
 from .utils.pic_cache import start_helper_scheduler, stop_helper_scheduler
 from .webapp import register_routes as register_webapp_routes
 
@@ -109,6 +109,7 @@ async def _start_oauth_server() -> web.AppRunner:
         _is_linked,
         _MongoPrefs(),
         taxonomy_source=get_taxonomy_response,
+        is_banned=is_user_ignored,
     )
     runner = web.AppRunner(app)
     await runner.setup()
@@ -152,6 +153,41 @@ async def _start_user_client() -> Client | None:
     return None
 
 
+async def _log_failure(action, what: str) -> None:
+    """Await `action()`, logging (not raising) any error, so shutdown carries on."""
+    try:
+        await action()
+    except Exception:
+        logger.exception("Error while %s", what)
+
+
+async def _stop_client(client: Client, what: str) -> None:
+    """Stop a Telegram client; an already lost connection is not an error."""
+    try:
+        await client.stop()
+    except ConnectionError:
+        pass
+    except Exception:
+        logger.exception("Error while stopping %s", what)
+
+
+async def _shutdown(oauth_runner: web.AppRunner | None, user: Client | None, bot_started: bool) -> None:
+    """Stop everything `main` started, each step independent of the others failing."""
+    stop_livechart_scheduler()
+    stop_helper_scheduler()
+    if oauth_runner is not None:
+        await _log_failure(oauth_runner.cleanup, "stopping OAuth server")
+    if user is not None:
+        await _stop_client(user, "user client")
+    if bot_started:
+        await _stop_client(anibot, "bot client")
+    await _log_failure(close_session, "closing HTTP session")
+    try:
+        _close_db()
+    except Exception:
+        logger.exception("Error while closing MongoDB client")
+
+
 async def main() -> None:
     """Initialize database, web server, Telegram clients, schedulers, and idle loop."""
     bot_started = False
@@ -167,35 +203,7 @@ async def main() -> None:
         start_livechart_scheduler()
         await idle()
     finally:
-        stop_livechart_scheduler()
-        stop_helper_scheduler()
-        if oauth_runner is not None:
-            try:
-                await oauth_runner.cleanup()
-            except Exception:
-                logger.exception("Error while stopping OAuth server")
-        if user is not None:
-            try:
-                await user.stop()
-            except ConnectionError:
-                pass
-            except Exception:
-                logger.exception("Error while stopping user client")
-        if bot_started:
-            try:
-                await anibot.stop()
-            except ConnectionError:
-                pass
-            except Exception:
-                logger.exception("Error while stopping bot client")
-        try:
-            await close_session()
-        except Exception:
-            logger.exception("Error while closing HTTP session")
-        try:
-            _close_db()
-        except Exception:
-            logger.exception("Error while closing MongoDB client")
+        await _shutdown(oauth_runner, user, bot_started)
 
 
 if __name__ == "__main__":

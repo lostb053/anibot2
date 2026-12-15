@@ -45,10 +45,10 @@ class HanabiClient(Client):
         logger.info("Logged in as %s.", self._display_name())
         return result
 
-    async def stop(self, block: bool = True, *args, **kwargs):
-        """Log out and stop the Telegram client."""
+    async def stop(self, *args, **kwargs):
+        """Log out and stop the Telegram client (same arguments as Client.stop)."""
         account_name = self._display_name()
-        result = await super().stop(block, *args, **kwargs)
+        result = await super().stop(*args, **kwargs)
         logger.info("Logged out from %s.", account_name)
         return result
 

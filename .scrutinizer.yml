@@ -1,11 +1,11 @@
 # Scrutinizer: code rating and test coverage. https://scrutinizer-ci.com/docs/
 build:
   environment:
-    python: 3.13.5  # same minor version as the GitHub Actions test job
+    python: 3.15.3  # the Python the Docker image runs (python:3.15-slim)
   dependencies:
     override:
       - pip install -r requirements.txt
-      - "pip install --only-binary=:all: coverage==7.18.0"
+      - pip install coverage==7.18.0
   nodes:
     analysis:
       tests:

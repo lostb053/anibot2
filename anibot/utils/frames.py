@@ -81,16 +81,38 @@ async def _download_video(client: Client, status_msg: Message, replied: Message)
     return downloaded
 
 
-async def extract_frames(
-    client: Client, message: Message, status_msg: Message, replied: Message
-) -> list[str]:
-    """Extract frames for videos/GIFs (see `frame_timestamps`), or 1 image for static media."""
-    is_video_media = bool(
+def _is_video_media(replied: Message) -> bool:
+    """Videos, GIFs and video stickers are searched by several frames."""
+    return bool(
         replied.video
         or replied.animation
         or (replied.sticker and getattr(replied.sticker, "is_video", False))
     )
-    if not is_video_media:
+
+
+async def _frames_from_video(video_path: str) -> list[str]:
+    """Frame files taken at `frame_timestamps`; none are left behind if this raises."""
+    frames: list[str] = []
+    try:
+        timestamps = frame_timestamps(await probe_duration(video_path))
+        for ts in timestamps:
+            await _add_frame(frames, video_path, ts)
+        if not frames and timestamps != [0.0]:
+            # e.g. a one-frame clip: seeking to its midpoint skips the only frame.
+            await _add_frame(frames, video_path, 0.0)
+    except BaseException:
+        # The caller never gets these paths, so it can't clean them up.
+        for path in frames:
+            _remove_file(path)
+        raise
+    return frames
+
+
+async def extract_frames(
+    client: Client, message: Message, status_msg: Message, replied: Message
+) -> list[str]:
+    """Extract frames for videos/GIFs (see `frame_timestamps`), or 1 image for static media."""
+    if not _is_video_media(replied):
         single = await media_to_image(client, message, status_msg, replied)
         return [single] if single else []
 
@@ -98,19 +120,8 @@ async def extract_frames(
     if downloaded is None:
         return []
 
-    frames: list[str] = []
     try:
-        timestamps = frame_timestamps(await probe_duration(downloaded))
-        for ts in timestamps:
-            await _add_frame(frames, downloaded, ts)
-        if not frames and timestamps != [0.0]:
-            # e.g. a one-frame clip: seeking to its midpoint skips the only frame.
-            await _add_frame(frames, downloaded, 0.0)
-    except BaseException:
-        # The caller never gets these paths, so it can't clean them up.
-        for path in frames:
-            _remove_file(path)
-        raise
+        frames = await _frames_from_video(downloaded)
     finally:
         _remove_file(downloaded)
     if not frames:

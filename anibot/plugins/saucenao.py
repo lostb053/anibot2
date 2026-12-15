@@ -143,20 +143,22 @@ def _pick_sauce_frames(frame_paths: list[str]) -> list[str]:
     return [frame_paths[i] for i in picks]
 
 
-def _format_sauce_result(
-    payload: dict, index: int, key: str, user: int, frame: int = 0, total_frames: int = 1
-):
-    """Format a single SauceNAO result entry into (caption, thumbnail_url, markup)."""
+def _sauce_entry(payload: dict, index: int) -> tuple[list, dict, dict, dict]:
+    """(results, response header, match header, match data) for one SauceNAO match."""
     results = payload.get("results") or []
-    header = payload.get("header") or {}
     # Callers already keep index in range; the guard only satisfies static analysis.
     entry = results[index] if 0 <= index < len(results) else {}
-    res_header = entry.get("header") or {}
-    data = entry.get("data") or {}
-    similarity = _similarity(res_header)
-    index_name = res_header.get("index_name", "Unknown Source")
-    title, author = _sauce_title_and_author(data)
+    return results, payload.get("header") or {}, entry.get("header") or {}, entry.get("data") or {}
 
+
+def _quota_text(header: dict) -> str:
+    return f"{header.get('short_remaining', '?')}/30s, {header.get('long_remaining', '?')}/24h"
+
+
+def _sauce_caption_lines(res_header: dict, data: dict, frame: int, total_frames: int) -> list[str]:
+    """Frame label, low-confidence warning, title, author, similarity and source lines."""
+    similarity = _similarity(res_header)
+    title, author = _sauce_title_and_author(data)
     lines = []
     if total_frames > 1:
         ordinal = FRAME_ORDINALS[frame] if frame < len(FRAME_ORDINALS) else f"Frame {frame + 1}"
@@ -167,11 +169,17 @@ def _format_sauce_result(
     if author:
         lines.append(f"**Author:** `{author}`")
     lines.append(f"**Similarity:** `{similarity:.2f}%`")
-    lines.append(f"**Source:** `{index_name}`")
-    lines.append(
-        f"**Result:** `{index + 1}/{len(results)}` | "
-        f"Quota: `{header.get('short_remaining', '?')}/30s, {header.get('long_remaining', '?')}/24h`"
-    )
+    lines.append(f"**Source:** `{res_header.get('index_name', 'Unknown Source')}`")
+    return lines
+
+
+def _format_sauce_result(
+    payload: dict, index: int, key: str, user: int, frame: int = 0, total_frames: int = 1
+):
+    """Format a single SauceNAO result entry into (caption, thumbnail_url, markup)."""
+    results, header, res_header, data = _sauce_entry(payload, index)
+    lines = _sauce_caption_lines(res_header, data, frame, total_frames)
+    lines.append(f"**Result:** `{index + 1}/{len(results)}` | Quota: `{_quota_text(header)}`")
 
     buttons = _source_link_rows(data.get("ext_urls") or [])
     for row in (
@@ -182,9 +190,7 @@ def _format_sauce_result(
             buttons.append(row)
 
     thumb = res_header.get("thumbnail")
-    if not is_http_url(thumb):
-        thumb = None
-    return "\n".join(lines), thumb, InlineKeyboardMarkup(buttons)
+    return "\n".join(lines), thumb if is_http_url(thumb) else None, InlineKeyboardMarkup(buttons)
 
 
 def _sauce_rich_layouts(
@@ -201,45 +207,27 @@ def _sauce_rich_layouts(
     The second layout drops the thumbnail, for when Telegram can't fetch it. An explicit
     match's thumbnail is spoilered when `spoil_explicit`; the searched frame never is.
     """
-    results = payload.get("results") or []
-    header = payload.get("header") or {}
-    entry = results[index] if 0 <= index < len(results) else {}
-    res_header = entry.get("header") or {}
-    data = entry.get("data") or {}
+    results, header, res_header, data = _sauce_entry(payload, index)
     similarity = _similarity(res_header)
     title, author = _sauce_title_and_author(data)
 
-    rows = []
-    if author:
-        rows.append(("Author", rich.esc(author)))
+    rows = [("Author", rich.esc(author))] if author else []
     rows.append(("Similarity", rich.esc(f"{similarity:.2f}%")))
     rows.append(("Source", rich.esc(res_header.get("index_name", "Unknown Source"))))
+    low_confidence = similarity < MIN_SIMILARITY
+    frame_name = frame_label(frame, total_frames) if total_frames > 1 else "Searched image"
     text_blocks = rich.join(
         rich.heading(rich.esc(title), 3),
-        rich.blockquote("⚠️ <b>Low confidence match</b>, it may not be the source.")
-        if similarity < MIN_SIMILARITY
-        else None,
+        rich.blockquote("⚠️ <b>Low confidence match</b>, it may not be the source.") if low_confidence else None,
         rich.kv_table(rows),
-        rich.details(
-            rich.esc(frame_label(frame, total_frames) if total_frames > 1 else "Searched image"),
-            rich.image(f"tg://photo?id={FRAME_MEDIA_ID}"),
-        )
-        if has_frame
-        else None,
-        rich.footer(
-            rich.esc(
-                f"Match {index + 1} of {len(results)} · SauceNAO quota "
-                f"{header.get('short_remaining', '?')}/30s, {header.get('long_remaining', '?')}/24h"
-            )
-        ),
+        rich.details(rich.esc(frame_name), rich.image(f"tg://photo?id={FRAME_MEDIA_ID}")) if has_frame else None,
+        rich.footer(rich.esc(f"Match {index + 1} of {len(results)} · SauceNAO quota {_quota_text(header)}")),
     )
     thumb = res_header.get("thumbnail")
-    if is_http_url(thumb):
-        return [
-            rich.image(thumb, spoiler=spoil_explicit and _is_explicit(payload, index)) + text_blocks,
-            text_blocks,
-        ]
-    return [text_blocks]
+    if not is_http_url(thumb):
+        return [text_blocks]
+    spoiler = spoil_explicit and _is_explicit(payload, index)
+    return [rich.image(thumb, spoiler=spoiler) + text_blocks, text_blocks]
 
 
 async def _query_saucenao(file_path: str) -> dict | None:
@@ -301,6 +289,56 @@ def _sauce_error_text(last_payload: dict | None) -> str:
     return "No SauceNAO results found (or rate limit reached)."
 
 
+async def _search_replied_image(
+    client: Client, message: Message, status_msg: Message, replied: Message
+) -> tuple[list[dict], list[str | None], dict | None] | None:
+    """(payloads per matched frame, uploaded frame IDs, last payload), or None when no frame
+    could be taken (the status message then says why). Frame files are always removed."""
+    frame_paths: list[str] = []
+    try:
+        frame_paths = await extract_frames(client, message, status_msg, replied)
+        if not frame_paths:
+            return None
+        payloads, matched_paths, last_payload = await _search_sauce_frames(frame_paths)
+        frame_ids = await upload_frames(client, chat_id_of(message), matched_paths)
+    finally:
+        _remove_files(frame_paths)
+    return payloads, frame_ids, last_payload
+
+
+async def _cache_sauce_results(payloads: list[dict], frame_ids: list[str | None]) -> str:
+    """Store the matches (and any uploaded frames) under a new cache key for the buttons."""
+    cache_key = rand_key()
+    SAUCE_CACHE[cache_key] = payloads
+    await cache_set(f"sauce:{cache_key}", payloads)
+    if any(frame_ids):
+        SAUCE_FRAMES[cache_key] = frame_ids
+        await cache_set(f"sauce_frames:{cache_key}", frame_ids)
+    return cache_key
+
+
+async def _reply_sauce_plain(
+    message: Message, payload: dict, caption: str, thumb: str | None, markup: InlineKeyboardMarkup
+) -> None:
+    """Reply with the match thumbnail and caption, or the caption alone if Telegram can't fetch it."""
+    if thumb:
+        try:
+            await message.reply_photo(
+                thumb,
+                caption=caption,
+                reply_markup=markup,
+                has_spoiler=await nsfw_spoiler(message, _is_explicit(payload, 0)),
+            )
+            return
+        except URL_MEDIA_ERRORS:
+            pass
+    await message.reply_text(
+        caption,
+        reply_markup=markup,
+        link_preview_options=LinkPreviewOptions(is_disabled=True),
+    )
+
+
 @on_command("sauce")
 async def sauce_cmd(client: Client, message: Message):
     """Reverse search artwork or manga panels via SauceNAO."""
@@ -314,29 +352,15 @@ async def sauce_cmd(client: Client, message: Message):
         )
 
     status_msg = cast(Message, await message.reply_text("Searching SauceNAO..."))
-    frame_paths: list[str] = []
-    payloads: list[dict] = []
-    frame_ids: list[str | None] = []
-    last_payload: dict | None = None
-    try:
-        frame_paths = await extract_frames(client, message, status_msg, replied)
-        if not frame_paths:
-            return  # the status message now says what failed
-        payloads, matched_paths, last_payload = await _search_sauce_frames(frame_paths)
-        frame_ids = await upload_frames(client, chat_id_of(message), matched_paths)
-    finally:
-        _remove_files(frame_paths)
-
+    searched = await _search_replied_image(client, message, status_msg, replied)
+    if searched is None:
+        return  # the status message now says what failed
+    payloads, frame_ids, last_payload = searched
     if not payloads:
         return await status_msg.edit_text(_sauce_error_text(last_payload))
 
     user_id = extract_user_id(message)
-    cache_key = rand_key()
-    SAUCE_CACHE[cache_key] = payloads
-    await cache_set(f"sauce:{cache_key}", payloads)
-    if any(frame_ids):
-        SAUCE_FRAMES[cache_key] = frame_ids
-        await cache_set(f"sauce_frames:{cache_key}", frame_ids)
+    cache_key = await _cache_sauce_results(payloads, frame_ids)
 
     total_frames = len(payloads)
     caption, thumb, markup = _format_sauce_result(
@@ -347,23 +371,7 @@ async def sauce_cmd(client: Client, message: Message):
 
     if await _reply_sauce_rich(message, payloads[0], total_frames, frame_ids, markup):
         return
-
-    if thumb:
-        try:
-            await message.reply_photo(
-                thumb,
-                caption=caption,
-                reply_markup=markup,
-                has_spoiler=await nsfw_spoiler(message, _is_explicit(payloads[0], 0)),
-            )
-            return
-        except URL_MEDIA_ERRORS:
-            pass
-    await message.reply_text(
-        caption,
-        reply_markup=markup,
-        link_preview_options=LinkPreviewOptions(is_disabled=True),
-    )
+    await _reply_sauce_plain(message, payloads[0], caption, thumb, markup)
 
 
 async def _reply_sauce_rich(
@@ -418,58 +426,49 @@ async def _load_sauce_frames(cache_key: str) -> list | None:
     return cached if isinstance(cached, list) else None
 
 
-@on_button(r"^sauce_(.*)")
-async def sauce_cb(_client: Client, cq: CallbackQuery):
-    """Paginate through cached SauceNAO matches."""
-    parsed = _parse_sauce_callback(callback_text(cq))
-    if not parsed:
-        return await cq.answer("Invalid callback data.", show_alert=True)
-
-    idx_str, frame_str, cache_key, user_str = parsed
-    payloads = await _load_sauce_cache(cache_key)
-    if not payloads:
-        return await cq.answer("Query expired, please search again.", show_alert=True)
-
+def _pick_sauce_page(payloads: list[dict], idx_str: str, frame_str: str, user_str: str):
+    """(match index, frame index, user ID) for a button press, or the alert text to show."""
     try:
         index = int(idx_str)
         frame = int(frame_str)
         user_id = int(user_str)
     except ValueError:
-        return await cq.answer("Invalid pagination state.", show_alert=True)
-
+        return "Invalid pagination state."
     if not (0 <= frame < len(payloads)):
-        return await cq.answer("No more frames available.", show_alert=True)
-    payload = payloads[frame]
-    results = payload.get("results") or []
-    if not (0 <= index < len(results)):
-        return await cq.answer("No more results available.", show_alert=True)
+        return "No more frames available."
+    if not (0 <= index < len(payloads[frame].get("results") or [])):
+        return "No more results available."
+    return index, frame, user_id
 
-    total_frames = len(payloads)
-    caption, thumb, markup = _format_sauce_result(
-        payload, index, cache_key, user_id, frame, total_frames
+
+async def _edit_sauce_rich(cq: CallbackQuery, payload: dict, index: int, *, cache_key: str, frame: int,
+                           total_frames: int, caption: str, markup: InlineKeyboardMarkup, spoil: bool) -> None:
+    """Redraw a rich SauceNAO card with the searched frame, else as rich text without it."""
+    media = frame_media(await _load_sauce_frames(cache_key), frame)
+    layouts = _sauce_rich_layouts(
+        payload,
+        index,
+        frame=frame,
+        total_frames=total_frames,
+        has_frame=media is not None,
+        spoil_explicit=spoil,
     )
-    spoil = await nsfw_spoiler(cq, _is_explicit(payload, index))
-    if rich.is_rich(cq.message):
-        media = frame_media(await _load_sauce_frames(cache_key), frame)
-        layouts = _sauce_rich_layouts(
-            payload,
-            index,
-            frame=frame,
-            total_frames=total_frames,
-            has_frame=media is not None,
-            spoil_explicit=spoil,
+    if not await rich.try_edit_rich(cq, layouts, reply_markup=markup, media=media):
+        await rich.edit_rich(
+            cq,
+            _sauce_rich_layouts(
+                payload, index, frame=frame, total_frames=total_frames, spoil_explicit=spoil
+            ),
+            caption,
+            reply_markup=markup,
+            disable_preview=True,
         )
-        if not await rich.try_edit_rich(cq, layouts, reply_markup=markup, media=media):
-            await rich.edit_rich(
-                cq,
-                _sauce_rich_layouts(
-                    payload, index, frame=frame, total_frames=total_frames, spoil_explicit=spoil
-                ),
-                caption,
-                reply_markup=markup,
-                disable_preview=True,
-            )
-        return await cq.answer()
+
+
+async def _edit_sauce_plain(
+    cq: CallbackQuery, caption: str, thumb: str | None, markup: InlineKeyboardMarkup, spoil: bool
+) -> None:
+    """Swap a photo card's picture and caption, or edit a text card's text."""
     with suppress(MessageNotModified):
         if cq.message and cq.message.photo:
             # Always swap the picture: editing only the caption would leave the
@@ -494,4 +493,34 @@ async def sauce_cb(_client: Client, cq: CallbackQuery):
                 reply_markup=markup,
                 link_preview_options=LinkPreviewOptions(is_disabled=True),
             )
+
+
+@on_button(r"^sauce_(.*)")
+async def sauce_cb(_client: Client, cq: CallbackQuery):
+    """Paginate through cached SauceNAO matches."""
+    parsed = _parse_sauce_callback(callback_text(cq))
+    if not parsed:
+        return await cq.answer("Invalid callback data.", show_alert=True)
+
+    idx_str, frame_str, cache_key, user_str = parsed
+    payloads = await _load_sauce_cache(cache_key)
+    if not payloads:
+        return await cq.answer("Query expired, please search again.", show_alert=True)
+
+    picked = _pick_sauce_page(payloads, idx_str, frame_str, user_str)
+    if isinstance(picked, str):
+        return await cq.answer(picked, show_alert=True)
+    index, frame, user_id = picked
+    payload = payloads[frame]
+
+    total_frames = len(payloads)
+    caption, thumb, markup = _format_sauce_result(
+        payload, index, cache_key, user_id, frame, total_frames
+    )
+    spoil = await nsfw_spoiler(cq, _is_explicit(payload, index))
+    if rich.is_rich(cq.message):
+        await _edit_sauce_rich(cq, payload, index, cache_key=cache_key, frame=frame, total_frames=total_frames,
+                               caption=caption, markup=markup, spoil=spoil)
+    else:
+        await _edit_sauce_plain(cq, caption, thumb, markup, spoil)
     await cq.answer()

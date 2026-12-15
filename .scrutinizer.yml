@@ -8,6 +8,9 @@ build:
       - pip install coverage==7.18.0
   nodes:
     analysis:
+      # The analyser reads the source plus the requirements installed above; skip the inferred project setup.
+      project_setup:
+        override: true
       tests:
         override:
           - py-scrutinizer-run

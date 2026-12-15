@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Protocol
 from urllib.parse import parse_qsl
 
+import aiohttp
 from aiohttp import web
 
 INIT_DATA_MAX_AGE = 24 * 3600
@@ -49,6 +50,35 @@ class ApiError(Exception):
         self.status = status
 
 
+def _signed_fields(init_data: str, signing_key: str) -> dict[str, str] | None:
+    """initData's fields (without `hash`) when Telegram's signature over them checks out."""
+    fields = dict(parse_qsl(init_data, keep_blank_values=True))
+    received_hash = fields.pop("hash", "")
+    if not received_hash:
+        return None
+    check_string = "\n".join(f"{key}={fields[key]}" for key in sorted(fields))
+    secret = hmac.new(b"WebAppData", signing_key.encode(), hashlib.sha256).digest()
+    expected = hmac.new(secret, check_string.encode(), hashlib.sha256).hexdigest()
+    return fields if hmac.compare_digest(expected, received_hash) else None
+
+
+def _is_fresh(auth_date: int, current: float) -> bool:
+    """Not older than INIT_DATA_MAX_AGE and not further ahead than INIT_DATA_MAX_SKEW."""
+    return current - auth_date <= INIT_DATA_MAX_AGE and auth_date - current <= INIT_DATA_MAX_SKEW
+
+
+def _auth_date_and_user(fields: dict[str, str]) -> tuple[int, dict] | None:
+    """(auth_date, user) from signed initData fields; None unless the user has an int id."""
+    try:
+        auth_date = int(fields.get("auth_date", "0"))
+        user = json.loads(fields.get("user", "null"))
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(user, dict) or not isinstance(user.get("id"), int):
+        return None
+    return auth_date, user
+
+
 def verify_init_data(init_data: str, signing_key: str, now: float | None = None) -> dict | None:
     """Return the Telegram user dict if `init_data` is genuine and fresh, else None.
 
@@ -58,26 +88,15 @@ def verify_init_data(init_data: str, signing_key: str, now: float | None = None)
     """
     if not init_data or not signing_key:
         return None
-    fields = dict(parse_qsl(init_data, keep_blank_values=True))
-    received_hash = fields.pop("hash", "")
-    if not received_hash:
+    fields = _signed_fields(init_data, signing_key)
+    if fields is None:
         return None
-    check_string = "\n".join(f"{key}={fields[key]}" for key in sorted(fields))
-    secret = hmac.new(b"WebAppData", signing_key.encode(), hashlib.sha256).digest()
-    expected = hmac.new(secret, check_string.encode(), hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(expected, received_hash):
+    parsed = _auth_date_and_user(fields)
+    if parsed is None:
         return None
-    try:
-        auth_date = int(fields.get("auth_date", "0"))
-        user = json.loads(fields.get("user", "null"))
-    except (TypeError, ValueError):
-        return None
+    auth_date, user = parsed
     current = time.time() if now is None else now
-    if not isinstance(user, dict) or not isinstance(user.get("id"), int):
-        return None
-    if current - auth_date > INIT_DATA_MAX_AGE or auth_date - current > INIT_DATA_MAX_SKEW:
-        return None
-    return user
+    return user if _is_fresh(auth_date, current) else None
 
 
 def _sweep_idle_users(current: float) -> None:
@@ -114,7 +133,7 @@ def _int(body: dict, key: str, low: int, high: int, default: int | None = None) 
         raise ApiError(f"Invalid {key}")
     try:
         number = int(value)
-    except ValueError as exc:
+    except (ValueError, OverflowError) as exc:  # OverflowError: JSON Infinity
         raise ApiError(f"Invalid {key}") from exc
     if not low <= number <= high:
         raise ApiError(f"{key} out of range")
@@ -331,6 +350,8 @@ def _visible_recommendations(media: dict, adult: bool) -> list[dict]:
 async def op_media(body: dict, user_id: int, query: QueryFn, adult: bool = False) -> dict:
     """One title's details, with the user's list entry when linked; 18+ data hidden unless opted in."""
     media_id = _int(body, "id", 1, 10**9)
+    if media_id is None:
+        raise ApiError("Invalid id")
     media = _data_or_raise(
         await query(MEDIA_QUERY, {"id": media_id}, auth=True, user=user_id)
     ).get("Media")
@@ -347,6 +368,8 @@ async def op_media(body: dict, user_id: int, query: QueryFn, adult: bool = False
 async def op_character(body: dict, _user_id: int, query: QueryFn, adult: bool = False) -> dict:
     """One character's details and the titles they appear in."""
     char_id = _int(body, "id", 1, 10**9)
+    if char_id is None:
+        raise ApiError("Invalid id")
     character = _data_or_raise(await query(CHARACTER_QUERY, {"id": char_id})).get("Character")
     if not character:
         raise ApiError("Not found", status=404)
@@ -463,7 +486,10 @@ async def op_save(body: dict, user_id: int, query: QueryFn, is_linked) -> dict:
     """Create or update the linked user's list entry (status, progress, and/or 0-10 score)."""
     if not await is_linked(user_id):
         raise ApiError(_NOT_LINKED, status=401)
-    variables: dict[str, Any] = {"mediaId": _int(body, "mediaId", 1, 10**9)}
+    media_id = _int(body, "mediaId", 1, 10**9)
+    if media_id is None:
+        raise ApiError("Invalid mediaId")
+    variables: dict[str, Any] = {"mediaId": media_id}
     status = _choice(body, "status", LIST_STATUSES)
     progress = _int(body, "progress", 0, 100000)
     score = body.get("score")
@@ -472,6 +498,8 @@ async def op_save(body: dict, user_id: int, query: QueryFn, is_linked) -> dict:
     if progress is not None:
         variables["progress"] = progress
     if score is not None:
+        if isinstance(score, bool):  # float(True) would pass as 1.0
+            raise ApiError("Invalid score")
         try:
             score_value = float(score)
         except (TypeError, ValueError) as exc:
@@ -551,6 +579,33 @@ ACCOUNT_OPS = {"me": op_me, "list": op_list, "save": op_save, "delete": op_delet
 SETTINGS_OPS = {"settings": op_settings, "set_settings": op_set_settings}
 
 
+async def _run_op(
+    op: str, body: dict, user_id: int, query: QueryFn, is_linked, prefs: PrefsStore | None
+) -> dict:
+    """Run a known operation; its table says which arguments it takes."""
+    if op in PUBLIC_OPS:
+        adult = bool(prefs and (await prefs.get(user_id)).get("adult"))
+        return await PUBLIC_OPS[op](body, user_id, query, adult)
+    if op in SETTINGS_OPS:
+        return await SETTINGS_OPS[op](body, user_id, prefs)
+    return await ACCOUNT_OPS[op](body, user_id, query, is_linked)
+
+
+async def _refusal(
+    op: str, body: Any, user: dict, is_banned: Callable[[int], Awaitable[bool]] | None
+) -> tuple[int, dict] | None:
+    """(status, error body) when the call must not run, checked in this order; else None."""
+    if is_banned is not None and await is_banned(user["id"]):
+        return 403, {"error": "Forbidden"}
+    if op not in PUBLIC_OPS and op not in ACCOUNT_OPS and op not in SETTINGS_OPS:
+        return 404, {"error": "Unknown operation"}
+    if not isinstance(body, dict):
+        return 400, {"error": "Invalid request"}
+    if _rate_limited(user["id"]):
+        return 429, {"error": "Too many requests, slow down a little."}
+    return None
+
+
 async def handle_api_call(
     op: str,
     init_data: str,
@@ -559,28 +614,33 @@ async def handle_api_call(
     query: QueryFn,
     is_linked: Callable[[int], Awaitable[bool]],
     prefs: PrefsStore | None = None,
+    is_banned: Callable[[int], Awaitable[bool]] | None = None,
 ) -> tuple[int, dict]:
-    """Validate and run one API call; return (HTTP status, JSON body)."""
+    """Validate and run one API call; return (HTTP status, JSON body). Banned users get 403."""
     user = verify_init_data(init_data, signing_key)
     if user is None:
         return 401, {"error": "Open this page from the bot in Telegram."}
-    if op not in PUBLIC_OPS and op not in ACCOUNT_OPS and op not in SETTINGS_OPS:
-        return 404, {"error": "Unknown operation"}
-    if not isinstance(body, dict):
-        return 400, {"error": "Invalid request"}
-    if _rate_limited(user["id"]):
-        return 429, {"error": "Too many requests, slow down a little."}
+    refusal = await _refusal(op, body, user, is_banned)
+    if refusal is not None:
+        return refusal
     try:
-        if op in PUBLIC_OPS:
-            adult = bool(prefs and (await prefs.get(user["id"])).get("adult"))
-            result = await PUBLIC_OPS[op](body, user["id"], query, adult)
-        elif op in SETTINGS_OPS:
-            result = await SETTINGS_OPS[op](body, user["id"], prefs)
-        else:
-            result = await ACCOUNT_OPS[op](body, user["id"], query, is_linked)
+        result = await _run_op(op, body, user["id"], query, is_linked, prefs)
     except ApiError as exc:
         return exc.status, {"error": str(exc)}
+    except (aiohttp.ClientError, TimeoutError):
+        return 502, {"error": "AniList is temporarily unreachable."}
     return 200, result
+
+
+# Telegram shows the page inside its own frame, so no frame-ancestors or
+# X-Frame-Options here. No Referer goes to the image hosts the page loads from.
+_PAGE_HEADERS = {
+    "Cache-Control": "no-cache",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+    "Content-Security-Policy": "object-src 'none'; base-uri 'none'",
+}
+_API_HEADERS = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
 
 
 def register_routes(
@@ -590,11 +650,13 @@ def register_routes(
     is_linked: Callable[[int], Awaitable[bool]],
     prefs: PrefsStore | None = None,
     taxonomy_source: Callable[[], Awaitable[dict]] | None = None,
+    is_banned: Callable[[int], Awaitable[bool]] | None = None,
 ) -> None:
     """Serve the Mini App page at /app and its API at /app/api/<op>.
 
     `taxonomy_source`, when given, supplies the cached genre/tag response so the
-    Mini App shares the bot's cache instead of keeping its own.
+    Mini App shares the bot's cache instead of keeping its own. `is_banned`, when
+    given, refuses every API call from a user the owner banned.
     """
     _taxonomy_source["source"] = taxonomy_source
     # The page is static, so read it on the first visit and reuse it after that.
@@ -607,7 +669,7 @@ def register_routes(
         return web.Response(
             text=page_cache[0],
             content_type="text/html",
-            headers={"Cache-Control": "no-cache"},
+            headers=_PAGE_HEADERS,
         )
 
     async def api(request: web.Request) -> web.Response:
@@ -623,8 +685,9 @@ def register_routes(
             query,
             is_linked,
             prefs,
+            is_banned,
         )
-        return web.json_response(payload, status=status)
+        return web.json_response(payload, status=status, headers=_API_HEADERS)
 
     app.router.add_get("/app", index)
     app.router.add_get("/app/", index)

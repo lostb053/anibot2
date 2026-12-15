@@ -17,7 +17,7 @@ from ..utils.tg import edit_text_safe
 
 
 @on_command("schedule")
-async def get_scheduled_cmd(client: Client, message: Message):
+async def get_scheduled_cmd(_client: Client, message: Message):
     """Fetch scheduled anime for today with weekday navigation buttons."""
     status_msg = cast(Message, await message.reply_text("<code>Fetching Scheduled Animes</code>"))
     user_id = extract_user_id(message)
@@ -43,7 +43,7 @@ async def get_scheduled_cmd(client: Client, message: Message):
 
 
 @on_button(r"^sched_(.*)")
-async def schedule_cb(client: Client, cq: CallbackQuery):
+async def schedule_cb(_client: Client, cq: CallbackQuery):
     """Switch the displayed airing schedule to another weekday."""
     parts = callback_text(cq).split("_")
     if len(parts) < 3:

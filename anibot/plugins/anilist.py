@@ -36,6 +36,7 @@ handlers start with `_ensure_cached_query` and answer "Query Expired" once it is
 
 import asyncio
 import contextlib
+import functools
 import html
 import re
 import secrets
@@ -50,7 +51,6 @@ from pyrogram.enums import ButtonStyle, ChatType, ParseMode
 from pyrogram.errors import (
     FloodWait,
     RPCError,
-    UserNotParticipant,
 )
 from pyrogram.types import (
     CallbackQuery,
@@ -74,14 +74,12 @@ from ..utils import rich
 from ..utils.buttons import get_auth_btns, get_btns, get_progress_buttons
 from ..utils.data_parser import (
     get_additional_info,
-    get_airing,
     get_all_genres,
     get_all_tags,
     get_anilist,
     get_anime,
     get_archive,
     get_birthday_characters,
-    get_character,
     get_featured_in_lists,
     get_manga,
     get_media_progress,
@@ -111,6 +109,7 @@ from ..utils.helper import (
     create_oauth_state,
     extract_user_id,
     get_current_season,
+    is_int_text,
     is_sfw_chat,
     matched_command,
     on_button,
@@ -163,8 +162,10 @@ from .anilist_common import (
     _extract_media_photo_and_caption,
     _fetch_media_result,
     _handle_paginated_media_search,
+    _hides_adult_result,
     _is_result_adult,
     _is_user_authorized,
+    _mark_group_on,
     _open_card_picker,
     _picker_key,
     _picker_lock,
@@ -174,6 +175,7 @@ from .anilist_common import (
     _require_callback_admin,
     _resolve_auth_user,
     _restore_card_picker,
+    _search_fetcher,
     _show_settings_page,
     _store_query,
     _studio_rich,
@@ -206,7 +208,7 @@ async def anime_cmd(_client: Client, message: Message):
     is_authorized = await _is_user_authorized(auth_user_id)
     variables: dict[str, Any] = (
         {"id": int(search_query)}
-        if search_query.isdigit()
+        if is_int_text(search_query)
         else {"search": search_query}
     )
     result = await get_anime(
@@ -435,7 +437,9 @@ async def settings_cmd(_client: Client, message: Message):
     if not has_permission:
         try:
             member_status = (await anibot.get_chat_member(chat_id, user_id)).status
-        except UserNotParticipant:
+        except FloodWait:
+            raise
+        except RPCError:  # not a member, or the bot can no longer see the group
             member_status = None
         has_permission = member_status in _ADMIN_STATUSES
 
@@ -748,7 +752,7 @@ _SCORE_USAGE = (
 
 def _is_media_ref(tokens: list[str]) -> bool:
     """`tokens[1:3]` name a media type and a numeric AniList ID (`anime 154587`)."""
-    return tokens[1].lower() in ("anime", "manga") and tokens[2].isdigit()
+    return tokens[1].lower() in ("anime", "manga") and is_int_text(tokens[2])
 
 
 def _parse_score(raw: str) -> float | None:
@@ -829,7 +833,9 @@ async def score_btn_cb(_client: Client, cq: CallbackQuery):
         await cq.answer("Failed to update the score.", show_alert=True)
         return
     if await _redraw_saved_card(cq, media_type, media_id, user_id) or await _close_card_picker(cq):
-        await cq.answer(_format_score_result(info).replace("**", "").replace("`", ""), show_alert=True)
+        # Alerts are capped at 200 characters; the score is already saved, so never fail here.
+        alert = _format_score_result(info).replace("**", "").replace("`", "")
+        await cq.answer(alert if len(alert) <= 200 else alert[:197] + "...", show_alert=True)
         return
     await edit_text_safe(cq, _format_score_result(info))
     await cq.answer()
@@ -873,52 +879,18 @@ async def page_btn(_client: Client, cq: CallbackQuery):
     display_user_id = int(user_str)
     auth_user_id = await _resolve_auth_user(display_user_id, cq.from_user.id)
 
-    fetcher: Callable[..., Awaitable[Any]]
-    if media_type in ("ANIME", "MANGA"):
-        fetcher = get_anilist if media_type == "ANIME" else get_manga
-        result = await fetcher(
-            query_key,
-            page_num,
-            auth=is_authorized,
-            user=auth_user_id,
-        )
-    else:
-        fetcher = get_character if media_type == "CHARACTER" else get_airing
-        result = await fetcher(
-            query_key,
-            page_num,
-            auth=is_authorized,
-            user=auth_user_id,
-        )
+    result = await _search_fetcher(media_type)(
+        query_key,
+        page_num,
+        auth=is_authorized,
+        user=auth_user_id,
+    )
 
     if len(result) == 1 or "No results Found" in result:
         await cq.answer("No more results available!!!", show_alert=True)
         return
 
-    if (
-        media_type != "CHARACTER"
-        and await is_sfw_chat(chat_id)
-        and _is_result_adult(result)
-    ):
-        sfw_buttons = get_btns(
-            media_type,
-            list_query=query_key,
-            list_page=page_num,
-            result=result,
-            user=display_user_id,
-            auth=is_authorized,
-            hide_adult=True,
-        )
-        await _edit_media_safe(
-            cq,
-            secrets.choice(no_pic),
-            _NSFW_MEDIA,
-            reply_markup=sfw_buttons,
-        )
-        await cq.answer()
-        return
-
-    photo_url, caption = _extract_media_photo_and_caption(media_type, result)
+    hide_adult = await _hides_adult_result(media_type != "CHARACTER", chat_id, result)
     buttons = get_btns(
         media_type,
         list_query=query_key,
@@ -926,14 +898,19 @@ async def page_btn(_client: Client, cq: CallbackQuery):
         result=result,
         user=display_user_id,
         auth=is_authorized,
+        **({"hide_adult": True} if hide_adult else {}),
     )
-    await _edit_media_safe(
-        cq,
-        photo_url,
-        caption,
-        reply_markup=buttons,
-        track_cache=(media_type != "CHARACTER"),
-    )
+    if hide_adult:
+        await _edit_media_safe(cq, secrets.choice(no_pic), _NSFW_MEDIA, reply_markup=buttons)
+    else:
+        photo_url, caption = _extract_media_photo_and_caption(media_type, result)
+        await _edit_media_safe(
+            cq,
+            photo_url,
+            caption,
+            reply_markup=buttons,
+            track_cache=(media_type != "CHARACTER"),
+        )
     await cq.answer()
 
 
@@ -1083,7 +1060,7 @@ async def nsfw_toggle_btn(client: Client, cq: CallbackQuery):
         filter_doc = {key_field: chat_id}
         now_enabled = not await collection.find_one(filter_doc)
         if now_enabled:
-            await collection.insert_one(filter_doc)
+            await _mark_group_on(collection, chat_id)
         else:
             await collection.find_one_and_delete(filter_doc)
         if action == "sfw":
@@ -1094,7 +1071,7 @@ async def nsfw_toggle_btn(client: Client, cq: CallbackQuery):
         if now_spoiling:
             await NSFW_UNSPOILED_GROUPS.find_one_and_delete({"_id": chat_id})
         else:
-            await NSFW_UNSPOILED_GROUPS.insert_one({"_id": chat_id})
+            await _mark_group_on(NSFW_UNSPOILED_GROUPS, chat_id)
         remember_spoiler_state(chat_id, now_spoiling)
 
     keyboard = await _build_settings_keyboard(chat_id)
@@ -1177,6 +1154,48 @@ async def get_user_back_btn(_client: Client, cq: CallbackQuery):
     await _edit_media_safe(cq, photo_url, caption, reply_markup=buttons)
 
 
+async def _fav_query_expired(media_type: str, parts: list[str]) -> bool:
+    """True when a favourite button from a paginated search lost its cached query."""
+    has_list_query = (media_type == "ANIME" and len(parts) > 4) or media_type != "ANIME"
+    return bool(
+        has_list_query
+        and len(parts) >= 6
+        and await _ensure_cached_query(media_type, parts[3]) is None
+    )
+
+
+async def _redraw_favourited(
+    cq: CallbackQuery,
+    media_type: str,
+    media_id: int,
+    query_key: str | None,
+    page_num: int | None,
+    auth_user_id: int,
+    display_user_id: int,
+) -> None:
+    """Redraw the card whose favourite button was pressed (a staff card only from a search)."""
+    if media_type == "STAFF":
+        if query_key is not None and page_num is not None:
+            await _show_staff_view(cq, query_key, "info", page_num, display_user_id)
+        return
+    result = await _fetch_media_result(
+        media_type, media_id, query_key, page_num, auth_user_id, display_user_id
+    )
+    await _refresh_media_message(
+        cq, media_type, result, query_key, page_num, display_user_id
+    )
+
+
+async def _retry_once_after_flood(redraw: Callable[[], Awaitable[None]]) -> None:
+    """Run `redraw`, waiting out one FloodWait and trying again (a second one is dropped)."""
+    try:
+        await redraw()
+    except FloodWait as exc:
+        await asyncio.sleep(int(getattr(exc, "value", 5)) + 1)
+        with contextlib.suppress(FloodWait):
+            await redraw()
+
+
 @on_button(r"^fav_(.*)")
 async def toggle_favourites_btn(
     _client: Client, cq: CallbackQuery
@@ -1187,12 +1206,7 @@ async def toggle_favourites_btn(
     # cached query must still exist to redraw the card afterwards.
     parts = callback_text(cq).split("_")
     media_type = parts[1]
-    has_list_query = (media_type == "ANIME" and len(parts) > 4) or media_type != "ANIME"
-    if (
-        has_list_query
-        and len(parts) >= 6
-        and await _ensure_cached_query(media_type, parts[3]) is None
-    ):
+    if await _fav_query_expired(media_type, parts):
         await cq.answer(_QUERY_EXPIRED, show_alert=True)
         return
 
@@ -1208,30 +1222,24 @@ async def toggle_favourites_btn(
     with contextlib.suppress(FloodWait):
         await cq.answer("Updated", show_alert=True)
 
-    query_key = parts[3] if len(parts) >= 5 else None
-    page_num = int(parts[4]) if len(parts) >= 5 else None
-
-    async def redraw() -> None:
-        if media_type == "STAFF":
-            if query_key is not None and page_num is not None:
-                await _show_staff_view(cq, query_key, "info", page_num, display_user_id)
-            return
-        result = await _fetch_media_result(
-            media_type, media_id, query_key, page_num, auth_user_id, display_user_id
-        )
-        await _refresh_media_message(
-            cq, media_type, result, query_key, page_num, display_user_id
-        )
-
+    query_key, page_num = (parts[3], int(parts[4])) if len(parts) >= 5 else (None, None)
     # The toggle is already saved. A FloodWait escaping here would make the handler
     # wrapper rerun the whole callback and toggle the favourite back, so retry
     # only the redraw.
-    try:
-        await redraw()
-    except FloodWait as exc:
-        await asyncio.sleep(int(getattr(exc, "value", 5)) + 1)
-        with contextlib.suppress(FloodWait):
-            await redraw()
+    await _retry_once_after_flood(
+        functools.partial(
+            _redraw_favourited, cq, media_type, media_id, query_key, page_num, auth_user_id, display_user_id
+        )
+    )
+
+
+def _status_rows(prefix: str, tail: str) -> list[list[InlineKeyboardButton]]:
+    """The list status buttons, three per row."""
+    buttons = [
+        InlineKeyboardButton(text=status_label, callback_data=f"{prefix}_{status_code}_{tail}")
+        for status_code, status_label in _LIST_STATUSES
+    ]
+    return [buttons[i : i + 3] for i in range(0, len(buttons), 3)]
 
 
 @on_button(r"^(lsadd|lsupdt)_(.*)")
@@ -1242,21 +1250,7 @@ async def list_update_anilist_btn(
     action, tail = callback_text(cq).split("_", 1)
     prefix = "lsas" if action == "lsadd" else "lsus"
 
-    rows: list[list[InlineKeyboardButton]] = []
-    current_row: list[InlineKeyboardButton] = []
-    for status_code, status_label in _LIST_STATUSES:
-        current_row.append(
-            InlineKeyboardButton(
-                text=status_label,
-                callback_data=f"{prefix}_{status_code}_{tail}",
-            )
-        )
-        if len(current_row) == 3:
-            rows.append(current_row)
-            current_row = []
-    if current_row:
-        rows.append(current_row)
-
+    rows = _status_rows(prefix, tail)
     if action == "lsupdt":
         rows.append(
             [InlineKeyboardButton("Delete", callback_data=f"dlt_0_{tail}")]
@@ -1609,6 +1603,31 @@ async def featured_in_btn(_client: Client, cq: CallbackQuery):
     await cq.answer()
 
 
+def _featured_in_buttons(
+    mode: str, media_id: str, req_page: int, total: int, tail: str
+) -> list[list[InlineKeyboardButton]]:
+    """Back/Next (15 titles a page), the Anime/Manga switch, and Back to the character.
+
+    `tail` is `<query key>_<page>_<auth>_<user>` of the character search.
+    """
+    buttons: list[list[InlineKeyboardButton]] = []
+    total_pages = -(-total // 15)
+    nav_buttons: list[InlineKeyboardButton] = []
+    if total > 15 and req_page > 0:
+        nav_buttons.append(InlineKeyboardButton(text="Back", callback_data=f"{mode}_{media_id}_{req_page - 1}_{tail}"))
+    if total > 15 and req_page < total_pages - 1:
+        nav_buttons.append(InlineKeyboardButton(text="Next", callback_data=f"{mode}_{media_id}_{req_page + 1}_{tail}"))
+    if nav_buttons:
+        buttons.append(nav_buttons)
+
+    switch_mode, switch_label = ("lsca", "Anime") if mode == "lscm" else ("lscm", "Manga")
+    buttons.append(
+        [InlineKeyboardButton(text=switch_label, callback_data=f"{switch_mode}_{media_id}_0_{tail}")]
+    )
+    buttons.append([InlineKeyboardButton(text="Back", callback_data=f"page_CHARACTER_{tail}")])
+    return buttons
+
+
 @on_button(r"^lsc(a|m)_(.*)")
 async def featured_in_switch_btn(
     _client: Client, cq: CallbackQuery
@@ -1628,46 +1647,8 @@ async def featured_in_switch_btn(
         return
 
     (caption, total), photo_url = result
-    total_pages, remainder = divmod(total, 15)
-    if remainder != 0:
-        total_pages += 1
-
-    buttons: list[list[InlineKeyboardButton]] = []
-    if total > 15:
-        prev_cb = (
-            f"{mode}_{media_id}_{req_page - 1}_{query_key}_{page_num}_{auth_str}_{user_id}"
-        )
-        next_cb = (
-            f"{mode}_{media_id}_{req_page + 1}_{query_key}_{page_num}_{auth_str}_{user_id}"
-        )
-        nav_row: list[InlineKeyboardButton] = []
-        if req_page > 0:
-            nav_row.append(InlineKeyboardButton(text="Back", callback_data=prev_cb))
-        if req_page < total_pages - 1:
-            nav_row.append(InlineKeyboardButton(text="Next", callback_data=next_cb))
-        if nav_row:
-            buttons.append(nav_row)
-
-    switch_mode = "lsca" if mode == "lscm" else "lscm"
-    switch_label = "Anime" if mode == "lscm" else "Manga"
-    buttons.append(
-        [
-            InlineKeyboardButton(
-                text=switch_label,
-                callback_data=(
-                    f"{switch_mode}_{media_id}_0_{query_key}_{page_num}_{auth_str}_{user_id}"
-                ),
-            )
-        ]
-    )
-    buttons.append(
-        [
-            InlineKeyboardButton(
-                text="Back",
-                callback_data=f"page_CHARACTER_{query_key}_{page_num}_{auth_str}_{user_id}",
-            )
-        ]
-    )
+    tail = f"{query_key}_{page_num}_{auth_str}_{user_id}"
+    buttons = _featured_in_buttons(mode, media_id, req_page, total, tail)
     await _edit_media_safe(
         cq, photo_url, caption, reply_markup=InlineKeyboardMarkup(buttons), with_extras=False
     )
@@ -1698,7 +1679,7 @@ async def headlines_btn(client: Client, cq: CallbackQuery):
             if enabled:
                 await collection.find_one_and_delete({"_id": chat_id})
             else:
-                await collection.insert_one({"_id": chat_id})
+                await _mark_group_on(collection, chat_id)
             enabled = not enabled
         rows.append([_switch_button(label, enabled, f"headlines_{feed_action}_{chat_id}")])
     rows.append([InlineKeyboardButton(text="Back", callback_data=f"settogl_call_{chat_id}")])
@@ -1805,7 +1786,7 @@ async def archive_cmd(_client: Client, message: Message):
         upper_token = token.upper()
         if upper_token in _SEASONS:
             season_arg = upper_token
-        elif token.isdigit() and 1940 <= int(token) <= 2100:
+        elif is_int_text(token) and 1940 <= int(token) <= 2100:
             year_arg = int(token)
 
     is_sfw = await is_sfw_chat(chat_id)
@@ -1960,6 +1941,31 @@ async def staff_cb(_client: Client, cq: CallbackQuery):
         await cq.answer()
 
 
+# Which staff_data text each /staff tab shows (any other tab shows the info caption).
+_STAFF_VIEW_TEXT = {"media": "media_text", "char": "char_text"}
+
+
+async def _draw_staff_view(
+    cq: CallbackQuery, image: str | None, view_text: str, buttons, parse_mode: ParseMode | None
+) -> None:
+    """Edit a /staff message: rich card, photo (caption-only when there is no image) or text."""
+    if rich.is_rich(cq.message):
+        await _edit_media_safe(cq, image, view_text[:4096], reply_markup=buttons, parse_mode=parse_mode)
+    elif cq.message and cq.message.photo:
+        if image:
+            await _edit_media_safe(cq, image, view_text[:1024], reply_markup=buttons, parse_mode=parse_mode)
+        else:
+            await edit_caption_safe(cq, view_text[:1024], reply_markup=buttons)
+    else:
+        await edit_text_safe(
+            cq,
+            view_text[:4096],
+            reply_markup=buttons,
+            disable_web_page_preview=True,
+            parse_mode=parse_mode,
+        )
+
+
 async def _show_staff_view(
     cq: CallbackQuery, query_key: str, view_name: str, page_val: int, user_id: int
 ) -> bool:
@@ -1974,12 +1980,7 @@ async def _show_staff_view(
         await cq.answer("No data found.", show_alert=True)
         return False
 
-    if view_name == "media":
-        view_text = staff_data["media_text"]
-    elif view_name == "char":
-        view_text = staff_data["char_text"]
-    else:
-        view_text = staff_data["caption"]
+    view_text = staff_data[_STAFF_VIEW_TEXT.get(view_name, "caption")]
     buttons = _staff_buttons(
         query_key,
         view_name,
@@ -1989,34 +1990,8 @@ async def _show_staff_view(
         user_id,
         fav=(staff_data["id"], staff_data["is_fav"]) if is_authorized else None,
     )
-    view_parse_mode = ParseMode.HTML if view_name in ("media", "char") else None
-    if rich.is_rich(cq.message):
-        await _edit_media_safe(
-            cq,
-            staff_data.get("image"),
-            view_text[:4096],
-            reply_markup=buttons,
-            parse_mode=view_parse_mode,
-        )
-    elif cq.message and cq.message.photo:
-        if staff_data.get("image"):
-            await _edit_media_safe(
-                cq,
-                staff_data["image"],
-                view_text[:1024],
-                reply_markup=buttons,
-                parse_mode=view_parse_mode,
-            )
-        else:
-            await edit_caption_safe(cq, view_text[:1024], reply_markup=buttons)
-    else:
-        await edit_text_safe(
-            cq,
-            view_text[:4096],
-            reply_markup=buttons,
-            disable_web_page_preview=True,
-            parse_mode=view_parse_mode,
-        )
+    view_parse_mode = ParseMode.HTML if view_name in _STAFF_VIEW_TEXT else None
+    await _draw_staff_view(cq, staff_data.get("image"), view_text, buttons, view_parse_mode)
     return True
 
 
@@ -2092,7 +2067,7 @@ async def progress_cmd(_client: Client, message: Message):
         return
 
     tokens = (message.text or message.caption or "").split()
-    if len(tokens) != 4 or not _is_media_ref(tokens) or not tokens[3].lstrip("-").isdigit():
+    if len(tokens) != 4 or not _is_media_ref(tokens) or not is_int_text(tokens[3], signed=True):
         await message.reply_text(
             "Usage: `/progress <anime|manga> <AniList ID> <number>`\n"
             "Example: `/progress anime 154587 5`"
@@ -2282,30 +2257,38 @@ async def _close_progress_picker(cq: CallbackQuery, done_text: str) -> None:
         await edit_text_safe(cq, done_text)
 
 
-@on_button(r"^prog(apply|close)?_(.*)")
-async def progress_btn_cb(_client: Client, cq: CallbackQuery):
-    """Adjust pending progress locally, apply a single AniList mutation, or close."""
-    data = callback_text(cq)
-    if data.startswith("progclose_"):
-        await _close_progress_picker(cq, "Closed.")
-        await cq.answer()
+async def _apply_progress(cq: CallbackQuery, data: str) -> None:
+    """`progapply_...`: save the pending progress to AniList and show it on the card."""
+    _, media_type, media_id_str, new_prog_str, user_str = data.split("_")
+    auth_user_id = await _resolve_auth_user(int(user_str), cq.from_user.id)
+    progress_info = await update_media_progress(
+        int(media_id_str), media_type, int(new_prog_str), auth_user_id
+    )
+    if not progress_info:
+        await cq.answer("Failed to update progress.", show_alert=True)
         return
+    saved = f"Saved: {progress_info['progress']}"
+    if not await _redraw_saved_card(cq, media_type, int(media_id_str), int(user_str)):
+        await _close_progress_picker(cq, saved)
+    await cq.answer(saved)
 
-    if data.startswith("progapply_"):
-        _, media_type, media_id_str, new_prog_str, user_str = data.split("_")
-        auth_user_id = await _resolve_auth_user(int(user_str), cq.from_user.id)
-        progress_info = await update_media_progress(
-            int(media_id_str), media_type, int(new_prog_str), auth_user_id
-        )
-        if not progress_info:
-            await cq.answer("Failed to update progress.", show_alert=True)
-            return
-        saved = f"Saved: {progress_info['progress']}"
-        if not await _redraw_saved_card(cq, media_type, int(media_id_str), int(user_str)):
-            await _close_progress_picker(cq, saved)
-        await cq.answer(saved)
-        return
 
+async def _fresh_progress_view(
+    cq: CallbackQuery, media_type: str, media_id: int, pending_prog: int, display_user_id: int
+) -> tuple[str, int | None, int] | None:
+    """(picker text, progress limit, pending progress capped at it) from AniList; None if it failed."""
+    auth_user_id = await _resolve_auth_user(display_user_id, cq.from_user.id)
+    progress_info = await get_media_progress(media_id, media_type, auth_user_id)
+    if not progress_info:
+        return None
+    limit = progress_limit(progress_info)
+    if limit is not None:
+        pending_prog = min(pending_prog, limit)
+    return _format_progress_text({**progress_info, "progress": pending_prog}), limit, pending_prog
+
+
+async def _step_progress(cq: CallbackQuery, data: str) -> None:
+    """`prog_...`: change the pending progress shown in the picker (nothing is saved yet)."""
     _, media_type, media_id_str, new_prog_str, user_str = data.split("_")
     display_user_id = int(user_str)
     media_id = int(media_id_str)
@@ -2317,18 +2300,28 @@ async def progress_btn_cb(_client: Client, cq: CallbackQuery):
     existing_text = (cq.message.text if cq.message else "") or ""
     view = _pending_progress_view(existing_text, pending_prog) if existing_text else None
     if view is None:
-        auth_user_id = await _resolve_auth_user(display_user_id, cq.from_user.id)
-        progress_info = await get_media_progress(media_id, media_type, auth_user_id)
-        if not progress_info:
+        fresh = await _fresh_progress_view(cq, media_type, media_id, pending_prog, display_user_id)
+        if fresh is None:
             await cq.answer(_PROGRESS_LOAD_FAILED, show_alert=True)
             return
-        limit = progress_limit(progress_info)
-        if limit is not None:
-            pending_prog = min(pending_prog, limit)
-        view = (_format_progress_text({**progress_info, "progress": pending_prog}), limit)
-    updated_text, limit = view
+        updated_text, limit, pending_prog = fresh
+    else:
+        updated_text, limit = view
     buttons = get_progress_buttons(
         media_type, media_id, pending_prog, limit, display_user_id
     )
     await edit_text_safe(cq, updated_text, reply_markup=buttons)
     await cq.answer(f"Pending: {pending_prog}")
+
+
+@on_button(r"^prog(apply|close)?_(.*)")
+async def progress_btn_cb(_client: Client, cq: CallbackQuery):
+    """Adjust pending progress locally, apply a single AniList mutation, or close."""
+    data = callback_text(cq)
+    if data.startswith("progclose_"):
+        await _close_progress_picker(cq, "Closed.")
+        await cq.answer()
+    elif data.startswith("progapply_"):
+        await _apply_progress(cq, data)
+    else:
+        await _step_progress(cq, data)

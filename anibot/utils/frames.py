@@ -11,7 +11,7 @@ from pyrogram.types import InputMediaPhoto, InputRichMessageMedia, Message, Phot
 
 from .. import DOWN_PATH
 from . import rich
-from .convert import media_to_image, take_screen_shot
+from .convert import TOO_BIG_TEXT, communicate_or_kill, media_to_image, media_too_big, take_screen_shot
 from .helper import rand_key
 
 logger = logging.getLogger(__name__)
@@ -60,46 +60,68 @@ async def probe_duration(video_path: str) -> float:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
-        stdout, _ = await proc.communicate()
+        stdout, _ = await communicate_or_kill(proc)
         return max(0.0, float(stdout.decode().strip() or 0.0))
-    except (OSError, ValueError):
+    except (OSError, ValueError):  # OSError covers TimeoutError
         return 0.0
 
 
-async def extract_frames(
-    client: Client, message: Message, status_msg: Message, replied: Message
-) -> list[str]:
-    """Extract frames for videos/GIFs (see `frame_timestamps`), or 1 image for static media."""
-    is_video_media = bool(
-        replied.video
-        or replied.animation
-        or (replied.sticker and getattr(replied.sticker, "is_video", False))
-    )
-    if not is_video_media:
-        single = await media_to_image(client, message, status_msg, replied)
-        return [single] if single else []
-
+async def _download_video(client: Client, status_msg: Message, replied: Message) -> str | None:
+    """Download the replied video/GIF/video sticker; on failure (or over 10 MB) say so and return None."""
+    if media_too_big(replied.video or replied.animation or replied.sticker):
+        await _show_failure(status_msg, TOO_BIG_TEXT)
+        return None
     os.makedirs(DOWN_PATH, exist_ok=True)
     downloaded = await client.download_media(
         replied, file_name=os.path.join(DOWN_PATH, f"{rand_key()}_{replied.id}")
     )
     if not isinstance(downloaded, str) or not os.path.exists(downloaded):
         await _show_failure(status_msg, "Failed to download media.")
-        return []
+        return None
+    return downloaded
 
+
+def _is_video_media(replied: Message) -> bool:
+    """Videos, GIFs and video stickers are searched by several frames."""
+    return bool(
+        replied.video
+        or replied.animation
+        or (replied.sticker and getattr(replied.sticker, "is_video", False))
+    )
+
+
+async def _frames_from_video(video_path: str) -> list[str]:
+    """Frame files taken at `frame_timestamps`; none are left behind if this raises."""
     frames: list[str] = []
     try:
-        timestamps = frame_timestamps(await probe_duration(downloaded))
+        timestamps = frame_timestamps(await probe_duration(video_path))
         for ts in timestamps:
-            await _add_frame(frames, downloaded, ts)
+            await _add_frame(frames, video_path, ts)
         if not frames and timestamps != [0.0]:
             # e.g. a one-frame clip: seeking to its midpoint skips the only frame.
-            await _add_frame(frames, downloaded, 0.0)
+            await _add_frame(frames, video_path, 0.0)
     except BaseException:
         # The caller never gets these paths, so it can't clean them up.
         for path in frames:
             _remove_file(path)
         raise
+    return frames
+
+
+async def extract_frames(
+    client: Client, message: Message, status_msg: Message, replied: Message
+) -> list[str]:
+    """Extract frames for videos/GIFs (see `frame_timestamps`), or 1 image for static media."""
+    if not _is_video_media(replied):
+        single = await media_to_image(client, message, status_msg, replied)
+        return [single] if single else []
+
+    downloaded = await _download_video(client, status_msg, replied)
+    if downloaded is None:
+        return []
+
+    try:
+        frames = await _frames_from_video(downloaded)
     finally:
         _remove_file(downloaded)
     if not frames:

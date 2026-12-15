@@ -91,6 +91,34 @@ async def _description_section(
     return image_url, synopsis, None
 
 
+def _additional_info_request(
+    entity_id: int, is_media: bool, section: str | None, page: int
+) -> tuple[str, dict[str, Any]]:
+    """The GraphQL query and variables get_additional_info sends for this section."""
+    variables: dict[str, Any] = {"id": entity_id}
+    if section == "char":
+        variables["page"] = max(1, int(page))
+    query = _MEDIA_SECTION_QUERIES.get(section or "", REL_INFO_QUERY) if is_media else DESC_INFO_QUERY
+    return query, variables
+
+
+def _media_section(section: str | None, entity_data: dict[str, Any], media_pic: str, sfw: bool):
+    """(banner, cast text, page info) for "char", else (banner, related series, None)."""
+    if section == "char":
+        cast_text, page_info = _cast_list(entity_data)
+        return media_pic, cast_text, page_info
+    return media_pic, _related_series(entity_data, sfw=sfw), None
+
+
+def _media_allowed(entity_id: int, entity_data: dict[str, Any], sfw: bool) -> bool:
+    """Remember the media's 18+ flag; with sfw, only media marked non-adult is allowed."""
+    if sfw and entity_data.get("isAdult") is not False:
+        return False
+    if "isAdult" in entity_data:
+        remember_adult_media(entity_id, entity_data["isAdult"])
+    return True
+
+
 async def get_additional_info(
     entity_id: int | str,
     category: str,
@@ -110,29 +138,36 @@ async def get_additional_info(
     With sfw enabled, return None unless the selected media is explicitly non-adult.
     """
     entity_id = int(entity_id)
-    variables: dict[str, Any] = {"id": entity_id}
-    if section == "char":
-        variables["page"] = max(1, int(page))
-
     is_media = category == "ANI"
-    query = _MEDIA_SECTION_QUERIES.get(section or "", REL_INFO_QUERY) if is_media else DESC_INFO_QUERY
+    query, variables = _additional_info_request(entity_id, is_media, section, page)
     response = await _query_anilist(query, variables, auth=auth, user=user)
     raw_data = response.get("data") or {}
-    entity_data = (raw_data.get("Media") if is_media else raw_data.get("Character")) or {}
-    if sfw and is_media and entity_data.get("isAdult") is not False:
+    if not is_media:
+        # A character has only a description (DESC_INFO_QUERY), whatever section was asked.
+        return await _description_section(raw_data.get("Character") or {}, None)
+
+    entity_data = raw_data.get("Media") or {}
+    if not _media_allowed(entity_id, entity_data, sfw):
         return None
     media_pic = f"https://img.anili.st/media/{entity_id}"
-    if is_media and "isAdult" in entity_data:
-        remember_adult_media(entity_id, entity_data["isAdult"])
-
     if section == "desc":
-        return await _description_section(entity_data, media_pic if is_media else None)
+        return await _description_section(entity_data, media_pic)
+    return _media_section(section, entity_data, media_pic, sfw)
 
-    if section == "char":
-        cast_text, page_info = _cast_list(entity_data)
-        return media_pic, cast_text, page_info
 
-    return media_pic, _related_series(entity_data, sfw=sfw), None
+def _anime_relation(edge) -> tuple[str | None, str, int | str] | None:
+    """(relation type, title, AniList ID or "None") of an anime relation edge; None for others."""
+    if not isinstance(edge, dict):
+        return None
+    node = edge.get("node") or {}
+    if node.get("type") != "ANIME":
+        return None
+    node_id = node.get("id")
+    return (
+        edge.get("relationType"),
+        _pick_title(node.get("title"), prefer_english=True),
+        "None" if node_id is None else node_id,
+    )
 
 
 def _extract_relations(
@@ -140,27 +175,33 @@ def _extract_relations(
     ui_labels: dict[str, str],
 ) -> tuple[str, int | str, str, int | str]:
     """Extract first anime prequel and sequel lines and IDs from relation edges."""
-    prequel_line, sequel_line = "", ""
-    prequel_id: int | str = "None"
-    sequel_id: int | str = "None"
+    found: dict[str, tuple[str, int | str]] = {}
     for edge in edges:
-        if not isinstance(edge, dict):
+        relation = _anime_relation(edge)
+        if relation is None:
             continue
-        node = edge.get("node") or {}
-        if node.get("type") != "ANIME":
-            continue
-        rel_type = edge.get("relationType")
-        rel_title = _pick_title(node.get("title"), prefer_english=True)
-        node_id = node.get("id")
-        if node_id is None:
-            node_id = "None"
-        if rel_type == "PREQUEL" and prequel_id == "None":
-            prequel_line = f"**{ui_labels['prequel']}:** `{rel_title}`\n"
-            prequel_id = node_id
-        elif rel_type == "SEQUEL" and sequel_id == "None":
-            sequel_line = f"**{ui_labels['sequel']}:** `{rel_title}`\n"
-            sequel_id = node_id
+        rel_type, rel_title, node_id = relation
+        # A relation without an ID ("None") doesn't count as found: a later one may replace it.
+        if rel_type in ("PREQUEL", "SEQUEL") and found.get(rel_type, ("", "None"))[1] == "None":
+            label = ui_labels["prequel" if rel_type == "PREQUEL" else "sequel"]
+            found[rel_type] = (f"**{label}:** `{rel_title}`\n", node_id)
+    prequel_line, prequel_id = found.get("PREQUEL", ("", "None"))
+    sequel_line, sequel_id = found.get("SEQUEL", ("", "None"))
     return prequel_line, prequel_id, sequel_line, sequel_id
+
+
+def _entry_progress_suffix(list_entry: dict[str, Any], media_type: str | None) -> str:
+    """", 12EPs watched" / ", 30 Chapters read", or "" before any progress."""
+    entry_progress = list_entry.get("progress") or 0
+    if entry_progress <= 0:
+        return ""
+    unit = " Chapters read" if media_type == "MANGA" else "EPs watched"
+    return f", {entry_progress}{unit}"
+
+
+def _user_data_line(bullet: str, ui_labels: dict[str, str], value: str, trailing_newline: bool) -> str:
+    line = f"{bullet}**{ui_labels['user_data']}:** `{value}`"
+    return f"{line}\n" if trailing_newline else f"\n{line}"
 
 
 def _format_user_entry(
@@ -176,24 +217,15 @@ def _format_user_entry(
         return False, "", ""
     list_entry = media_data.get("mediaListEntry")
     if not isinstance(list_entry, dict):
-        if fav_suffix:
-            line = f"{bullet}**{ui_labels['user_data']}:** `{fav_suffix.lstrip(', ')}`"
-            formatted = f"{line}\n" if trailing_newline else f"\n{line}"
-            return False, "", formatted
-        return False, "", ""
+        if not fav_suffix:
+            return False, "", ""
+        return False, "", _user_data_line(bullet, ui_labels, fav_suffix.lstrip(", "), trailing_newline)
     entry_score = list_entry.get("score")
-    entry_progress = list_entry.get("progress") or 0
-    if entry_progress > 0:
-        unit = " Chapters read" if media_data.get("type") == "MANGA" else "EPs watched"
-        progress_suffix = f", {entry_progress}{unit}"
-    else:
-        progress_suffix = ""
+    progress_suffix = _entry_progress_suffix(list_entry, media_data.get("type"))
     score_suffix = f" and scored {entry_score}" if entry_score else ""
     entry_status = list_entry.get("status") or "UNKNOWN"
-    entry_id = list_entry.get("id", "")
-    line = f"{bullet}**{ui_labels['user_data']}:** `{entry_status}{progress_suffix}{fav_suffix}{score_suffix}`"
-    formatted = f"{line}\n" if trailing_newline else f"\n{line}"
-    return True, entry_id, formatted
+    value = f"{entry_status}{progress_suffix}{fav_suffix}{score_suffix}"
+    return True, list_entry.get("id", ""), _user_data_line(bullet, ui_labels, value, trailing_newline)
 
 
 def _format_airing_status(
@@ -215,24 +247,13 @@ def _format_airing_status(
     return f"{bullet}**{ui_labels['status']}:** `{status}{eps_suffix}`"
 
 
-async def _format_anime_card(
+def _anime_optional_lines(
     media_data: dict[str, Any],
-    auth: bool,
-    compact_name: bool = False,
-):
-    """Build the formatted caption, banner URL, metadata list, and prequel/sequel IDs for an anime."""
-    media_id = media_data.get("id")
-    mal_id = media_data.get("idMal") or "N/A"
-    media_format = media_data.get("format") or "N/A"
-    duration = media_data.get("duration")
-    country_flag = country_to_flag(media_data.get("countryOfOrigin"))
-    source = media_data.get("source") or "N/A"
-    is_adult = bool(media_data.get("isAdult"))
-    site_url = media_data.get("siteUrl") or f"https://anilist.co/anime/{media_id}"
+    bullet: str,
+    ui_labels: dict[str, str],
+) -> tuple[str, str, str, str]:
+    """The score, tags, genres and duration lines of an anime card ("" when absent)."""
     score = media_data.get("averageScore")
-
-    bullet, ui_labels = CARD_BULLET, CARD_LABELS
-
     score_line = f"\n{bullet}**{ui_labels['score']}:** `{score}%` 🌟" if score is not None else ""
     tag_names = [
         str(tag["name"])
@@ -243,6 +264,40 @@ async def _format_anime_card(
 
     genres = [str(g) for g in (media_data.get("genres") or []) if g]
     genres_line = f"\n{bullet}**{ui_labels['genres']}:** `{', '.join(genres)}`" if genres else ""
+
+    duration = media_data.get("duration")
+    duration_line = (
+        f"\n{bullet}**{ui_labels['duration']}:** `{duration} min/ep`"
+        if duration is not None
+        else ""
+    )
+    return score_line, tags_line, genres_line, duration_line
+
+
+def _trailer_link(trailer: Any) -> str:
+    """An HTML link to a YouTube trailer, or "N/A"."""
+    if isinstance(trailer, dict) and trailer.get("site") == "youtube" and trailer.get("id"):
+        return f"<a href='https://youtu.be/{trailer['id']}'>Trailer</a>"
+    return "N/A"
+
+
+async def _format_anime_card(
+    media_data: dict[str, Any],
+    auth: bool,
+    compact_name: bool = False,
+):
+    """Build the formatted caption, banner URL, metadata list, and prequel/sequel IDs for an anime."""
+    media_id = media_data.get("id")
+    mal_id = media_data.get("idMal") or "N/A"
+    media_format = media_data.get("format") or "N/A"
+    country_flag = country_to_flag(media_data.get("countryOfOrigin"))
+    source = media_data.get("source") or "N/A"
+    is_adult = bool(media_data.get("isAdult"))
+    site_url = media_data.get("siteUrl") or f"https://anilist.co/anime/{media_id}"
+
+    bullet, ui_labels = CARD_BULLET, CARD_LABELS
+
+    score_line, tags_line, genres_line, duration_line = _anime_optional_lines(media_data, bullet, ui_labels)
 
     is_fav = bool(media_data.get("isFavourite"))
     fav_suffix = ", ❤️" if is_fav else ""
@@ -259,19 +314,9 @@ async def _format_anime_card(
     )
     bot_user = _bot_username()
     synopsis_url = f"https://t.me/{bot_user}/?start=des_ANI_{media_id}_desc"
-    duration_line = (
-        f"\n{bullet}**{ui_labels['duration']}:** `{duration} min/ep`"
-        if duration is not None
-        else ""
-    )
     status_air = _format_airing_status(media_data, bullet, ui_labels)
 
-    trailer = media_data.get("trailer")
-    trailer_link = (
-        f"<a href='https://youtu.be/{trailer['id']}'>Trailer</a>"
-        if isinstance(trailer, dict) and trailer.get("site") == "youtube" and trailer.get("id")
-        else "N/A"
-    )
+    trailer_link = _trailer_link(media_data.get("trailer"))
     banner_url = f"https://img.anili.st/media/{media_id}"
 
     try:
@@ -364,6 +409,47 @@ async def get_anilist(
     return banner_url, [caption, has_next], meta
 
 
+async def _card_variables(
+    cache_db: Any,
+    kind: str,
+    qdb: str,
+    page: int | str,
+    media_id: int | None,
+) -> dict[str, Any] | None:
+    """Query variables for one title by ID, or for a page of a cached search (None if it expired)."""
+    if media_id is not None:  # one title by ID (a card redrawn after a list change)
+        return {"id": int(media_id), "page": 1}
+    search_term = await _resolve_cached_query(cache_db, qdb, kind)
+    if not search_term:
+        return None
+    return {"search": search_term, "page": max(1, int(page))}
+
+
+def _or_na(value: Any) -> Any:
+    """The value itself, or "N/A" when it is None (0 stays 0)."""
+    return value if value is not None else "N/A"
+
+
+async def _manga_description(raw_description: Any, media_id: Any) -> tuple[str, str]:
+    """(description cut to 500 chars and translated if configured, "more info" link if it was cut)."""
+    description, was_truncated = _clean_description(
+        raw_description,
+        max_length=500,
+        code_safe=True,
+    )
+    more_info_link = (
+        # AniList shares Media(id) across ANIME and MANGA, so `des_ANI_` resolves both cleanly.
+        f"[Click for more info](https://t.me/{_bot_username()}/?start=des_ANI_{media_id}_desc)"
+        if was_truncated
+        else ""
+    )
+    if description:
+        translated = await _translate_if_configured(description)
+        if translated:
+            description = translated.replace("`", "'")
+    return description, more_info_link
+
+
 async def get_manga(
     qdb: str,
     page: int | str,
@@ -373,13 +459,9 @@ async def get_manga(
     media_id: int | None = None,
 ):
     """Fetch paginated manga search results with sanitized description and user list metadata."""
-    if media_id is not None:  # one title by ID (a card redrawn after a list change)
-        variables: dict[str, Any] = {"id": int(media_id), "page": 1}
-    else:
-        search_term = await _resolve_cached_query(MANGA_DB, qdb, "manga")
-        if not search_term:
-            return list(_NOT_FOUND)
-        variables = {"search": search_term, "page": max(1, int(page))}
+    variables = await _card_variables(MANGA_DB, "manga", qdb, page, media_id)
+    if variables is None:
+        return list(_NOT_FOUND)
 
     response = await _query_anilist(
         MANGA_QUERY,
@@ -395,9 +477,9 @@ async def get_manga(
     manga = media_list[0]
     media_id = manga.get("id")
     status = manga.get("status") or "N/A"
-    volumes = manga.get("volumes") if manga.get("volumes") is not None else "N/A"
-    chapters = manga.get("chapters") if manga.get("chapters") is not None else "N/A"
-    score = manga.get("averageScore") if manga.get("averageScore") is not None else "N/A"
+    volumes = _or_na(manga.get("volumes"))
+    chapters = _or_na(manga.get("chapters"))
+    score = _or_na(manga.get("averageScore"))
     site_url = manga.get("siteUrl") or f"https://anilist.co/manga/{media_id}"
     media_format = manga.get("format") or "N/A"
     source = manga.get("source") or "N/A"
@@ -405,21 +487,7 @@ async def get_manga(
     is_fav = bool(manga.get("isFavourite"))
     is_adult = bool(manga.get("isAdult"))
 
-    description, was_truncated = _clean_description(
-        manga.get("description"),
-        max_length=500,
-        code_safe=True,
-    )
-    more_info_link = (
-        # AniList shares Media(id) across ANIME and MANGA, so `des_ANI_` resolves both cleanly.
-        f"[Click for more info](https://t.me/{_bot_username()}/?start=des_ANI_{media_id}_desc)"
-        if was_truncated
-        else ""
-    )
-    if description:
-        translated = await _translate_if_configured(description)
-        if translated:
-            description = translated.replace("`", "'")
+    description, more_info_link = await _manga_description(manga.get("description"), media_id)
 
     bullet, ui_labels = CARD_BULLET, CARD_LABELS
 
@@ -450,8 +518,19 @@ async def get_manga(
     return banner_url, [caption, has_next, site_url], meta
 
 
-async def check_if_adult(id_: int | str) -> str:
-    """Return 'True' if the given AniList media ID is marked 18+ adult content, else 'False'."""
+async def check_if_adult(id_: int | str, *, fail_closed: bool = False) -> str:
+    """Return 'True' if the given AniList media ID is marked 18+ adult content, else 'False'.
+
+    With `fail_closed`, a failed lookup (an AniList error, or no isAdult flag in the
+    reply) counts as 18+ instead of safe.
+    """
     response = await _query_anilist(ISADULT, {"id": int(id_)}, auth=False)
-    media = (response.get("data") or {}).get("Media") or {}
+    media = (response.get("data") or {}).get("Media")
+    if fail_closed and (
+        response.get("errors")
+        or not isinstance(media, dict)
+        or not isinstance(media.get("isAdult"), bool)  # missing or null: unknown
+    ):
+        return "True"
+    media = media if isinstance(media, dict) else {}
     return "True" if bool(media.get("isAdult")) else "False"

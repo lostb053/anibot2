@@ -320,6 +320,8 @@ def _install_simple_stubs() -> None:
     if _missing("tracemoepy"):
         tracemoepy = _register("tracemoepy", types.ModuleType("tracemoepy"))
         tracemoepy.AsyncTrace = mock.MagicMock(name="AsyncTrace")
+        async_trace_mod = _register("tracemoepy.async_trace", types.ModuleType("tracemoepy.async_trace"))
+        async_trace_mod.AsyncTrace = tracemoepy.AsyncTrace
         errors_mod = _register("tracemoepy.errors", types.ModuleType("tracemoepy.errors"))
         errors_mod.ServerError = type("ServerError", (Exception,), {})
 
@@ -967,6 +969,23 @@ class TestOAuthState(unittest.TestCase):
         )
 
 
+class TestSettingsButtonBan(unittest.TestCase):
+    @async_test
+    async def test_banned_admin_is_ignored_without_an_answer(self):
+        from anibot.plugins import anilist_common
+
+        client = mock.MagicMock()
+        client.get_chat_member = mock.AsyncMock()
+        cq = mock.MagicMock()
+        cq.from_user.id = 777
+        cq.answer = mock.AsyncMock()
+        with mock.patch.object(anilist_common, "is_user_ignored", mock.AsyncMock(return_value=True)):
+            allowed = await anilist_common._require_callback_admin(client, cq, -100123)
+        self.assertFalse(allowed)
+        cq.answer.assert_not_awaited()
+        client.get_chat_member.assert_not_awaited()
+
+
 class TestOAuthCodeExchange(unittest.TestCase):
     def setUp(self):
         from anibot.plugins import anilist, anilist_common
@@ -1232,6 +1251,7 @@ class TestMediaToImage(unittest.TestCase):
             conversions.append(args)
             if convert_ok:
                 Path(args[-1]).write_bytes(b"img")
+            return ("", "", 0 if convert_ok else 1, 0)
 
         client.download_media = mock.AsyncMock(side_effect=download)
         replace = os.replace if replace_ok else mock.MagicMock(side_effect=OSError)
@@ -1244,13 +1264,22 @@ class TestMediaToImage(unittest.TestCase):
         edits = [c.args[0] for c in status.edit_text.await_args_list]
         leftovers = sorted(name.rsplit(".", 1)[-1] for name in os.listdir(tmp))
         suffix = os.path.splitext(result)[1] if result else None
+        lottie_svg = None
         for args in conversions:
-            # Every converter reads the downloaded file and writes the path that gets returned.
-            source, target = (args[-2], args[-1]) if len(args) > 3 else (args[0], args[2])
-            self.assertTrue(source.startswith(os.path.join(tmp, "")) and source.endswith(download_ext))
+            if args[0] == "lottie_convert.py":
+                # Animated stickers go Lottie -> SVG -> PNG (ffmpeg rasterizes the SVG).
+                self.assertEqual(args[:-2], ("lottie_convert.py", "--frame", "0", "-if", "lottie", "-of", "svg"))
+                source, lottie_svg = args[-2], args[-1]
+                self.assertTrue(source.startswith(os.path.join(tmp, "")) and source.endswith(download_ext))
+                continue
+            if args[0] == "ffmpeg":
+                self.assertEqual(args[args.index("-i") + 1], lottie_svg)
+                target = args[-1]
+            else:
+                # The other converters read the downloaded file and write the path that gets returned.
+                source, target = args[0], args[2]
+                self.assertTrue(source.startswith(os.path.join(tmp, "")) and source.endswith(download_ext))
             self.assertEqual(target if convert_ok else None, result)
-            if len(args) > 3:
-                self.assertEqual(args[:-2], ("lottie_convert.py", "--frame", "0", "-if", "lottie", "-of", "png"))
         return suffix, edits, leftovers, status.delete.await_count
 
     @staticmethod
@@ -1262,6 +1291,15 @@ class TestMediaToImage(unittest.TestCase):
     @staticmethod
     def _sticker(file_name="s.webp", animated=False, video=False):
         return SimpleNamespace(file_name=file_name, is_animated=animated, is_video=video)
+
+    def test_media_over_10_mb_is_not_downloaded(self):
+        big = self._replied(video=SimpleNamespace(file_size=self.convert.MAX_MEDIA_BYTES + 1))
+        suffix, edits, leftovers, _ = self._run(big)
+        self.assertIsNone(suffix)
+        self.assertEqual(edits, [self.convert.TOO_BIG_TEXT])
+        self.assertEqual(leftovers, [])
+        self.assertFalse(self.convert.media_too_big(SimpleNamespace(file_size=self.convert.MAX_MEDIA_BYTES)))
+        self.assertFalse(self.convert.media_too_big(object()))
 
     def test_branches(self):
         photo = self._replied(photo=object())
@@ -1622,7 +1660,7 @@ class TestTraceMoeFrames(unittest.TestCase):
             {"result": []},                            # frame 3: no match
         ])
         with mock.patch.object(tm, "get_session", mock.AsyncMock()), \
-                mock.patch.object(tm.tracemoepy, "AsyncTrace", return_value=tracer):
+                mock.patch.object(tm, "AsyncTrace", return_value=tracer):
             self.assertEqual(_drive(tm._search_frames(["f1", "f2", "f3"])), [[{"a": 1}]])
 
     def test_frame_timestamps_scale_with_duration(self):
@@ -1636,6 +1674,19 @@ class TestTraceMoeFrames(unittest.TestCase):
         self.assertEqual(frame_timestamps(10.0), [0.0, 2.0, 4.0, 6.0, 8.0, 9.9])
         self.assertEqual(len(frame_timestamps(5.0)), 4)
         self.assertEqual(len(frame_timestamps(5.01)), 6)
+
+
+class TestIsIntText(unittest.TestCase):
+    def test_only_what_int_accepts(self):
+        from anibot.utils.helper import is_int_text
+
+        for text in ("0", "154587"):
+            self.assertTrue(is_int_text(text))
+        for text in ("", "-5", "²", "1²", "１２", "--5", "5-", "1.0", " 5"):
+            self.assertFalse(is_int_text(text), text)
+        self.assertTrue(is_int_text("-5", signed=True))
+        for text in ("--5", "-", "-²"):
+            self.assertFalse(is_int_text(text, signed=True), text)
 
 
 class TestInlineThrottle(unittest.TestCase):
@@ -2618,6 +2669,41 @@ class TestDataParserAsync(unittest.TestCase):
         ):
             with _patch_dp("_query_anilist", mock.AsyncMock(return_value=response)):
                 self.assertEqual(await self.dp.check_if_adult(101), expected)
+
+    @async_test
+    async def test_update_anilist_reports_failed_mutations(self):
+        for req, payload, expected in (
+            ("lsas", {"id": 1}, "ok"),
+            ("lsas", None, "failed"),
+            ("lsus", [{"id": 1}], "ok"),
+            ("lsus", [], "failed"),
+            ("dlt", {"deleted": True}, "ok"),
+            ("dlt", {"deleted": False}, "failed"),
+            ("dlt", None, "failed"),
+        ):
+            field = {"lsas": "SaveMediaListEntry", "lsus": "UpdateMediaListEntries"}.get(
+                req, "DeleteMediaListEntry"
+            )
+            response = {"data": {field: payload}}
+            with _patch_dp("_query_anilist", mock.AsyncMock(return_value=response)):
+                result = await self.dp.update_anilist(5, req, 9, eid=7, status="CURRENT")
+            self.assertEqual(result, expected, (req, payload))
+
+    @async_test
+    async def test_check_if_adult_fail_closed(self):
+        for response, expected in (
+            ({"data": None, "errors": [{"message": "x"}]}, "True"),
+            ({}, "True"),
+            ({"data": {"Media": None}}, "True"),
+            ({"data": {"Media": {}}}, "True"),
+            ({"data": {"Media": {"isAdult": None}}}, "True"),
+            ({"data": {"Media": {"isAdult": False}}}, "False"),
+            ({"data": {"Media": {"isAdult": True}}}, "True"),
+        ):
+            with _patch_dp("_query_anilist", mock.AsyncMock(return_value=response)):
+                self.assertEqual(
+                    await self.dp.check_if_adult(101, fail_closed=True), expected
+                )
 
     @async_test
     async def test_get_scheduled_empty_and_error(self):
@@ -3864,6 +3950,42 @@ class TestWebApp(unittest.TestCase):
         self.assertIsNone(verify(future, self.SIGNING_KEY, now=self.now))
         self.assertEqual(verify(future, self.SIGNING_KEY, now=self.now + 3500)["id"], 42)
 
+    def test_banned_user_is_refused_before_any_query(self):
+        query = mock.AsyncMock()
+        banned = mock.AsyncMock(return_value=True)
+        with mock.patch.object(self.wa.time, "time", return_value=self.now + 5):
+            result = _drive(self.wa.handle_api_call(
+                "search", self.init, {}, self.SIGNING_KEY, query, mock.AsyncMock(), None, banned
+            ))
+        self.assertEqual(result, (403, {"error": "Forbidden"}))
+        banned.assert_awaited_once_with(42)
+        query.assert_not_awaited()
+
+    def test_required_ids_and_non_finite_numbers_are_rejected(self):
+        query = mock.AsyncMock()
+        self.assertEqual(self.call("media", {}, query), (400, {"error": "Invalid id"}))
+        self.assertEqual(self.call("character", {}, query), (400, {"error": "Invalid id"}))
+        self.assertEqual(
+            self.call("save", {"status": "CURRENT"}, query, linked=True),
+            (400, {"error": "Invalid mediaId"}),
+        )
+        self.assertEqual(self.call("media", {"id": float("inf")}, query), (400, {"error": "Invalid id"}))
+        query.assert_not_awaited()
+
+    def test_anilist_outage_is_a_json_502(self):
+        import aiohttp
+
+        query = mock.AsyncMock(side_effect=aiohttp.ClientError())
+        self.assertEqual(
+            self.call("media", {"id": 1}, query),
+            (502, {"error": "AniList is temporarily unreachable."}),
+        )
+
+    def test_media_does_not_fall_back_on_other_errors(self):
+        query = mock.AsyncMock(return_value={"errors": [{"message": "Internal Server Error"}], "data": None})
+        self.assertEqual(self.call("media", {"id": 1}, query)[0], 502)
+        query.assert_awaited_once()
+
     def test_rejects_unsigned_unknown_and_malformed_calls(self):
         query = mock.AsyncMock()
         self.assertEqual(self.call("search", {}, query, init="hash=abc")[0], 401)
@@ -4726,7 +4848,7 @@ class TestRichMessages(unittest.TestCase):
             self.assertTrue(_drive(tm._match_is_adult(21, None)))
             self.assertFalse(_drive(tm._match_is_adult(21, False)))
             self.assertFalse(_drive(tm._match_is_adult(None, None)))
-        lookup.assert_awaited_once_with(21)
+        lookup.assert_awaited_once_with(21, fail_closed=True)
 
     def test_airing_and_section_banners_remember_adult_media(self):
         from anibot.utils.data_parser import _core
@@ -5203,7 +5325,7 @@ class TestRichMessages(unittest.TestCase):
 
         from anibot.plugins import anilist, anilist_common
 
-        for helper_name in ("cache_get", "cache_set"):
+        for helper_name in ("cache_delete", "cache_get", "cache_set"):
             patcher = mock.patch.object(anilist_common, helper_name, mock.AsyncMock(return_value=None))
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -5249,7 +5371,7 @@ class TestRichMessages(unittest.TestCase):
 
         from anibot.plugins import anilist, anilist_common
 
-        for helper_name in ("cache_get", "cache_set"):
+        for helper_name in ("cache_delete", "cache_get", "cache_set"):
             patcher = mock.patch.object(anilist_common, helper_name, mock.AsyncMock(return_value=None))
             patcher.start()
             self.addCleanup(patcher.stop)

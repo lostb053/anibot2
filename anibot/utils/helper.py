@@ -12,7 +12,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from functools import wraps
 from io import BytesIO
-from time import monotonic, time
+from time import monotonic
 from traceback import format_exc
 from typing import Any, cast
 from uuid import uuid4
@@ -413,7 +413,7 @@ def _checked_cb(callback_data: str) -> str:
 
 async def _record_spam_and_check_ban(user_id: int) -> str | None:
     """Track timestamps in a 10s sliding window; return 'ban' at >=10 events or 'warn' at 7."""
-    now = time()
+    now = monotonic()
     history = USER_RATE_LIMITS.get(user_id)
     if not isinstance(history, deque):
         history = deque()
@@ -423,13 +423,15 @@ async def _record_spam_and_check_ban(user_id: int) -> str | None:
     USER_RATE_LIMITS[user_id] = history
     count = len(history)
     if count >= 10:
-        await IGNORE.update_one(
+        result = await IGNORE.update_one(
             {"_id": user_id},
             {"$setOnInsert": {"_id": user_id}},
             upsert=True,
         )
         _IGNORED_TTL_CACHE[user_id] = (True, monotonic() + _GUARD_CACHE_TTL)
-        await clog("ANIBOT", f"UserID: {user_id}", "BAN")
+        # A burst can reach the limit in several handlers at once: log the ban once.
+        if getattr(result, "upserted_id", None) is not None:
+            await clog("ANIBOT", f"UserID: {user_id}", "BAN")
         return "ban"
     if count == 7:
         await clog("ANIBOT", f"UserID: {user_id}", "SPAM")
@@ -611,11 +613,21 @@ def control_user(func):
         user_id = extract_user_id(message)
         if await is_user_ignored(user_id):
             return
+        # A /connect-ed channel or anonymous admin acts for the user who connected
+        # it, so that user's ban and spam count apply too.
+        connected_uid = (
+            None
+            if getattr(message, "from_user", None)
+            else await get_user_from_channel(user_id)
+        )
+        if connected_uid is not None and await is_user_ignored(connected_uid):
+            return
         msg_text = message.text or message.caption or ""
         raw_cmd = _extract_raw_cmd(msg_text)
         if await _command_disabled_here(message, raw_cmd):
             return
-        if await _spam_blocked(message, user_id):
+        spam_id = connected_uid if connected_uid is not None else user_id
+        if await _spam_blocked(message, spam_id):
             return
         reply_msg = (
             message.reply_to_message if func.__name__ == "reverse_search_cmd" else None

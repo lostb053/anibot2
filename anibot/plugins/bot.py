@@ -67,7 +67,6 @@ from ..utils.helper import (
     OWNER_ONLY,
     PRIVATE_ONLY,
     SFW_GROUPS,
-    USER_RATE_LIMITS,
     callback_text,
     chat_id_of,
     chunk_lines,
@@ -545,8 +544,10 @@ async def _handle_start_deeplink(
         await _send_webapp_button(message)
         return True
     if payload in ("auth", "logout"):
-        USER_RATE_LIMITS.pop(user_id, None)
-        await (auth_link_cmd if payload == "auth" else logout_cmd)(client, message)
+        # /start already passed the ban and spam checks: run the body directly so
+        # this one message is not counted twice.
+        handler = auth_link_cmd if payload == "auth" else logout_cmd
+        await handler.__wrapped__(client, message)
         return True
     if payload.startswith("code_"):
         await _start_code_link(message, user_id, payload.split("_", 1)[1])

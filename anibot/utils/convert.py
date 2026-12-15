@@ -14,21 +14,20 @@ from .helper import (
     rand_key,
 )
 
-
 # ffmpeg, ffprobe and lottie_convert.py finish in seconds on real media; a crafted
 # file must not keep one running for good.
 SUBPROCESS_TIMEOUT = 60.0
 
 
 async def communicate_or_kill(
-    process: asyncio.subprocess.Process, timeout: float = SUBPROCESS_TIMEOUT
+    process: asyncio.subprocess.Process, seconds: float = SUBPROCESS_TIMEOUT
 ) -> tuple[bytes, bytes]:
     """`process.communicate()`, killing the process if it times out or the caller is cancelled.
 
     Raises TimeoutError on timeout.
     """
     try:
-        return await asyncio.wait_for(process.communicate(), timeout)
+        return await asyncio.wait_for(process.communicate(), seconds)
     except BaseException:
         if process.returncode is None:
             with suppress(ProcessLookupError):

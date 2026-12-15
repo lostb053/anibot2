@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Protocol
 from urllib.parse import parse_qsl
 
+import aiohttp
 from aiohttp import web
 
 INIT_DATA_MAX_AGE = 24 * 3600
@@ -114,7 +115,7 @@ def _int(body: dict, key: str, low: int, high: int, default: int | None = None) 
         raise ApiError(f"Invalid {key}")
     try:
         number = int(value)
-    except ValueError as exc:
+    except (ValueError, OverflowError) as exc:  # OverflowError: JSON Infinity
         raise ApiError(f"Invalid {key}") from exc
     if not low <= number <= high:
         raise ApiError(f"{key} out of range")
@@ -331,9 +332,14 @@ def _visible_recommendations(media: dict, adult: bool) -> list[dict]:
 async def op_media(body: dict, user_id: int, query: QueryFn, adult: bool = False) -> dict:
     """One title's details, with the user's list entry when linked; 18+ data hidden unless opted in."""
     media_id = _int(body, "id", 1, 10**9)
-    media = _data_or_raise(
-        await query(MEDIA_QUERY, {"id": media_id}, auth=True, user=user_id)
-    ).get("Media")
+    if media_id is None:
+        raise ApiError("Invalid id")
+    response = await query(MEDIA_QUERY, {"id": media_id}, auth=True, user=user_id)
+    if response.get("errors") and response.get("data") is None:
+        # AniList refuses the whole request when the stored token was revoked or
+        # expired: show the public details, without the user's list entry.
+        response = await query(MEDIA_QUERY, {"id": media_id})
+    media = _data_or_raise(response).get("Media")
     if not media:
         raise ApiError("Not found", status=404)
     if media.get("isAdult") and not adult:
@@ -347,6 +353,8 @@ async def op_media(body: dict, user_id: int, query: QueryFn, adult: bool = False
 async def op_character(body: dict, _user_id: int, query: QueryFn, adult: bool = False) -> dict:
     """One character's details and the titles they appear in."""
     char_id = _int(body, "id", 1, 10**9)
+    if char_id is None:
+        raise ApiError("Invalid id")
     character = _data_or_raise(await query(CHARACTER_QUERY, {"id": char_id})).get("Character")
     if not character:
         raise ApiError("Not found", status=404)
@@ -463,7 +471,10 @@ async def op_save(body: dict, user_id: int, query: QueryFn, is_linked) -> dict:
     """Create or update the linked user's list entry (status, progress, and/or 0-10 score)."""
     if not await is_linked(user_id):
         raise ApiError(_NOT_LINKED, status=401)
-    variables: dict[str, Any] = {"mediaId": _int(body, "mediaId", 1, 10**9)}
+    media_id = _int(body, "mediaId", 1, 10**9)
+    if media_id is None:
+        raise ApiError("Invalid mediaId")
+    variables: dict[str, Any] = {"mediaId": media_id}
     status = _choice(body, "status", LIST_STATUSES)
     progress = _int(body, "progress", 0, 100000)
     score = body.get("score")
@@ -583,7 +594,20 @@ async def handle_api_call(
             result = await ACCOUNT_OPS[op](body, user["id"], query, is_linked)
     except ApiError as exc:
         return exc.status, {"error": str(exc)}
+    except (aiohttp.ClientError, TimeoutError):
+        return 502, {"error": "AniList is temporarily unreachable."}
     return 200, result
+
+
+# Telegram shows the page inside its own frame, so no frame-ancestors or
+# X-Frame-Options here. No Referer goes to the image hosts the page loads from.
+_PAGE_HEADERS = {
+    "Cache-Control": "no-cache",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+    "Content-Security-Policy": "object-src 'none'; base-uri 'none'",
+}
+_API_HEADERS = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
 
 
 def register_routes(
@@ -612,7 +636,7 @@ def register_routes(
         return web.Response(
             text=page_cache[0],
             content_type="text/html",
-            headers={"Cache-Control": "no-cache"},
+            headers=_PAGE_HEADERS,
         )
 
     async def api(request: web.Request) -> web.Response:
@@ -630,7 +654,7 @@ def register_routes(
             prefs,
             is_banned,
         )
-        return web.json_response(payload, status=status)
+        return web.json_response(payload, status=status, headers=_API_HEADERS)
 
     app.router.add_get("/app", index)
     app.router.add_get("/app/", index)

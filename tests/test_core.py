@@ -3909,6 +3909,38 @@ class TestWebApp(unittest.TestCase):
         banned.assert_awaited_once_with(42)
         query.assert_not_awaited()
 
+    def test_required_ids_and_non_finite_numbers_are_rejected(self):
+        query = mock.AsyncMock()
+        self.assertEqual(self.call("media", {}, query), (400, {"error": "Invalid id"}))
+        self.assertEqual(self.call("character", {}, query), (400, {"error": "Invalid id"}))
+        self.assertEqual(
+            self.call("save", {"status": "CURRENT"}, query, linked=True),
+            (400, {"error": "Invalid mediaId"}),
+        )
+        self.assertEqual(self.call("media", {"id": float("inf")}, query), (400, {"error": "Invalid id"}))
+        query.assert_not_awaited()
+
+    def test_anilist_outage_is_a_json_502(self):
+        import aiohttp
+
+        query = mock.AsyncMock(side_effect=aiohttp.ClientError())
+        self.assertEqual(
+            self.call("media", {"id": 1}, query),
+            (502, {"error": "AniList is temporarily unreachable."}),
+        )
+
+    def test_media_falls_back_to_public_query_on_rejected_token(self):
+        media = {"id": 1, "isAdult": False, "mediaListEntry": None}
+        query = mock.AsyncMock(side_effect=[
+            {"errors": [{"message": "Invalid token"}], "data": None},
+            {"data": {"Media": media}},
+        ])
+        status, body = self.call("media", {"id": 1}, query)
+        self.assertEqual(status, 200)
+        self.assertEqual(body["media"]["id"], 1)
+        self.assertEqual(query.await_args_list[1].args[1], {"id": 1})
+        self.assertNotIn("auth", query.await_args_list[1].kwargs)
+
     def test_rejects_unsigned_unknown_and_malformed_calls(self):
         query = mock.AsyncMock()
         self.assertEqual(self.call("search", {}, query, init="hash=abc")[0], 401)

@@ -862,27 +862,30 @@ async def query_anilist_graphql(
     payload = {"query": query, "variables": vars_}
     for attempt in range(2):
         async with session.post(url, json=payload, headers=headers) as resp:
-            if resp.status in (429, 502, 503, 504) and attempt == 0:
-                retry_header = resp.headers.get("Retry-After", "2")
-                delay = min(max(int(retry_header) if retry_header.isdigit() else 2, 1), 5)
-                await asyncio.sleep(delay)
-                continue
-            try:
-                data = await resp.json(content_type=None)
-            except (ContentTypeError, ValueError):  # ValueError covers JSONDecodeError
-                return {
-                    "errors": [
-                        {"message": f"AniList API error (HTTP {resp.status})"}
-                    ],
-                    "data": {},
-                }
-            if isinstance(data, dict):
-                return data
-            return {
-                "errors": [{"message": "Unexpected AniList API response"}],
-                "data": {},
-            }
+            if resp.status not in (429, 502, 503, 504) or attempt == 1:
+                return await _anilist_json(resp)
+            retry_header = resp.headers.get("Retry-After", "2")
+        # Wait outside the request, so the pooled connection is free meanwhile.
+        delay = min(max(int(retry_header) if retry_header.isdigit() else 2, 1), 5)
+        await asyncio.sleep(delay)
     return {"errors": [{"message": "AniList API unavailable"}], "data": {}}
+
+
+async def _anilist_json(resp) -> dict:
+    """The JSON body of an AniList reply, or an `errors` dict when it isn't a JSON object."""
+    try:
+        data = await resp.json(content_type=None)
+    except (ContentTypeError, ValueError):  # ValueError covers JSONDecodeError
+        return {
+            "errors": [{"message": f"AniList API error (HTTP {resp.status})"}],
+            "data": {},
+        }
+    if isinstance(data, dict):
+        return data
+    return {
+        "errors": [{"message": "Unexpected AniList API response"}],
+        "data": {},
+    }
 
 
 _COUNTRY_FLAGS = {

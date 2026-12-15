@@ -2639,6 +2639,21 @@ class TestDataParserAsync(unittest.TestCase):
                 self.assertEqual(await self.dp.check_if_adult(101), expected)
 
     @async_test
+    async def test_check_if_adult_fail_closed(self):
+        for response, expected in (
+            ({"data": None, "errors": [{"message": "x"}]}, "True"),
+            ({}, "True"),
+            ({"data": {"Media": None}}, "True"),
+            ({"data": {"Media": {}}}, "True"),
+            ({"data": {"Media": {"isAdult": False}}}, "False"),
+            ({"data": {"Media": {"isAdult": True}}}, "True"),
+        ):
+            with _patch_dp("_query_anilist", mock.AsyncMock(return_value=response)):
+                self.assertEqual(
+                    await self.dp.check_if_adult(101, fail_closed=True), expected
+                )
+
+    @async_test
     async def test_get_scheduled_empty_and_error(self):
         self.dp._SCHEDULE_CACHE.clear()
         down = {"errors": [{"message": "AniList API is temporarily unreachable."}]}
@@ -4756,7 +4771,7 @@ class TestRichMessages(unittest.TestCase):
             self.assertTrue(_drive(tm._match_is_adult(21, None)))
             self.assertFalse(_drive(tm._match_is_adult(21, False)))
             self.assertFalse(_drive(tm._match_is_adult(None, None)))
-        lookup.assert_awaited_once_with(21)
+        lookup.assert_awaited_once_with(21, fail_closed=True)
 
     def test_airing_and_section_banners_remember_adult_media(self):
         from anibot.utils.data_parser import _core

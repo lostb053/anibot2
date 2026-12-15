@@ -177,9 +177,9 @@ async def _last_seen_mark(coll, feed: BeautifulSoup | None, with_guid: bool = Tr
 async def _update_seed(coll, feed: BeautifulSoup) -> None:
     """Replace the stored high-water mark with the feed's newest item.
 
-    The new mark is inserted before the old one is deleted, so a crash in between
-    leaves two marks rather than none. This is not atomic: with two marks,
-    `find_one()` may return either one on the next run.
+    The new mark is upserted before the other marks are deleted, so a crash in
+    between leaves two marks rather than none, and the next run still converges
+    on one: upserting a mark that already exists can't raise DuplicateKeyError.
     """
     first_item = feed.find("item")
     if not first_item:
@@ -188,14 +188,8 @@ async def _update_seed(coll, feed: BeautifulSoup) -> None:
         "_id": str(first_item.find("title")),
         "guid": str(first_item.find("guid")),
     }
-    existing = await coll.find_one()
-    if existing is None:
-        await coll.insert_one(new_doc)
-    elif existing.get("_id") == new_doc["_id"]:
-        await coll.replace_one({"_id": existing["_id"]}, new_doc, upsert=True)
-    else:
-        await coll.insert_one(new_doc)
-        await coll.delete_one({"_id": existing["_id"]})
+    await coll.replace_one({"_id": new_doc["_id"]}, new_doc, upsert=True)
+    await coll.delete_many({"_id": {"$ne": new_doc["_id"]}})
 
 
 def _is_dead_chat_error(exc: Exception) -> bool:

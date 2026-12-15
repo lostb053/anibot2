@@ -127,7 +127,7 @@ async def _match_is_adult(anilist_id: int | None, inline_adult: bool | None) -> 
     if anilist_id is None:
         return False
     try:
-        return await check_if_adult(int(anilist_id)) == "True"
+        return await check_if_adult(int(anilist_id), fail_closed=True) == "True"
     except Exception as exc:
         logger.warning("Failed 18+ check for anime %s, failing closed: %s", anilist_id, exc)
         return True

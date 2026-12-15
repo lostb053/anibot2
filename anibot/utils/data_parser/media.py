@@ -486,8 +486,17 @@ async def get_manga(
     return banner_url, [caption, has_next, site_url], meta
 
 
-async def check_if_adult(id_: int | str) -> str:
-    """Return 'True' if the given AniList media ID is marked 18+ adult content, else 'False'."""
+async def check_if_adult(id_: int | str, *, fail_closed: bool = False) -> str:
+    """Return 'True' if the given AniList media ID is marked 18+ adult content, else 'False'.
+
+    With `fail_closed`, a failed lookup (an AniList error, or no isAdult flag in the
+    reply) counts as 18+ instead of safe.
+    """
     response = await _query_anilist(ISADULT, {"id": int(id_)}, auth=False)
-    media = (response.get("data") or {}).get("Media") or {}
+    media = (response.get("data") or {}).get("Media")
+    if fail_closed and (
+        response.get("errors") or not isinstance(media, dict) or "isAdult" not in media
+    ):
+        return "True"
+    media = media if isinstance(media, dict) else {}
     return "True" if bool(media.get("isAdult")) else "False"

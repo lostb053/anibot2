@@ -1295,9 +1295,13 @@ async def migrate_group_settings(old_id: int, new_id: int) -> int:
             doc = await collection.find_one({"_id": old_id})
             if doc is None:
                 continue
+            # Marker collections hold `{"_id": chat_id}` only; an empty $setOnInsert
+            # is rejected by MongoDB before 5.0, so fall back to setting the ID.
             fields = {key: value for key, value in doc.items() if key != "_id"}
             await collection.update_one(
-                {"_id": new_id}, {"$setOnInsert": fields}, upsert=True
+                {"_id": new_id},
+                {"$setOnInsert": fields or {"_id": new_id}},
+                upsert=True,
             )
             await collection.delete_one({"_id": old_id})
             moved += 1
@@ -1308,6 +1312,7 @@ async def migrate_group_settings(old_id: int, new_id: int) -> int:
             await GROUP_MIGRATIONS.delete_one({"_id": old_id})
         raise
     finally:
+        forget_known_group(old_id)
         for chat_id in (old_id, new_id):
             invalidate_sfw_cache(chat_id)
             invalidate_spoiler_cache(chat_id)

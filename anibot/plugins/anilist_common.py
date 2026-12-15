@@ -49,6 +49,7 @@ from ..utils.helper import (
     clog,
     get_user_from_channel,
     is_sfw_chat,
+    is_user_ignored,
     nsfw_spoiler,
     rand_key,
     resolve_users,
@@ -398,11 +399,13 @@ def _is_result_adult(result: tuple | list) -> bool:
 async def _require_callback_admin(
     client: Client, callback_query: CallbackQuery, chat_id: int
 ) -> bool:
-    """Verify the callback clicker is a bot OWNER or group admin/owner."""
+    """Verify the callback clicker is a bot OWNER or group admin/owner. Banned users are ignored."""
     if not callback_query.from_user:
         await callback_query.answer()
         return False
     clicker_id = callback_query.from_user.id
+    if await is_user_ignored(clicker_id):
+        return False  # same as check_user: no answer at all for a banned user
     if clicker_id in OWNER:
         return True
     try:

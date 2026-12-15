@@ -35,6 +35,8 @@ COPY requirements.txt .
 # The venv belongs to appuser so /restart can reinstall changed requirements at runtime.
 # The stamp records which requirements.txt is installed; scripts/self_update.py compares it.
 RUN pip install --no-cache-dir -r requirements.txt
+# pipefail: a failed sha256sum must fail the build, not leave an empty stamp behind cut.
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 RUN sha256sum requirements.txt | cut -d' ' -f1 > /opt/venv/.anibot-requirements.sha256 \
     && chown -R 10001:10001 /opt/venv
 

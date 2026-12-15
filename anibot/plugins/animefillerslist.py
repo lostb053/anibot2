@@ -68,7 +68,7 @@ def _filler_rich_html(title: str, result: dict | None) -> str:
 
 
 @on_command("fillers")
-async def fillers_cmd(client: Client, message: Message):
+async def fillers_cmd(_client: Client, message: Message):
     """Search anime filler episodes from animefillerlist.com."""
     user_id = extract_user_id(message)
     args = (message.text or message.caption or "").split(None, 1)
@@ -122,7 +122,7 @@ async def fillers_cmd(client: Client, message: Message):
 
 
 @on_button(r"^fill_(.*)")
-async def filler_btn(client: Client, cq: CallbackQuery):
+async def filler_btn(_client: Client, cq: CallbackQuery):
     """Display filler breakdown for a selected anime from the search list."""
     parts = callback_text(cq).split("_")
     if len(parts) < 3:

@@ -77,7 +77,7 @@ def _quote_rich_html(quote_data: dict) -> str:
 
 
 @on_command("quote")
-async def quote(client: Client, message: Message):
+async def quote(_client: Client, message: Message):
     """Send a random anime quote with a Refresh button."""
     quote_data = await _fetch_quote()
     if not quote_data:
@@ -95,7 +95,7 @@ async def quote(client: Client, message: Message):
 
 
 @on_button(r"^quoteref_(.*)")
-async def quote_btn(client: Client, cq: CallbackQuery):
+async def quote_btn(_client: Client, cq: CallbackQuery):
     """Refresh the displayed anime quote in place."""
     user_id = callback_text(cq).split("_")[-1]
     quote_data = await _fetch_quote()

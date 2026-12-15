@@ -67,57 +67,52 @@ def _preview_url(entry: dict) -> str | None:
     return video if is_http_url(video) else None
 
 
+def _title_line(titles: dict) -> str:
+    """Primary title, with the native one in backticks when it differs."""
+    primary_title = titles.get("english") or titles.get("romaji") or titles.get("native") or "Unknown"
+    native_title = titles.get("native")
+    if native_title and native_title != primary_title:
+        return f"{primary_title} (`{native_title}`)"
+    return f"{primary_title}"
+
+
+def _entry_anilist_fields(entry: dict) -> tuple[int | None, str, bool | None]:
+    """(AniList ID, title line, trace.moe's 18+ flag) from a result's `anilist` field.
+
+    trace.moe sends either the full AniList object or just its ID.
+    """
+    anilist_info = entry.get("anilist")
+    if isinstance(anilist_info, dict):
+        is_adult = anilist_info.get("isAdult")
+        return (
+            anilist_info.get("id"),
+            _title_line(anilist_info.get("title") or {}),
+            is_adult if isinstance(is_adult, bool) else None,
+        )
+    anilist_id = anilist_info if isinstance(anilist_info, int) else None
+    return anilist_id, str(entry.get("filename") or "Unknown"), None
+
+
+def _similarity_text(entry: dict) -> str:
+    """Similarity as a percentage with two decimals ("0.00" when missing or bad)."""
+    try:
+        return f"{float(entry.get('similarity', 0)) * 100:.2f}"
+    except (TypeError, ValueError):
+        return "0.00"
+
+
 def _extract_entry_details(entry: dict) -> tuple[str, int | None, str | None, bool | None]:
     """Return (caption, anilist_id, preview_video_url, inline_is_adult) from a trace.moe result."""
-    anilist_info = entry.get("anilist")
-    anilist_id: int | None = None
-    inline_adult: bool | None = None
-
-    if isinstance(anilist_info, dict):
-        anilist_id = anilist_info.get("id")
-        titles = anilist_info.get("title") or {}
-        primary_title = (
-            titles.get("english")
-            or titles.get("romaji")
-            or titles.get("native")
-            or "Unknown"
-        )
-        native_title = titles.get("native")
-        title_line = (
-            f"{primary_title} (`{native_title}`)"
-            if native_title and native_title != primary_title
-            else f"{primary_title}"
-        )
-        if isinstance(anilist_info.get("isAdult"), bool):
-            inline_adult = anilist_info["isAdult"]
-    else:
-        if isinstance(anilist_info, int):
-            anilist_id = anilist_info
-        title_line = str(entry.get("filename") or "Unknown")
-
-    try:
-        similarity_str = f"{float(entry.get('similarity', 0)) * 100:.2f}"
-    except (TypeError, ValueError):
-        similarity_str = "0.00"
-
+    anilist_id, title_line, inline_adult = _entry_anilist_fields(entry)
     episode = entry.get("episode")
     episode_str = str(episode) if episode is not None else "?"
-    if anilist_id is None:
-        id_str = "`N/A`"
-    else:
-        # Deep link opens the bot's own anime card; fall back to AniList when BOT_NAME is unset.
-        bot_username = BOT_NAME.lstrip("@")
-        card_url = (
-            f"https://t.me/{bot_username}?start=anime_{anilist_id}"
-            if bot_username
-            else f"https://anilist.co/anime/{anilist_id}"
-        )
-        id_str = f"[{anilist_id}]({card_url})"
+    # Deep link opens the bot's own anime card; falls back to AniList when BOT_NAME is unset.
+    id_str = "`N/A`" if anilist_id is None else f"[{anilist_id}]({_card_url(anilist_id)})"
 
     caption = (
         f"**Title**: {title_line}\n"
         f"**Anilist ID:** {id_str}\n"
-        f"**Similarity**: `{similarity_str}`\n"
+        f"**Similarity**: `{_similarity_text(entry)}`\n"
         f"**Episode**: `{episode_str}`"
     )
     return caption, anilist_id, _preview_url(entry), inline_adult
@@ -155,6 +150,10 @@ async def _match_spoiler(
     return await nsfw_spoiler(update, await _match_is_adult(anilist_id, inline_adult))
 
 
+def _trace_cb(page_idx: int, frame_idx: int, cache_key: str, user_id: int | str) -> str:
+    return f"tracech_{page_idx}_{frame_idx}_{cache_key}_{user_id}"
+
+
 def _build_trace_buttons(
     anilist_id: int | None,
     is_nsfw_blocked: bool,
@@ -168,39 +167,30 @@ def _build_trace_buttons(
     """Build navigation, frame-switch, and AniList link buttons for trace.moe results."""
     rows: list[list[InlineKeyboardButton]] = []
     if not is_nsfw_blocked and anilist_id is not None:
-        rows.append(
-            [
-                InlineKeyboardButton(
-                    "More Info",
-                    url=f"https://anilist.co/anime/{anilist_id}",
-                )
-            ]
-        )
+        rows.append([InlineKeyboardButton("More Info", url=f"https://anilist.co/anime/{anilist_id}")])
+
+    def page_cb(page: int) -> str | None:
+        return _trace_cb(page, frame_idx, cache_key, user_id) if 0 <= page < total_results else None
 
     results_row = nav_row(
-        f"tracech_{page_idx - 1}_{frame_idx}_{cache_key}_{user_id}" if page_idx > 0 else None,
-        f"tracech_{page_idx + 1}_{frame_idx}_{cache_key}_{user_id}"
-        if page_idx + 1 < total_results
-        else None,
+        page_cb(page_idx - 1),
+        page_cb(page_idx + 1),
         prev_label="Back",
-        first_cb=f"tracech_0_{frame_idx}_{cache_key}_{user_id}",
-        last_cb=f"tracech_{total_results - 1}_{frame_idx}_{cache_key}_{user_id}",
+        first_cb=_trace_cb(0, frame_idx, cache_key, user_id),
+        last_cb=_trace_cb(total_results - 1, frame_idx, cache_key, user_id),
     )
     if results_row:
         rows.append(results_row)
 
-    if total_frames > 1:
+    def frame_cb(frame: int) -> str | None:
         # Switching frame starts again from that frame's first result (page 0).
-        frame_row = nav_row(
-            f"tracech_0_{frame_idx - 1}_{cache_key}_{user_id}" if frame_idx > 0 else None,
-            f"tracech_0_{frame_idx + 1}_{cache_key}_{user_id}"
-            if frame_idx + 1 < total_frames
-            else None,
-            prev_label="Prev Frame",
-            next_label="Next Frame",
-        )
-        if frame_row:
-            rows.append(frame_row)
+        return _trace_cb(0, frame, cache_key, user_id) if 0 <= frame < total_frames else None
+
+    frame_row = total_frames > 1 and nav_row(
+        frame_cb(frame_idx - 1), frame_cb(frame_idx + 1), prev_label="Prev Frame", next_label="Next Frame"
+    )
+    if frame_row:
+        rows.append(frame_row)
     return InlineKeyboardMarkup(rows)
 
 
@@ -500,39 +490,40 @@ async def _cache_trace_results(frames_results: list[list[dict]], frame_ids: list
     return cache_key
 
 
-@on_command("reverse")
-async def reverse_search_cmd(client: Client, message: Message):
-    """Reverse search anime clips, GIFs, stickers, or screenshots via trace.moe."""
-    chat_id = chat_id_of(message)
-    user_id = extract_user_id(message)
-    status_msg = cast(Message, await message.reply_text("Reverse searching the given media"))
-    replied = message.reply_to_message
-    if not replied:
-        await status_msg.edit_text("Reply to some media !")
-        await asyncio.sleep(5)
-        with suppress(RPCError):
-            await status_msg.delete()
-        return
+async def _status_then_delete(status_msg: Message, text: str) -> None:
+    """Show `text` on the status message for a few seconds, then remove it."""
+    await status_msg.edit_text(text)
+    await asyncio.sleep(5)
+    with suppress(RPCError):
+        await status_msg.delete()
 
-    searched = await _search_replied_media(client, message, status_msg, replied, chat_id)
-    if searched is None:
-        return
-    frames_results, frame_ids = searched
 
-    if not frames_results:
-        await status_msg.edit_text("No matching anime scene found!!!")
-        return
-
-    results = frames_results[0]
-    first_entry = results[0]
-    caption, anilist_id, preview_url, inline_adult = _extract_entry_details(first_entry)
-    if len(frames_results) > 1:
-        caption = f"**{_FRAME_ORDINALS[0]}**\n\n{caption}"
+async def _match_view(
+    update: Message | CallbackQuery, chat_id: int, entry: dict
+) -> tuple[str, int | None, str | None, bool, bool]:
+    """(caption, AniList ID, preview URL, blocked as 18+ here, spoiler the clip) for one match."""
+    caption, anilist_id, preview_url, inline_adult = _extract_entry_details(entry)
     is_nsfw_blocked = await _is_blocked_nsfw(chat_id, anilist_id, inline_adult)
-    spoil = not is_nsfw_blocked and await _match_spoiler(message, anilist_id, inline_adult)
+    spoil = not is_nsfw_blocked and await _match_spoiler(update, anilist_id, inline_adult)
+    return caption, anilist_id, preview_url, is_nsfw_blocked, spoil
+
+
+async def _first_match_view(
+    message: Message,
+    chat_id: int,
+    user_id: int,
+    frames_results: list[list[dict]],
+    frame_ids: list[str | None],
+) -> tuple[str, str | None, bool, bool, InlineKeyboardMarkup]:
+    """(caption, preview URL, blocked as 18+, spoiler, buttons) for the first frame's best match.
+
+    Caches the results for the buttons.
+    """
+    results = frames_results[0]
+    caption, anilist_id, preview_url, is_nsfw_blocked, spoil = await _match_view(message, chat_id, results[0])
+    caption = _frame_caption(caption, 0, len(frames_results))
 
     cache_key = await _cache_trace_results(frames_results, frame_ids)
-
     markup = _build_trace_buttons(
         anilist_id=anilist_id,
         is_nsfw_blocked=is_nsfw_blocked,
@@ -543,27 +534,44 @@ async def reverse_search_cmd(client: Client, message: Message):
         frame_idx=0,
         total_frames=len(frames_results),
     )
+    return caption, preview_url, is_nsfw_blocked, spoil, markup
 
+
+@on_command("reverse")
+async def reverse_search_cmd(client: Client, message: Message):
+    """Reverse search anime clips, GIFs, stickers, or screenshots via trace.moe."""
+    chat_id = chat_id_of(message)
+    user_id = extract_user_id(message)
+    status_msg = cast(Message, await message.reply_text("Reverse searching the given media"))
+    replied = message.reply_to_message
+    if not replied:
+        return await _status_then_delete(status_msg, "Reply to some media !")
+
+    searched = await _search_replied_media(client, message, status_msg, replied, chat_id)
+    if searched is None:
+        return
+    frames_results, frame_ids = searched
+
+    if not frames_results:
+        await status_msg.edit_text("No matching anime scene found!!!")
+        return
+
+    caption, preview_url, is_nsfw_blocked, spoil, markup = await _first_match_view(
+        message, chat_id, user_id, frames_results, frame_ids
+    )
     try:
         sent_rich = await _send_trace_rich(
             message,
-            first_entry,
+            frames_results[0][0],
             is_nsfw_blocked=is_nsfw_blocked,
-            total_results=len(results),
+            total_results=len(frames_results[0]),
             total_frames=len(frames_results),
             frame_ids=frame_ids,
             markup=markup,
             spoil=spoil,
         )
         if not sent_rich:
-            await _send_trace_result(
-                message,
-                caption,
-                preview_url,
-                is_nsfw_blocked,
-                markup,
-                spoiler=spoil,
-            )
+            await _send_trace_result(message, caption, preview_url, is_nsfw_blocked, markup, spoiler=spoil)
     except Exception:
         await _report_trace_failure(status_msg, replied, "Failed to send result")
         return
@@ -611,6 +619,26 @@ def _trace_media_item(
     return InputMediaPhoto(failed_pic, caption=caption)
 
 
+def _pick_trace_page(cached, page_str: str, frame_str: str) -> tuple[list[list[dict]], int, int] | str:
+    """(results per frame, frame index, page index) for a button press, or the alert to show."""
+    frames_results = cached if isinstance(cached, list) else [(cached.get("result") or [])]
+    try:
+        page_idx = int(page_str)
+        frame_idx = int(frame_str)
+    except ValueError:
+        return "Invalid page."
+    if not (0 <= frame_idx < len(frames_results)):
+        return "No more frames available."
+    if not (0 <= page_idx < len(frames_results[frame_idx])):
+        return "No more results available."
+    return frames_results, frame_idx, page_idx
+
+
+def _cq_chat_id(cq: CallbackQuery) -> int:
+    """The chat the button was pressed in (0 when unknown, e.g. inline messages)."""
+    return (cq.message.chat.id if cq.message and cq.message.chat else None) or 0
+
+
 @on_button(r"^tracech_(.*)")
 async def tracemoe_btn(_client: Client, cq: CallbackQuery):
     """Paginate through cached trace.moe search matches."""
@@ -625,23 +653,15 @@ async def tracemoe_btn(_client: Client, cq: CallbackQuery):
             "Query Expired!!!\nCreate new one", show_alert=True
         )
 
-    frames_results = cached if isinstance(cached, list) else [(cached.get("result") or [])]
-    try:
-        page_idx = int(page_str)
-        frame_idx = int(frame_str)
-    except ValueError:
-        return await cq.answer("Invalid page.", show_alert=True)
-
-    if not (0 <= frame_idx < len(frames_results)):
-        return await cq.answer("No more frames available.", show_alert=True)
+    picked = _pick_trace_page(cached, page_str, frame_str)
+    if isinstance(picked, str):
+        return await cq.answer(picked, show_alert=True)
+    frames_results, frame_idx, page_idx = picked
     results = frames_results[frame_idx]
-    if not (0 <= page_idx < len(results)):
-        return await cq.answer("No more results available.", show_alert=True)
 
-    caption, anilist_id, preview_url, inline_adult = _extract_entry_details(results[page_idx])
-    chat_id = (cq.message.chat.id if cq.message and cq.message.chat else None) or 0
-    is_nsfw_blocked = await _is_blocked_nsfw(chat_id, anilist_id, inline_adult)
-    spoil = not is_nsfw_blocked and await _match_spoiler(cq, anilist_id, inline_adult)
+    caption, anilist_id, preview_url, is_nsfw_blocked, spoil = await _match_view(
+        cq, _cq_chat_id(cq), results[page_idx]
+    )
     caption = (
         _NSFW_NOTICE if is_nsfw_blocked else _frame_caption(caption, frame_idx, len(frames_results))
     )
@@ -669,12 +689,8 @@ async def tracemoe_btn(_client: Client, cq: CallbackQuery):
             spoiler=spoil,
         )
         await _edit_trace_rich(cq, layouts, caption, markup, media)
-        return await cq.answer()
-
-    media_item = _trace_media_item(
-        is_nsfw_blocked, preview_url, caption, spoiler=spoil
-    )
-    await _edit_trace_media(cq, media_item, caption, markup)
+    else:
+        await _edit_trace_media(cq, _trace_media_item(is_nsfw_blocked, preview_url, caption, spoiler=spoil), caption, markup)
     await cq.answer()
 
 

@@ -483,5 +483,62 @@ class TestBotCommands(unittest.TestCase):
         disabled.find_one.assert_not_awaited()
 
 
+class TestTerminal(unittest.TestCase):
+    def setUp(self):
+        from anibot.plugins import bot_owner
+
+        self.bo = bot_owner
+        self.handler = inspect.unwrap(bot_owner.terminal)
+
+    def _message(self, text):
+        return SimpleNamespace(text=text, caption=None, reply_text=mock.AsyncMock())
+
+    @async_test
+    async def test_usage(self):
+        for text, usage in (("/term", "term"), ("/termwait@bot   ", "termwait")):
+            message = self._message(text)
+            await self.handler(None, message)
+            message.reply_text.assert_awaited_once_with(f"Usage: `/{usage} echo owo`")
+
+    @async_test
+    async def test_timeout_and_spawn_error(self):
+        proc = mock.MagicMock(communicate=mock.MagicMock())
+        for stopped, outcome in ((True, "was terminated"), (False, "may still be running")):
+            message = self._message("/term sleep 999")
+            with (
+                mock.patch.object(self.bo.asyncio, "create_subprocess_shell", mock.AsyncMock(return_value=proc)),
+                mock.patch.object(self.bo.asyncio, "wait_for", mock.AsyncMock(side_effect=TimeoutError)),
+                mock.patch.object(self.bo, "_stop_process_group", mock.AsyncMock(return_value=stopped)),
+            ):
+                await self.handler(None, message)
+            self.assertIn(outcome, message.reply_text.await_args.args[0])
+        message = self._message("/term ls")
+        with mock.patch.object(self.bo.asyncio, "create_subprocess_shell", mock.AsyncMock(side_effect=OSError("no sh"))):
+            await self.handler(None, message)
+        self.assertIn("OSError: no sh", message.reply_text.await_args.args[0])
+
+    def test_live_process_check_without_proc(self):
+        with mock.patch.object(self.bo, "Path") as path:
+            path.return_value.glob.return_value = []
+            for error, alive in ((None, True), (ProcessLookupError(), False), (PermissionError(), True)):
+                with mock.patch.object(self.bo.os, "killpg", side_effect=error):
+                    self.assertEqual(self.bo._group_has_live_process(123), alive)
+
+    def test_live_process_check_reads_proc_stat(self):
+        def stat(text):
+            return SimpleNamespace(read_text=mock.MagicMock(return_value=text))
+
+        broken = SimpleNamespace(read_text=mock.MagicMock(side_effect=OSError))
+        cases = (
+            ([stat("1 (sh) S 1 123 123"), broken], True),
+            ([stat("1 (sh) Z 1 123 123"), stat("2 (a b) S 1 9 9")], False),
+            ([stat("garbage")], False),
+        )
+        for stats, alive in cases:
+            with mock.patch.object(self.bo, "Path") as path:
+                path.return_value.glob.return_value = stats
+                self.assertEqual(self.bo._group_has_live_process(123), alive)
+
+
 if __name__ == "__main__":
     unittest.main()

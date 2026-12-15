@@ -58,6 +58,25 @@ async def _wait_group_gone(pgid: int, timeout: float) -> bool:
     return True
 
 
+def _killpg_alive(pgid: int) -> bool:
+    """Ask the kernel whether the process group still exists (used where /proc is unavailable)."""
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True  # EPERM: a root process from sudo is still in the group
+    return True
+
+
+def _is_live_member(stat: Path, pgid: int) -> bool:
+    """True if this /proc/<pid>/stat is a non-zombie process in group `pgid`."""
+    with suppress(OSError, ValueError, IndexError):
+        fields = stat.read_text().rsplit(")", 1)[1].split()
+        return int(fields[2]) == pgid and fields[0] not in ("Z", "X")
+    return False
+
+
 def _group_has_live_process(pgid: int) -> bool:
     """True if a non-zombie process is still in the group (orphans may never be reaped here)."""
     try:
@@ -65,19 +84,8 @@ def _group_has_live_process(pgid: int) -> bool:
     except OSError:
         stats = []
     if not stats:
-        try:
-            os.killpg(pgid, 0)
-        except ProcessLookupError:
-            return False
-        except OSError:
-            return True  # EPERM: a root process from sudo is still in the group
-        return True
-    for stat in stats:
-        with suppress(OSError, ValueError, IndexError):
-            fields = stat.read_text().rsplit(")", 1)[1].split()
-            if int(fields[2]) == pgid and fields[0] not in ("Z", "X"):
-                return True
-    return False
+        return _killpg_alive(pgid)
+    return any(_is_live_member(stat, pgid) for stat in stats)
 
 
 def _sudo_allowed() -> bool:
@@ -109,52 +117,67 @@ async def _send_term_output(message: Message, stdout_bytes: bytes, stderr_bytes:
     await message.reply_text(formatted_html, parse_mode=ParseMode.HTML)
 
 
+def _term_request(message: Message) -> tuple[bool, str]:
+    """(is /termwait, the shell command after it, stripped)."""
+    parts = (message.text or message.caption or "").split(None, 1)
+    cmd_head = parts[0].split("@", 1)[0].lower() if parts else ""
+    command_str = parts[1].strip() if len(parts) == 2 else ""
+    return cmd_head.endswith("termwait"), command_str
+
+
+async def _spawn_shell(command_str: str) -> asyncio.subprocess.Process:
+    return await asyncio.create_subprocess_shell(
+        command_str,
+        # No terminal to answer prompts: apt/dpkg must not ask, and sudo keeps this var.
+        env={**os.environ, "DEBIAN_FRONTEND": "noninteractive"},
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        # Own process group, so a timeout can stop the commands the shell started too.
+        start_new_session=True,
+    )
+
+
+async def _communicate(process: asyncio.subprocess.Process, is_termwait: bool) -> tuple[bytes, bytes]:
+    """The process output; /term raises TimeoutError after `_TERM_TIMEOUT_SECONDS`."""
+    if is_termwait:
+        return await process.communicate()
+    return await asyncio.wait_for(process.communicate(), timeout=_TERM_TIMEOUT_SECONDS)
+
+
+async def _reply_term_timeout(message: Message, process: asyncio.subprocess.Process) -> None:
+    """Stop the timed-out command's process group and say whether it all stopped."""
+    stopped = await _stop_process_group(process)
+    outcome = (
+        "was terminated"
+        if stopped
+        else "was signalled, but part of it may still be running (check with <code>ps -ef</code>)"
+    )
+    await message.reply_text(
+        f"<b>Timeout:</b> Command exceeded {_TERM_TIMEOUT_SECONDS}s and {outcome}. "
+        "Use <code>/termwait</code> for commands without a timeout.",
+        parse_mode=ParseMode.HTML,
+    )
+
+
 @on_command("term", "termwait", only=OWNER_ONLY)
 async def terminal(_client: Client, message: Message):
     """Execute shell command asynchronously (60s timeout for /term; unbounded for /termwait)."""
-    raw_text = message.text or message.caption or ""
-    parts = raw_text.split(None, 1)
-    cmd_head = parts[0].split("@", 1)[0].lower() if parts else ""
-    is_termwait = cmd_head.endswith("termwait")
-    if len(parts) < 2 or not parts[1].strip():
+    is_termwait, command_str = _term_request(message)
+    if not command_str:
         usage_cmd = "termwait" if is_termwait else "term"
         await message.reply_text(f"Usage: `/{usage_cmd} echo owo`")
         return
 
-    command_str = parts[1].strip()
     if _SUDO_WORD.search(command_str) and not _sudo_allowed():
         await message.reply_text("sudo is off. Set `ALLOW_SUDO=true` in `.env` and restart to allow it.")
         return
     try:
-        process = await asyncio.create_subprocess_shell(
-            command_str,
-            # No terminal to answer prompts: apt/dpkg must not ask, and sudo keeps this var.
-            env={**os.environ, "DEBIAN_FRONTEND": "noninteractive"},
-            stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            # Own process group, so a timeout can stop the commands the shell started too.
-            start_new_session=True,
-        )
+        process = await _spawn_shell(command_str)
         try:
-            if is_termwait:
-                stdout_bytes, stderr_bytes = await process.communicate()
-            else:
-                stdout_bytes, stderr_bytes = await asyncio.wait_for(
-                    process.communicate(), timeout=_TERM_TIMEOUT_SECONDS
-                )
+            stdout_bytes, stderr_bytes = await _communicate(process, is_termwait)
         except TimeoutError:
-            stopped = await _stop_process_group(process)
-            outcome = (
-                "was terminated"
-                if stopped
-                else "was signalled, but part of it may still be running (check with <code>ps -ef</code>)"
-            )
-            await message.reply_text(
-                f"<b>Timeout:</b> Command exceeded {_TERM_TIMEOUT_SECONDS}s and {outcome}. "
-                "Use <code>/termwait</code> for commands without a timeout.",
-                parse_mode=ParseMode.HTML,
-            )
+            await _reply_term_timeout(message, process)
             return
     except Exception:
         error_trace = traceback.format_exc()

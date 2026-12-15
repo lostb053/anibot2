@@ -32,8 +32,7 @@ def restart_anibot(update_req: bool = False, hard: bool = False) -> None:
     except psutil.Error:
         pass
     try:
-        net_conns = getattr(proc, "net_connections", proc.connections)
-        handles.extend(net_conns())
+        handles.extend(proc.net_connections())
     except psutil.Error:
         pass
     for handle in handles:

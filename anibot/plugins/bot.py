@@ -1199,6 +1199,9 @@ async def feed_(client: Client, message: Message):
 
 ###### credits to @NotThatMF on tg since he gave me the code for it ######
 
+_EVAL_LOCK = asyncio.Lock()
+
+
 @on_command("eval", only=OWNER_ONLY)
 async def eval_(client: Client, message: Message):
     """Execute Python code in an async context (bot owners only)."""
@@ -1212,20 +1215,23 @@ async def eval_(client: Client, message: Message):
     code = parts[1]
     reply_target = message.reply_to_message or message
 
-    old_stdout = sys.stdout
-    old_stderr = sys.stderr
     redirected_output = io.StringIO()
     redirected_error = io.StringIO()
-    sys.stdout = redirected_output
-    sys.stderr = redirected_error
     exc_trace = None
-    try:
-        await aexec(code, client, message)
-    except Exception:
-        exc_trace = traceback.format_exc()
-    finally:
-        sys.stdout = old_stdout
-        sys.stderr = old_stderr
+    # sys.stdout is process-wide: one /eval at a time, so overlapping runs can't
+    # restore each other's StringIO as the real stream.
+    async with _EVAL_LOCK:
+        old_stdout = sys.stdout
+        old_stderr = sys.stderr
+        sys.stdout = redirected_output
+        sys.stderr = redirected_error
+        try:
+            await aexec(code, client, message)
+        except Exception:
+            exc_trace = traceback.format_exc()
+        finally:
+            sys.stdout = old_stdout
+            sys.stderr = old_stderr
 
     stdout_val = redirected_output.getvalue()
     stderr_val = redirected_error.getvalue()

@@ -37,6 +37,22 @@ class TestUnseenItems(unittest.TestCase):
         self.assertEqual(len(list(livechartme._unseen_items(feed, no_match))), 3)
 
 
+class TestEpisodeEntries(unittest.TestCase):
+    def test_new_episodes_stop_at_the_mark(self):
+        from anibot.plugins import livechartme
+
+        feed = _feed(
+            "<item><title>Show A #12</title><guid>https://lc/12</guid></item>",
+            "<item><title>Movie B</title><guid></guid></item>",
+            "<item><title>Show A #11</title><guid>https://lc/11</guid></item>",
+            "<item><title>Old #1</title><guid>https://lc/1</guid></item>",
+        )
+        self.assertEqual(livechartme._new_episode_entries(feed, _mark(feed, 3)), [
+            (["Show A", "12"], "https://lc/12"),
+            (["Show A", "11"], "https://lc/11"),
+        ])
+
+
 class TestCrunchyroll(unittest.TestCase):
     ITEMS = (
         ("<item><title>Photo news</title><link>https://cr.example/a</link><guid>ga</guid>"

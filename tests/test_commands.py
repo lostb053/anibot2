@@ -580,5 +580,39 @@ class TestAnimeQuotes(unittest.TestCase):
                 self.assertEqual(await animequotes._fetch_quote(), expected)
 
 
+class TestProgressAndInitData(unittest.TestCase):
+    def test_progress_status_transitions(self):
+        from anibot.utils.data_parser import users
+
+        cases = [
+            ((None, 12, 0), "CURRENT"),
+            (("PLANNING", 12, 0), "PLANNING"),
+            (("PLANNING", 12, 3), "CURRENT"),
+            (("PAUSED", 12, 3), "PAUSED"),
+            (("CURRENT", 12, 12), "COMPLETED"),
+            (("CURRENT", 0, 5), "CURRENT"),
+            (("REPEATING", None, 99), "REPEATING"),
+        ]
+        for args, expected in cases:
+            with self.subTest(args=args):
+                self.assertEqual(users._status_for_progress(*args), expected)
+
+    def test_init_data_user_fields(self):
+        from anibot import webapp
+
+        cases = [
+            ({"auth_date": "5", "user": '{"id": 7}'}, (5, {"id": 7})),
+            ({"user": '{"id": 7}'}, (0, {"id": 7})),
+            ({"auth_date": "soon", "user": '{"id": 7}'}, None),
+            ({"auth_date": "5", "user": "{not json"}, None),
+            ({"auth_date": "5"}, None),
+            ({"auth_date": "5", "user": '{"id": "7"}'}, None),
+            ({"auth_date": "5", "user": "[7]"}, None),
+        ]
+        for fields, expected in cases:
+            with self.subTest(fields=fields):
+                self.assertEqual(webapp._auth_date_and_user(fields), expected)
+
+
 if __name__ == "__main__":
     unittest.main()

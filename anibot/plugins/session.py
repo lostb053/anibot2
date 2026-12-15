@@ -325,6 +325,23 @@ async def _run_login_step(message: Message, user_id: int, state: LoginState, tex
         await message.reply_text("Login failed. Send /generatesession to try again.")
 
 
+def _lets_other_handler_run(text: str, state: LoginState) -> bool:
+    """Another command was sent: let its own handler run. A password may start with / or !."""
+    return text.startswith(tuple(TRIGGERS)) and state.step != STEP_2FA
+
+
+async def _take_answer(message: Message, user_id: int, state: LoginState, text: str) -> None:
+    """Delete the secret answer, then run the login step it answers (if the login still waits)."""
+    # Secrets: delete the answer before doing anything else with it.
+    if not await _delete_answer(message, user_id, state):
+        return
+    state.expires = time.monotonic() + LOGIN_TIMEOUT
+    async with state.lock:
+        # The login may have been cancelled, replaced or saved while this answer waited.
+        if _LOGINS.get(user_id) is state and not state.committing:
+            await _run_login_step(message, user_id, state, text)
+
+
 @anibot.on_message(login_reply_filter & OWNER_ONLY & filters.text, group=-1)
 async def login_reply(_client: Client, message: Message):
     """Read the owner's answers while a /generatesession login is running."""
@@ -335,17 +352,8 @@ async def login_reply(_client: Client, message: Message):
         return
     if _is_cancel(text):
         await _cancel_login(message, user_id, state)
-        message.stop_propagation()
+    elif _lets_other_handler_run(text, state):
         return
-    if text.startswith(tuple(TRIGGERS)) and state.step != STEP_2FA:
-        return  # another command: let its own handler run. A password may start with / or !.
-    # Secrets: delete the answer before doing anything else with it.
-    if not await _delete_answer(message, user_id, state):
-        message.stop_propagation()
-        return
-    state.expires = time.monotonic() + LOGIN_TIMEOUT
-    async with state.lock:
-        # The login may have been cancelled, replaced or saved while this answer waited.
-        if _LOGINS.get(user_id) is state and not state.committing:
-            await _run_login_step(message, user_id, state, text)
+    else:
+        await _take_answer(message, user_id, state, text)
     message.stop_propagation()

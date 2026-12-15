@@ -107,6 +107,22 @@ def _media_info_rows(
     return buttons
 
 
+def _list_suffixes(list_query: str | None, list_page: int | None) -> tuple[str, str]:
+    """`_<query key>` and `_<page>` callback suffixes of a paginated search ("" when unset)."""
+    query_suffix = f"_{list_query}" if list_query is not None else ""
+    page_suffix = f"_{list_page}" if list_page is not None else ""
+    return query_suffix, page_suffix
+
+
+def _shows_auth_row(media: str, auth: bool, hide_adult: bool) -> bool:
+    """Favourite/list/progress buttons need a linked account, and are left off hidden 18+ cards."""
+    return auth is True and media != "SCHEDULED" and not hide_adult
+
+
+def _is_paginated(list_query: str | None, list_page: int | None, result) -> bool:
+    return list_query is not None and list_page is not None and len(result) > 1
+
+
 def get_btns(
     media: str,
     user: int | str,
@@ -139,21 +155,47 @@ def get_btns(
     in `utils/tg.py` (`nav_row`, `page_nav_row`, `tab_button`) instead of being
     folded into this function.
     """
-    query_suffix = f"_{list_query}" if list_query is not None else ""
-    page_suffix = f"_{list_page}" if list_page is not None else ""
+    query_suffix, page_suffix = _list_suffixes(list_query, list_page)
     buttons = _media_info_rows(media, result, f"{query_suffix}{page_suffix}", auth, user, hide_adult)
-    if auth is True and media != "SCHEDULED" and not hide_adult:
+    if _shows_auth_row(media, auth, hide_adult):
         buttons.append(
             get_auth_btns(media, user, result[2], list_page=list_page, list_query=list_query)
         )
     buttons.extend(_relation_buttons(result, auth, user))
-    if list_query is not None and list_page is not None and len(result) > 1:
+    if _is_paginated(list_query, list_page, result):
         buttons.extend(
             _pagination_buttons(
                 media, query_suffix, int(list_page), result[1][1], auth, user
             )
         )
     return InlineKeyboardMarkup(buttons)
+
+
+def _fav_text(is_fav) -> str:
+    return "Add to Favs" if is_fav is not True else "Remove from Favs"
+
+
+def _list_button(media: str, data: list, suffix: str, user: int | str) -> InlineKeyboardButton:
+    """Add to List (not in the list yet) or Update in List (opens the status picker)."""
+    if data[1] is False:
+        return InlineKeyboardButton(
+            text="Add to List", callback_data=_checked_cb(f"lsadd_{media}_{data[0]}{suffix}_{user}")
+        )
+    return InlineKeyboardButton(
+        text="Update in List", callback_data=_checked_cb(f"lsupdt_{media}_{data[0]}_{data[2]}{suffix}_{user}")
+    )
+
+
+def _progress_score_buttons(media: str, data: list, user: int | str) -> list[InlineKeyboardButton]:
+    """Progress for anime and manga, plus Score once the entry is in the user's list."""
+    if media not in ("ANIME", "MANGA"):
+        return []
+    buttons = [InlineKeyboardButton(text="Progress", callback_data=_checked_cb(f"progmenu_{media}_{data[0]}_{user}"))]
+    if data[1] is True:  # AniList only scores entries already in the user's list
+        buttons.append(
+            InlineKeyboardButton(text="Score", callback_data=_checked_cb(f"scoremenu_{media}_{data[0]}_{user}"))
+        )
+    return buttons
 
 
 def get_auth_btns(
@@ -168,47 +210,18 @@ def get_auth_btns(
     `data` is the meta list described in `get_btns`: [char_id, is_fav] for
     characters, else [media_id, in_list, list_entry_id, is_fav, adult].
     """
-    buttons = []
-    query_suffix = f"_{list_query}" if list_query is not None else ""
-    page_suffix = f"_{list_page}" if list_page is not None else ""
+    suffix = "".join(_list_suffixes(list_query, list_page))
+    is_fav = data[1] if media == "CHARACTER" else data[3]
+    buttons = [
+        InlineKeyboardButton(
+            text=_fav_text(is_fav),
+            callback_data=_checked_cb(f"fav_{media}_{data[0]}{suffix}_{user}"),
+        )
+    ]
     if media == "CHARACTER":
-        buttons.append(
-            InlineKeyboardButton(
-                text="Add to Favs" if data[1] is not True else "Remove from Favs",
-                callback_data=_checked_cb(f"fav_{media}_{data[0]}{query_suffix}{page_suffix}_{user}"),
-            )
-        )
-    else:
-        buttons.append(
-            InlineKeyboardButton(
-                text="Add to Favs" if data[3] is not True else "Remove from Favs",
-                callback_data=_checked_cb(f"fav_{media}_{data[0]}{query_suffix}{page_suffix}_{user}"),
-            )
-        )
-        buttons.append(
-            InlineKeyboardButton(
-                text="Add to List" if data[1] is False else "Update in List",
-                callback_data=_checked_cb(
-                    f"lsadd_{media}_{data[0]}{query_suffix}{page_suffix}_{user}"
-                    if data[1] is False
-                    else f"lsupdt_{media}_{data[0]}_{data[2]}{query_suffix}{page_suffix}_{user}"
-                ),
-            )
-        )
-        if media in ("ANIME", "MANGA"):
-            buttons.append(
-                InlineKeyboardButton(
-                    text="Progress",
-                    callback_data=_checked_cb(f"progmenu_{media}_{data[0]}_{user}"),
-                )
-            )
-            if data[1] is True:  # AniList only scores entries already in the user's list
-                buttons.append(
-                    InlineKeyboardButton(
-                        text="Score",
-                        callback_data=_checked_cb(f"scoremenu_{media}_{data[0]}_{user}"),
-                    )
-                )
+        return buttons
+    buttons.append(_list_button(media, data, suffix, user))
+    buttons.extend(_progress_score_buttons(media, data, user))
     return buttons
 
 

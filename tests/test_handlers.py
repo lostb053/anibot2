@@ -901,5 +901,46 @@ class TestProcessLifecycle(unittest.TestCase):
         execl.assert_not_called()
 
 
+class _JsonResponse:
+    def __init__(self, status=200, body=None, error=None):
+        self.status = status
+        self._body = body
+        self._error = error
+
+    async def json(self, content_type=None):
+        if self._error:
+            raise self._error
+        return self._body
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_exc):
+        return False
+
+
+class TestAnimeQuotes(unittest.TestCase):
+    @async_test
+    async def test_fetch_quote_shapes(self):
+        from anibot.plugins import animequotes
+
+        good = {"data": {"content": " Hi ", "character": {"name": "Rin"}, "anime": {"name": None}}}
+        cases = [
+            (_JsonResponse(body=good), {"quote": "Hi", "character": "Rin", "anime": "Unknown"}),
+            (_JsonResponse(body={"data": {"content": "x", "character": "?", "anime": {"name": "A"}}}),
+             {"quote": "x", "character": "Unknown", "anime": "A"}),
+            (_JsonResponse(status=429), None),
+            (_JsonResponse(error=ValueError()), None),
+            (_JsonResponse(body=["not", "a", "dict"]), None),
+            (_JsonResponse(body={"data": "nope"}), None),
+            (_JsonResponse(body={"data": {"content": "  "}}), None),
+        ]
+        for response, expected in cases:
+            session = SimpleNamespace(get=mock.MagicMock(return_value=response))
+            with self.subTest(expected=expected), \
+                    mock.patch.object(animequotes, "get_session", mock.AsyncMock(return_value=session)):
+                self.assertEqual(await animequotes._fetch_quote(), expected)
+
+
 if __name__ == "__main__":
     unittest.main()

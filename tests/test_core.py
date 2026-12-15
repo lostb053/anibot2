@@ -1667,6 +1667,19 @@ class TestTraceMoeFrames(unittest.TestCase):
         self.assertEqual(len(frame_timestamps(5.01)), 6)
 
 
+class TestIsIntText(unittest.TestCase):
+    def test_only_what_int_accepts(self):
+        from anibot.utils.helper import is_int_text
+
+        for text in ("0", "154587"):
+            self.assertTrue(is_int_text(text))
+        for text in ("", "-5", "²", "1²", "１２", "--5", "5-", "1.0", " 5"):
+            self.assertFalse(is_int_text(text), text)
+        self.assertTrue(is_int_text("-5", signed=True))
+        for text in ("--5", "-", "-²"):
+            self.assertFalse(is_int_text(text, signed=True), text)
+
+
 class TestInlineThrottle(unittest.TestCase):
     def test_soft_limit_without_ban(self):
         from anibot.utils import helper

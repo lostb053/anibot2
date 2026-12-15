@@ -7,7 +7,7 @@ from typing import Any
 
 from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
-from ..helper import chunk_lines, is_sfw_chat
+from ..helper import chunk_lines, is_int_text, is_sfw_chat
 from ..tg import has_next_value, last_page_cb, page_nav_row
 from ._core import (
     _FALLBACK_IMAGE_URL,
@@ -537,7 +537,7 @@ async def get_staff(
     page_num = max(1, min(MAX_LIST_PAGE, _safe_int(page, 1) or 1))
     variables: dict[str, Any] = {"page": page_num}
     query_str = str(query).strip()
-    if query_str.isdigit():
+    if is_int_text(query_str):
         variables["id"] = int(query_str)
     else:
         variables["search"] = query_str
@@ -552,11 +552,19 @@ async def get_staff(
     staff_id = staff.get("id")
     full_name = (staff.get("name") or {}).get("full") or "Unknown"
     bot_username = _bot_username()
+    media_head = f"<b>Staff Credits for {html.escape(full_name)}:</b>\n\n"
+    char_head = f"<b>Characters Voiced by {html.escape(full_name)}:</b>\n\n"
+    # Photo captions are cut at 1024 characters: leave room for the heading, so the
+    # cut never lands inside a link tag.
     media_text = _join_lines_within_limit(
-        _staff_credit_lines(staff, bot_username), "No staff credits found."
+        _staff_credit_lines(staff, bot_username),
+        "No staff credits found.",
+        max_chars=min(950, 1024 - len(media_head)),
     )
     char_text = _join_lines_within_limit(
-        _voiced_character_lines(staff, bot_username), "No voiced characters found."
+        _voiced_character_lines(staff, bot_username),
+        "No voiced characters found.",
+        max_chars=min(950, 1024 - len(char_head)),
     )
     return {
         "id": staff_id,
@@ -564,8 +572,8 @@ async def get_staff(
         "caption": "\n".join(_staff_detail_lines(staff, full_name)),
         "image": (staff.get("image") or {}).get("large"),
         "siteUrl": staff.get("siteUrl") or f"https://anilist.co/staff/{staff_id}",
-        "media_text": f"<b>Staff Credits for {html.escape(full_name)}:</b>\n\n{media_text}",
-        "char_text": f"<b>Characters Voiced by {html.escape(full_name)}:</b>\n\n{char_text}",
+        "media_text": media_head + media_text,
+        "char_text": char_head + char_text,
         "page_info": page_data.get("pageInfo") or {},
     }
 

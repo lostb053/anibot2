@@ -110,6 +110,7 @@ from ..utils.helper import (
     create_oauth_state,
     extract_user_id,
     get_current_season,
+    is_int_text,
     is_sfw_chat,
     matched_command,
     on_button,
@@ -206,7 +207,7 @@ async def anime_cmd(_client: Client, message: Message):
     is_authorized = await _is_user_authorized(auth_user_id)
     variables: dict[str, Any] = (
         {"id": int(search_query)}
-        if search_query.isdigit()
+        if is_int_text(search_query)
         else {"search": search_query}
     )
     result = await get_anime(
@@ -750,7 +751,7 @@ _SCORE_USAGE = (
 
 def _is_media_ref(tokens: list[str]) -> bool:
     """`tokens[1:3]` name a media type and a numeric AniList ID (`anime 154587`)."""
-    return tokens[1].lower() in ("anime", "manga") and tokens[2].isdigit()
+    return tokens[1].lower() in ("anime", "manga") and is_int_text(tokens[2])
 
 
 def _parse_score(raw: str) -> float | None:
@@ -1807,7 +1808,7 @@ async def archive_cmd(_client: Client, message: Message):
         upper_token = token.upper()
         if upper_token in _SEASONS:
             season_arg = upper_token
-        elif token.isdigit() and 1940 <= int(token) <= 2100:
+        elif is_int_text(token) and 1940 <= int(token) <= 2100:
             year_arg = int(token)
 
     is_sfw = await is_sfw_chat(chat_id)
@@ -2094,7 +2095,7 @@ async def progress_cmd(_client: Client, message: Message):
         return
 
     tokens = (message.text or message.caption or "").split()
-    if len(tokens) != 4 or not _is_media_ref(tokens) or not tokens[3].lstrip("-").isdigit():
+    if len(tokens) != 4 or not _is_media_ref(tokens) or not is_int_text(tokens[3], signed=True):
         await message.reply_text(
             "Usage: `/progress <anime|manga> <AniList ID> <number>`\n"
             "Example: `/progress anime 154587 5`"

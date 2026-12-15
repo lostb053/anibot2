@@ -77,6 +77,7 @@ from ..utils.helper import (
     invalidate_disabled_cmds_cache,
     invalidate_sfw_cache,
     invalidate_spoiler_cache,
+    is_int_text,
     nsfw_spoiler,
     on_button,
     on_command,
@@ -554,7 +555,7 @@ async def _handle_start_deeplink(
         return True
 
     parts = payload.split("_")
-    if parts[0] == "des" and len(parts) >= 3:
+    if parts[0] == "des" and len(parts) >= 3 and is_int_text(parts[2]):
         req_mode = parts[3] if len(parts) > 3 else "desc"
         info_result = await get_additional_info(parts[2], parts[1], req_mode)
         await _send_info_result(
@@ -563,7 +564,7 @@ async def _handle_start_deeplink(
         return True
 
     handler = _START_ID_HANDLERS.get(parts[0])
-    if handler and len(parts) >= 2 and parts[1].isdigit():
+    if handler and len(parts) >= 2 and is_int_text(parts[1]):
         await handler(client, message, user_id, parts[1])
         return True
     return False

@@ -27,6 +27,7 @@ from ..utils.helper import (
     country_to_flag,
     format_countdown,
     is_inline_throttled,
+    is_int_text,
     is_user_ignored,
     ordinal_suffix,
     query_anilist_graphql,
@@ -361,7 +362,7 @@ def _inline_notice_article(
 
 def _id_or_search_variables(search_arg: str) -> dict[str, Any]:
     """AniList lookup variables: a numeric argument is an exact ID, anything else a search."""
-    return {"id": int(search_arg)} if search_arg.isdigit() else {"search": search_arg}
+    return {"id": int(search_arg)} if is_int_text(search_arg) else {"search": search_arg}
 
 
 def _page_items(response: dict, key: str) -> list:

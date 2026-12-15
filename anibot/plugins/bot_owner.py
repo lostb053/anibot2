@@ -15,7 +15,14 @@ from pyrogram.enums import ParseMode
 from pyrogram.types import Message
 
 from .. import OWNER
-from ..utils.helper import IGNORE, OWNER_ONLY, clog, invalidate_ignored_user_cache, on_command
+from ..utils.helper import (
+    IGNORE,
+    OWNER_ONLY,
+    clog,
+    invalidate_ignored_user_cache,
+    is_int_text,
+    on_command,
+)
 
 _TERM_TIMEOUT_SECONDS = 60
 # sudo where a command starts: line start, or after ; & | ( ` $( and optional VAR=value prefixes.
@@ -164,7 +171,7 @@ def _resolve_target_user_id(message: Message) -> int | None:
     parts = (message.text or "").split(maxsplit=1)
     if len(parts) > 1:
         token = parts[1].strip().split()[0]
-        if token.lstrip("-").isdigit():
+        if is_int_text(token, signed=True):
             return int(token)
     replied = message.reply_to_message
     if replied and replied.from_user:

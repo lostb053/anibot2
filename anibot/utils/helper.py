@@ -97,6 +97,15 @@ async def cache_set(key: str, value: Any) -> None:
     )
 
 
+def is_int_text(text: str, signed: bool = False) -> bool:
+    """True when int() takes `text`: ASCII digits, after one leading "-" when `signed`.
+
+    str.isdigit() alone also passes superscripts such as "²", which int() rejects.
+    """
+    body = text.removeprefix("-") if signed else text
+    return body.isascii() and body.isdigit()
+
+
 async def cache_delete(key: str) -> None:
     """Drop persisted callback query state (cache_get then returns None, as when unset)."""
     await QUERY_CACHE.delete_one({"_id": key})

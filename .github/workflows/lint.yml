@@ -65,3 +65,53 @@ jobs:
       - run: pip install -r requirements.txt
       - run: pip install pip-audit==2.9.0
       - run: pip-audit --local
+
+  webapp-js:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check Mini App inline JavaScript syntax
+        run: |
+          python3 - <<'PY'
+          from html.parser import HTMLParser
+          from pathlib import Path
+          import subprocess
+          import tempfile
+
+
+          class _ScriptExtractor(HTMLParser):
+              def __init__(self) -> None:
+                  super().__init__(convert_charrefs=False)
+                  self.scripts: list[tuple[int, str]] = []
+                  self._line: int | None = None
+                  self._chunks: list[str] = []
+
+              def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+                  if tag.lower() == "script" and not any(k.lower() == "src" for k, _ in attrs):
+                      self._line = self.getpos()[0]
+                      self._chunks = []
+
+              def handle_data(self, data: str) -> None:
+                  if self._line is not None:
+                      self._chunks.append(data)
+
+              def handle_endtag(self, tag: str) -> None:
+                  if tag.lower() == "script" and self._line is not None:
+                      self.scripts.append((self._line, "".join(self._chunks)))
+                      self._line = None
+                      self._chunks = []
+
+
+          html_path = Path("anibot/webapp/index.html")
+          parser = _ScriptExtractor()
+          parser.feed(html_path.read_text(encoding="utf-8"))
+          assert parser.scripts, f"No inline <script> blocks found in {html_path}"
+
+          with tempfile.TemporaryDirectory() as tmp:
+              for idx, (start_line, body) in enumerate(parser.scripts, 1):
+                  js_file = Path(tmp) / f"index_script_{idx}.js"
+                  # Pad leading newlines so Node error line numbers match index.html.
+                  js_file.write_text("\n" * (start_line - 1) + body, encoding="utf-8")
+                  subprocess.run(["node", "--check", str(js_file)], check=True)
+                  print(f"OK: {html_path} inline script #{idx} (line {start_line}, {len(body.splitlines())} lines)")
+          PY

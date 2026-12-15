@@ -11,7 +11,7 @@ from pyrogram.types import InputMediaPhoto, InputRichMessageMedia, Message, Phot
 
 from .. import DOWN_PATH
 from . import rich
-from .convert import media_to_image, take_screen_shot
+from .convert import communicate_or_kill, media_to_image, take_screen_shot
 from .helper import rand_key
 
 logger = logging.getLogger(__name__)
@@ -60,9 +60,9 @@ async def probe_duration(video_path: str) -> float:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
-        stdout, _ = await proc.communicate()
+        stdout, _ = await communicate_or_kill(proc)
         return max(0.0, float(stdout.decode().strip() or 0.0))
-    except (OSError, ValueError):
+    except (OSError, ValueError):  # OSError covers TimeoutError
         return 0.0
 
 

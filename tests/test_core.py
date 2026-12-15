@@ -1251,6 +1251,7 @@ class TestMediaToImage(unittest.TestCase):
             conversions.append(args)
             if convert_ok:
                 Path(args[-1]).write_bytes(b"img")
+            return ("", "", 0 if convert_ok else 1, 0)
 
         client.download_media = mock.AsyncMock(side_effect=download)
         replace = os.replace if replace_ok else mock.MagicMock(side_effect=OSError)
@@ -1263,13 +1264,22 @@ class TestMediaToImage(unittest.TestCase):
         edits = [c.args[0] for c in status.edit_text.await_args_list]
         leftovers = sorted(name.rsplit(".", 1)[-1] for name in os.listdir(tmp))
         suffix = os.path.splitext(result)[1] if result else None
+        lottie_svg = None
         for args in conversions:
-            # Every converter reads the downloaded file and writes the path that gets returned.
-            source, target = (args[-2], args[-1]) if len(args) > 3 else (args[0], args[2])
-            self.assertTrue(source.startswith(os.path.join(tmp, "")) and source.endswith(download_ext))
+            if args[0] == "lottie_convert.py":
+                # Animated stickers go Lottie -> SVG -> PNG (ffmpeg rasterizes the SVG).
+                self.assertEqual(args[:-2], ("lottie_convert.py", "--frame", "0", "-if", "lottie", "-of", "svg"))
+                source, lottie_svg = args[-2], args[-1]
+                self.assertTrue(source.startswith(os.path.join(tmp, "")) and source.endswith(download_ext))
+                continue
+            if args[0] == "ffmpeg":
+                self.assertEqual(args[args.index("-i") + 1], lottie_svg)
+                target = args[-1]
+            else:
+                # The other converters read the downloaded file and write the path that gets returned.
+                source, target = args[0], args[2]
+                self.assertTrue(source.startswith(os.path.join(tmp, "")) and source.endswith(download_ext))
             self.assertEqual(target if convert_ok else None, result)
-            if len(args) > 3:
-                self.assertEqual(args[:-2], ("lottie_convert.py", "--frame", "0", "-if", "lottie", "-of", "png"))
         return suffix, edits, leftovers, status.delete.await_count
 
     @staticmethod

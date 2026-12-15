@@ -168,7 +168,7 @@ async def create_oauth_state(user_id: int) -> str:
     if existing:
         if not _oauth_state_expired(existing.get("created_at")):
             return str(existing["_id"])
-        await OAUTH_STATES.delete_many({"user": uid})
+        await OAUTH_STATES.delete_one({"_id": existing["_id"]})
     token = secrets.token_urlsafe(24)
     await OAUTH_STATES.insert_one(
         {"_id": token, "user": uid, "created_at": datetime.now(UTC)}

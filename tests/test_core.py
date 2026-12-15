@@ -945,9 +945,8 @@ class TestOAuthState(unittest.TestCase):
                     return doc
             return None
 
-        async def delete_many(query):
-            for key in [k for k, doc in store.items() if doc.get("user") == query.get("user")]:
-                store.pop(key, None)
+        async def delete_one(query):
+            store.pop(query["_id"], None)
 
         async def insert_one(doc):
             store[doc["_id"]] = doc
@@ -957,7 +956,7 @@ class TestOAuthState(unittest.TestCase):
 
         coll = mock.MagicMock(
             find_one=find_one,
-            delete_many=delete_many,
+            delete_one=delete_one,
             insert_one=insert_one,
             find_one_and_delete=find_one_and_delete,
         )

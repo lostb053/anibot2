@@ -48,8 +48,8 @@ async def _fetch_day_schedules(day_start: int) -> tuple[list[Any], str | None, b
     return schedules, error, more_pages
 
 
-def _schedule_line(entry: Any, bot_username: str | None) -> str | None:
-    """One "<time> <linked title> · Ep N" line, or None for adult or malformed entries."""
+def _schedule_cells(entry: Any, bot_username: str | None) -> tuple[str, str, Any] | None:
+    """(`<code>HH:MM</code>`, linked title, episode) for one entry; None for adult or malformed ones."""
     media = entry.get("media") if isinstance(entry, dict) else None
     if not isinstance(media, dict) or media.get("isAdult") or not media.get("id"):
         return None
@@ -60,39 +60,21 @@ def _schedule_line(entry: Any, bot_username: str | None) -> str | None:
         else f"https://anilist.co/anime/{media['id']}"
     )
     aired = datetime.fromtimestamp(int(entry.get("airingAt") or 0), UTC)
-    episode = f" · Ep {entry['episode']}" if entry.get("episode") else ""
+    link = f'<a href="{html.escape(url, quote=True)}">{html.escape(title)}</a>'
+    return f"<code>{aired:%H:%M}</code>", link, entry.get("episode")
+
+
+def _schedule_line(entry: Any, bot_username: str | None) -> str | None:
+    """One "<time> <linked title> · Ep N" line, or None for adult or malformed entries."""
+    cells = _schedule_cells(entry, bot_username)
+    if cells is None:
+        return None
+    time_cell, link, episode = cells
+    return f"{time_cell} {link}" + (f" · Ep {episode}" if episode else "")
+
+
+def _schedule_table(rows: list[tuple[str, str, str]]) -> str:
     return (
-        f'<code>{aired:%H:%M}</code> <a href="{html.escape(url, quote=True)}">'
-        f"{html.escape(title)}</a>{episode}"
-    )
-
-
-def _schedule_rich_html(day: Any, schedules: list[Any], bot_username: str | None, note: str) -> str:
-    """The day's schedule as a rich message: heading, Time / Anime / Ep table, UTC footer."""
-    rows: list[tuple[str, str, str]] = []
-    for entry in schedules:
-        media = entry.get("media") if isinstance(entry, dict) else None
-        if not isinstance(media, dict) or media.get("isAdult") or not media.get("id"):
-            continue
-        title = _pick_title(media.get("title"), prefer_english=True)
-        url = (
-            f"https://t.me/{bot_username}?start=anime_{media['id']}"
-            if bot_username
-            else f"https://anilist.co/anime/{media['id']}"
-        )
-        aired = datetime.fromtimestamp(int(entry.get("airingAt") or 0), UTC)
-        rows.append(
-            (
-                f"<code>{aired:%H:%M}</code>",
-                f'<a href="{html.escape(url, quote=True)}">{html.escape(title)}</a>',
-                html.escape(str(entry.get("episode") or "–")),
-            )
-        )
-    heading = f"<h3>📅 Airing on {day:%A, %d %b}</h3>"
-    if not rows:
-        body = f"<p>{html.escape(note) if note else 'No episodes scheduled.'}</p>"
-        return heading + body
-    table = (
         "<table bordered striped compact><tr><th>Time</th><th>Anime</th><th align=\"center\">Ep</th></tr>"
         + "".join(
             f"<tr><td>{time_}</td><td>{title}</td><td align=\"center\">{ep}</td></tr>"
@@ -100,10 +82,22 @@ def _schedule_rich_html(day: Any, schedules: list[Any], bot_username: str | None
         )
         + "</table>"
     )
+
+
+def _schedule_rich_html(day: Any, schedules: list[Any], bot_username: str | None, note: str) -> str:
+    """The day's schedule as a rich message: heading, Time / Anime / Ep table, UTC footer."""
+    rows = [
+        (time_cell, link, html.escape(str(episode or "–")))
+        for time_cell, link, episode in filter(None, (_schedule_cells(entry, bot_username) for entry in schedules))
+    ]
+    heading = f"<h3>📅 Airing on {day:%A, %d %b}</h3>"
+    if not rows:
+        body = f"<p>{html.escape(note) if note else 'No episodes scheduled.'}</p>"
+        return heading + body
     footer = f"{len(rows)} episodes · times in UTC"
     if note:
         footer += f" · {html.escape(note)}"
-    return heading + table + f"<footer>{footer}</footer>"
+    return heading + _schedule_table(rows) + f"<footer>{footer}</footer>"
 
 
 async def get_scheduled_rich(day_index: int = 9) -> tuple[str | None, str, int]:
@@ -208,20 +202,17 @@ async def _scheduled_views(day_index: int) -> tuple[str | None, str, int]:
     return rich_html, result_text, weekday_idx
 
 
-async def _get_filler_directory() -> dict[str, str]:
-    """Fetch and cache the animefillerlist.com/shows title->slug index for 6 hours."""
-    now = time.monotonic()
-    if (
+def _filler_cache_fresh(now: float) -> bool:
+    """The cached show index is set, unexpired, and came from the current fetcher (tests swap it)."""
+    return bool(
         _FILLER_SHOWS_CACHE["index"]
         and _FILLER_SHOWS_CACHE["expires_at"] > now
         and _FILLER_SHOWS_CACHE["fetcher"] is _fetch_text
-    ):
-        return _FILLER_SHOWS_CACHE["index"]
+    )
 
-    page_html = await _fetch_text("https://www.animefillerlist.com/shows")
-    if not page_html:
-        return {}
 
+def _parse_filler_directory(page_html: str) -> dict[str, str]:
+    """Title -> slug for every show listed on animefillerlist.com/shows."""
     soup = BeautifulSoup(page_html, "html.parser")
     directory: dict[str, str] = {}
     for group_div in soup.find_all("div", attrs={"class": "Group"}):
@@ -233,7 +224,20 @@ async def _get_filler_directory() -> dict[str, str]:
             slug = str(anchor["href"]).rstrip("/").split("/")[-1]
             if show_title and slug:
                 directory[show_title] = slug
+    return directory
 
+
+async def _get_filler_directory() -> dict[str, str]:
+    """Fetch and cache the animefillerlist.com/shows title->slug index for 6 hours."""
+    now = time.monotonic()
+    if _filler_cache_fresh(now):
+        return _FILLER_SHOWS_CACHE["index"]
+
+    page_html = await _fetch_text("https://www.animefillerlist.com/shows")
+    if not page_html:
+        return {}
+
+    directory = _parse_filler_directory(page_html)
     if directory:
         _FILLER_SHOWS_CACHE["index"] = directory
         _FILLER_SHOWS_CACHE["expires_at"] = now + _FILLER_CACHE_TTL_SECONDS

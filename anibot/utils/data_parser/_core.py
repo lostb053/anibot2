@@ -266,6 +266,27 @@ def _truncate_formatted_text(text: str, max_length: int) -> str:
     return f"{truncated}..."
 
 
+def _description_plain_text(raw_text: str, strip_spoilers: bool) -> str:
+    """AniList description HTML as plain text: line breaks and list items kept, other tags dropped."""
+    prepared = _BR_TAG_RE.sub("\n", raw_text)
+    prepared = _CLOSE_P_RE.sub("\n\n", prepared)
+    prepared = _OPEN_LI_RE.sub("• ", prepared)
+    prepared = _CLOSE_LI_RE.sub("\n", prepared)
+    if strip_spoilers:
+        prepared = _SPOILER_BLOCK_RE.sub("[Spoiler]", prepared)
+    plain = BeautifulSoup(prepared, "html.parser").get_text()
+    return _EXCESS_NEWLINES_RE.sub("\n\n", plain).strip()
+
+
+def _cut_code_safe(plain: str, max_length: int) -> str:
+    """Cut at a space near `max_length` and add "..." (text shown inside backticks has no markdown)."""
+    cutoff = max_length
+    space_idx = plain.rfind(" ", max(0, cutoff - 30), cutoff)
+    if space_idx > 0:
+        cutoff = space_idx
+    return f"{plain[:cutoff].rstrip()}..."
+
+
 def _clean_description(
     raw_text: str | None,
     max_length: int | None = None,
@@ -281,30 +302,15 @@ def _clean_description(
     if not raw_text or not raw_text.strip():
         return "", False
 
-    prepared = _BR_TAG_RE.sub("\n", raw_text)
-    prepared = _CLOSE_P_RE.sub("\n\n", prepared)
-    prepared = _OPEN_LI_RE.sub("• ", prepared)
-    prepared = _CLOSE_LI_RE.sub("\n", prepared)
-
-    if strip_spoilers:
-        prepared = _SPOILER_BLOCK_RE.sub("[Spoiler]", prepared)
-
-    plain = BeautifulSoup(prepared, "html.parser").get_text()
-    plain = _EXCESS_NEWLINES_RE.sub("\n\n", plain).strip()
-
+    plain = _description_plain_text(raw_text, strip_spoilers)
     if code_safe:
         plain = plain.replace("`", "'")
 
-    if max_length is not None and len(plain) > max_length:
-        if code_safe:
-            cutoff = max_length
-            space_idx = plain.rfind(" ", max(0, cutoff - 30), cutoff)
-            if space_idx > 0:
-                cutoff = space_idx
-            return f"{plain[:cutoff].rstrip()}...", True
-        return _truncate_formatted_text(plain, max_length), True
-
-    return plain, False
+    if max_length is None or len(plain) <= max_length:
+        return plain, False
+    if code_safe:
+        return _cut_code_safe(plain, max_length), True
+    return _truncate_formatted_text(plain, max_length), True
 
 
 

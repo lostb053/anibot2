@@ -36,29 +36,29 @@ from .user_queries import (
 )
 
 
+def _progress_text(raw_status: str, progress: Any) -> str:
+    """The text between the status and the title: "3 of ", " 3 at ", " 3 of " or " "."""
+    if raw_status in ("watched episode", "read chapter"):
+        return f"{progress} of " if progress is not None else ""
+    preposition = "at" if raw_status == "dropped" else "of"
+    return f" {progress} {preposition} " if progress is not None else " "
+
+
 def _activity_line(entry: Any) -> str | None:
     """One "⚬ Watched episode 3 of Title" line, or None for an entry without media or status."""
-    if not isinstance(entry, dict):
-        return None
-    media_info = entry.get("media")
+    media_info = entry.get("media") if isinstance(entry, dict) else None
     if not isinstance(media_info, dict):
+        return None
+    raw_status = str(entry.get("status") or "").strip()
+    if not raw_status:
         return None
     title = _pick_title(media_info.get("title"))
     site_url = media_info.get("siteUrl") or ""
     linked_name = f"[{title}]({site_url})" if site_url else f"**{title}**"
-
-    raw_status = str(entry.get("status") or "").strip()
-    if not raw_status:
-        return None
-    status_label = raw_status.capitalize()
-    progress = entry.get("progress")
-
+    progress_part = _progress_text(raw_status, entry.get("progress"))
     if raw_status in ("watched episode", "read chapter"):
-        progress_part = f"{progress} of " if progress is not None else ""
-        return f"⚬ {status_label} {progress_part}{linked_name}"
-    preposition = "at" if raw_status == "dropped" else "of"
-    progress_part = f" {progress} {preposition} " if progress is not None else " "
-    return f"⚬ {status_label}{progress_part}{linked_name}"
+        return f"⚬ {raw_status.capitalize()} {progress_part}{linked_name}"
+    return f"⚬ {raw_status.capitalize()}{progress_part}{linked_name}"
 
 
 async def get_user_activity(
@@ -379,6 +379,22 @@ def progress_limit(info: dict) -> int | None:
     return max(aired, int(info.get("progress") or 0))
 
 
+def _clamped_progress(info: dict[str, Any], progress: int) -> int:
+    """`progress`, at least 0 and at most what has come out (see `progress_limit`)."""
+    clamped = max(0, int(progress))
+    limit = progress_limit(info)
+    return clamped if limit is None else min(limit, clamped)
+
+
+def _status_for_progress(status: str | None, total: int | None, progress: int) -> str | None:
+    """COMPLETED at the last episode/chapter, CURRENT once started (or with no status yet)."""
+    if total is not None and 0 < total <= progress:
+        return "COMPLETED"
+    if (progress > 0 and status in (None, "PLANNING")) or status is None:
+        return "CURRENT"
+    return status
+
+
 async def update_media_progress(
     media_id: int,
     media_type: str,
@@ -390,18 +406,8 @@ async def update_media_progress(
     if not info:
         return None
 
-    total = info["total"]
-    clamped = max(0, int(progress))
-    limit = progress_limit(info)
-    if limit is not None:
-        clamped = min(limit, clamped)
-
-    new_status = info["status"]
-    if total is not None and 0 < total <= clamped:
-        new_status = "COMPLETED"
-    elif (clamped > 0 and new_status in (None, "PLANNING")) or new_status is None:
-        new_status = "CURRENT"
-
+    clamped = _clamped_progress(info, progress)
+    new_status = _status_for_progress(info["status"], info["total"], clamped)
     response = await _query_anilist(
         PROGRESS_MUTATION,
         {"id": int(media_id), "progress": clamped, "status": new_status},

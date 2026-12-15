@@ -381,6 +381,15 @@ _BULLET_LINE = re.compile(r"^[•⚬▸➤]\s*(?P<item>.+)$")
 _NUMBERED_LINE = re.compile(r"^(?P<num>\d+)\.\s+(?P<item>.+)$")
 
 
+def _list_item(line: str) -> tuple[re.Match | None, int | None]:
+    """(match holding the item text, its number for a numbered line) for a list line, else (None, None)."""
+    bullet = _BULLET_LINE.match(line)
+    if bullet:
+        return bullet, None
+    numbered = _NUMBERED_LINE.match(line)
+    return numbered, int(numbered["num"]) if numbered else None
+
+
 def _split_listing(
     lines: list[str], convert: Callable[[str], str]
 ) -> tuple[list[str], list[str], int | None, list[str]]:
@@ -389,20 +398,14 @@ def _split_listing(
     ordered_start: int | None = None
     before: list[str] = []
     after: list[str] = []
-    for line in lines:
-        if not line:
-            continue
-        bullet = _BULLET_LINE.match(line)
-        numbered = _NUMBERED_LINE.match(line)
-        match = bullet or numbered
+    for line in filter(None, lines):
+        match, number = _list_item(line)
         if match and not after:
-            if numbered and ordered_start is None and not items:
-                ordered_start = int(numbered["num"])
+            if ordered_start is None and not items:
+                ordered_start = number
             items.append(convert(match["item"]))
-        elif items:
-            after.append(convert(line))
         else:
-            before.append(convert(line))
+            (after if items else before).append(convert(line))
     return before, items, ordered_start, after
 
 
@@ -534,6 +537,32 @@ def _run_to_block(kind: str, items: list[Any]) -> str:
     return paragraph("<br>".join(items))
 
 
+def _caption_heading(lines: list[str]) -> tuple[str | None, list[str]]:
+    """(heading block or None, remaining lines): the first line heads the card when it is
+    plain text or a bold label."""
+    first_kind, first_item = _classify_line(lines[0])
+    if first_kind not in ("text", "subhead"):
+        return None, lines
+    title = first_item if first_kind == "subhead" else lines[0]
+    return heading(title.replace("<b>", "").replace("</b>", "").rstrip(":"), 3), lines[1:]
+
+
+def _caption_runs(lines: list[str]) -> list[str]:
+    """Group consecutive lines of the same kind into one block each; blank lines end a run."""
+    blocks: list[str] = []
+    run_kind = ""
+    run_items: list[Any] = []
+    for line in [*lines, ""]:
+        kind, item = _classify_line(line) if line else ("", None)
+        if run_items and kind != run_kind:
+            blocks.append(_run_to_block(run_kind, run_items))
+            run_items = []
+        if kind:
+            run_kind = kind
+            run_items.append(item)
+    return blocks
+
+
 def caption_html_to_blocks(caption_html: str) -> str:
     """Lay out a card caption: title heading, `Label: value` runs as tables, lists, links, text.
 
@@ -548,23 +577,8 @@ def caption_html_to_blocks(caption_html: str) -> str:
     lines = [line.strip() for line in caption_html.split("\n")]
     if not lines or not lines[0]:
         return ""
-    blocks: list[str] = []
-    first_kind, first_item = _classify_line(lines[0])
-    if first_kind in ("text", "subhead"):
-        title = first_item if first_kind == "subhead" else lines[0]
-        blocks.append(heading(title.replace("<b>", "").replace("</b>", "").rstrip(":"), 3))
-        lines = lines[1:]
-    run_kind = ""
-    run_items: list[Any] = []
-    for line in [*lines, ""]:
-        kind, item = _classify_line(line) if line else ("", None)
-        if run_items and kind != run_kind:
-            blocks.append(_run_to_block(run_kind, run_items))
-            run_items = []
-        if kind:
-            run_kind = kind
-            run_items.append(item)
-    return join(*blocks).replace(_BREAK, "<br>")
+    title_block, lines = _caption_heading(lines)
+    return join(title_block, *_caption_runs(lines)).replace(_BREAK, "<br>")
 
 
 async def card_layouts(

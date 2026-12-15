@@ -17,7 +17,7 @@ jobs:
     if: github.repository == 'lostb053/anibot2'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Count files and lines of code
         run: |
           files=$(git ls-files | wc -l)

@@ -13,8 +13,8 @@ jobs:
     # Runs the PR's code, so it gets no secrets.
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
           cache: pip
@@ -23,7 +23,7 @@ jobs:
       # Offline suite: AniList, Telegram and MongoDB are mocked, so no secrets are needed.
       - run: python -W error -m coverage run --source=anibot -m unittest discover -s tests
       - run: python -m coverage xml -o coverage.xml
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: coverage
           path: coverage.xml
@@ -38,7 +38,7 @@ jobs:
       # It is unset on fork PRs, so the upload is skipped there.
       HAS_CODACY_TOKEN: ${{ secrets.CODACY_PROJECT_TOKEN != '' }}
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         if: env.HAS_CODACY_TOKEN == 'true'
         with:
           name: coverage
@@ -52,7 +52,7 @@ jobs:
   docker-smoke:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Build production image
         run: docker build --build-arg ALLOW_SUDO=false -t anibot2:smoke .
       - name: Verify runtime binaries and plugin loader

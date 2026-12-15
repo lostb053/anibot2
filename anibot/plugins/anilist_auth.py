@@ -157,6 +157,8 @@ async def _exchange_oauth_code(clean_code: str, user_id: int, message: Message) 
         return
 
     # Ask before saving: whoever approved on AniList might not be this Telegram user.
+    # Drop any earlier unconfirmed prompt for this user so only one stays active.
+    await OAUTH_PENDING_LINKS.delete_many({"user": user_id})
     link_key = secrets.token_hex(6)
     await OAUTH_PENDING_LINKS.insert_one(
         {
@@ -218,14 +220,16 @@ async def auth_confirm_btn(_client: Client, cq: CallbackQuery):
     if action == "authno":
         await edit_text_safe(cq, "Cancelled. No AniList account was linked.")
         return await cq.answer()
-    if await _is_user_authorized(pending["user"]):
-        # An older prompt must not silently replace a link confirmed since.
+    # Atomically insert only if no account is linked yet, so concurrent or older
+    # confirmation prompts cannot silently overwrite an existing link.
+    result = await AUTH_USERS.update_one(
+        {"id": pending["user"]},
+        {"$setOnInsert": {"id": pending["user"], "token": pending["token"]}},
+        upsert=True,
+    )
+    if getattr(result, "upserted_id", None) is None:
         await edit_text_safe(cq, _ALREADY_LINKED_TEXT)
         return await cq.answer()
-    # Upsert keeps one token document per user even if two logins race.
-    await AUTH_USERS.update_one(
-        {"id": pending["user"]}, {"$set": {"token": pending["token"]}}, upsert=True
-    )
     await edit_text_safe(cq, f"Linked AniList account **{pending.get('name', '')}**.")
     await cq.answer("Authorization successful!")
 

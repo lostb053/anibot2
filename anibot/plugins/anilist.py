@@ -6,10 +6,11 @@
 Callback data is limited to 64 bytes, so buttons use short prefixes. Fields are
 joined with "_", and the last field is always the ID of the user (or channel)
 who may press the button (see `helper.check_user`). Companion modules hold
-OAuth (`anilist_auth`), user/list/score (`anilist_user`), card extras
-(`anilist_info`), group settings (`anilist_settings`), `/archive`
-(`anilist_archive`), `/staff` (`anilist_staff`), `/progress`
-(`anilist_progress`), and inline mode (`anilist_inline`).
+OAuth (`anilist_auth`), user/profile (`anilist_user`), scores (`anilist_score`),
+favourites & list updates (`anilist_list`), card extras (`anilist_info`),
+group settings (`anilist_settings`), `/archive` (`anilist_archive`), `/staff`
+(`anilist_staff`), `/progress` (`anilist_progress`, `anilist_progress_card`),
+and inline mode (`anilist_inline`).
 
 Search results that paginate store the query text in a cache (in RAM, backed by
 MongoDB for 24 hours) and put only its short key in the callback. That is why many

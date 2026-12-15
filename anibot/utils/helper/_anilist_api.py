@@ -5,7 +5,7 @@ import asyncio
 from aiohttp import ContentTypeError
 
 from ... import get_session
-from ._guards import AUTH_USERS
+from ._storage import AUTH_USERS
 
 
 async def _anilist_headers(auth: bool, user: int | None) -> dict[str, str]:

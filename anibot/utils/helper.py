@@ -97,6 +97,11 @@ async def cache_set(key: str, value: Any) -> None:
     )
 
 
+async def cache_delete(key: str) -> None:
+    """Drop persisted callback query state (cache_get then returns None, as when unset)."""
+    await QUERY_CACHE.delete_one({"_id": key})
+
+
 async def cache_get(key: str) -> Any:
     """Fetch persisted callback query state from MongoDB if evicted from RAM."""
     doc = await QUERY_CACHE.find_one({"_id": key})

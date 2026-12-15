@@ -50,7 +50,6 @@ from pyrogram.enums import ButtonStyle, ChatType, ParseMode
 from pyrogram.errors import (
     FloodWait,
     RPCError,
-    UserNotParticipant,
 )
 from pyrogram.types import (
     CallbackQuery,
@@ -165,6 +164,7 @@ from .anilist_common import (
     _handle_paginated_media_search,
     _is_result_adult,
     _is_user_authorized,
+    _mark_group_on,
     _open_card_picker,
     _picker_key,
     _picker_lock,
@@ -435,7 +435,9 @@ async def settings_cmd(_client: Client, message: Message):
     if not has_permission:
         try:
             member_status = (await anibot.get_chat_member(chat_id, user_id)).status
-        except UserNotParticipant:
+        except FloodWait:
+            raise
+        except RPCError:  # not a member, or the bot can no longer see the group
             member_status = None
         has_permission = member_status in _ADMIN_STATUSES
 
@@ -1083,7 +1085,7 @@ async def nsfw_toggle_btn(client: Client, cq: CallbackQuery):
         filter_doc = {key_field: chat_id}
         now_enabled = not await collection.find_one(filter_doc)
         if now_enabled:
-            await collection.insert_one(filter_doc)
+            await _mark_group_on(collection, chat_id)
         else:
             await collection.find_one_and_delete(filter_doc)
         if action == "sfw":
@@ -1094,7 +1096,7 @@ async def nsfw_toggle_btn(client: Client, cq: CallbackQuery):
         if now_spoiling:
             await NSFW_UNSPOILED_GROUPS.find_one_and_delete({"_id": chat_id})
         else:
-            await NSFW_UNSPOILED_GROUPS.insert_one({"_id": chat_id})
+            await _mark_group_on(NSFW_UNSPOILED_GROUPS, chat_id)
         remember_spoiler_state(chat_id, now_spoiling)
 
     keyboard = await _build_settings_keyboard(chat_id)
@@ -1698,7 +1700,7 @@ async def headlines_btn(client: Client, cq: CallbackQuery):
             if enabled:
                 await collection.find_one_and_delete({"_id": chat_id})
             else:
-                await collection.insert_one({"_id": chat_id})
+                await _mark_group_on(collection, chat_id)
             enabled = not enabled
         rows.append([_switch_button(label, enabled, f"headlines_{feed_action}_{chat_id}")])
     rows.append([InlineKeyboardButton(text="Back", callback_data=f"settogl_call_{chat_id}")])

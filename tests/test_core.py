@@ -5290,7 +5290,7 @@ class TestRichMessages(unittest.TestCase):
 
         from anibot.plugins import anilist, anilist_common
 
-        for helper_name in ("cache_get", "cache_set"):
+        for helper_name in ("cache_delete", "cache_get", "cache_set"):
             patcher = mock.patch.object(anilist_common, helper_name, mock.AsyncMock(return_value=None))
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -5336,7 +5336,7 @@ class TestRichMessages(unittest.TestCase):
 
         from anibot.plugins import anilist, anilist_common
 
-        for helper_name in ("cache_get", "cache_set"):
+        for helper_name in ("cache_delete", "cache_get", "cache_set"):
             patcher = mock.patch.object(anilist_common, helper_name, mock.AsyncMock(return_value=None))
             patcher.start()
             self.addCleanup(patcher.stop)

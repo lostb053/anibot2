@@ -36,6 +36,31 @@ from .user_queries import (
 )
 
 
+def _progress_text(raw_status: str, progress: Any) -> str:
+    """The text between the status and the title: "3 of ", " 3 at ", " 3 of " or " "."""
+    if raw_status in ("watched episode", "read chapter"):
+        return f"{progress} of " if progress is not None else ""
+    preposition = "at" if raw_status == "dropped" else "of"
+    return f" {progress} {preposition} " if progress is not None else " "
+
+
+def _activity_line(entry: Any) -> str | None:
+    """One "⚬ Watched episode 3 of Title" line, or None for an entry without media or status."""
+    media_info = entry.get("media") if isinstance(entry, dict) else None
+    if not isinstance(media_info, dict):
+        return None
+    raw_status = str(entry.get("status") or "").strip()
+    if not raw_status:
+        return None
+    title = _pick_title(media_info.get("title"))
+    site_url = media_info.get("siteUrl") or ""
+    linked_name = f"[{title}]({site_url})" if site_url else f"**{title}**"
+    progress_part = _progress_text(raw_status, entry.get("progress"))
+    if raw_status in ("watched episode", "read chapter"):
+        return f"⚬ {raw_status.capitalize()} {progress_part}{linked_name}"
+    return f"⚬ {raw_status.capitalize()}{progress_part}{linked_name}"
+
+
 async def get_user_activity(
     id_: int | str,
     user: int,
@@ -50,31 +75,7 @@ async def get_user_activity(
         user=user,
     )
     activities = (((response.get("data") or {}).get("Page") or {}).get("activities")) or []
-    activity_lines: list[str] = []
-
-    for entry in activities:
-        if not isinstance(entry, dict):
-            continue
-        media_info = entry.get("media")
-        if not isinstance(media_info, dict):
-            continue
-        title = _pick_title(media_info.get("title"))
-        site_url = media_info.get("siteUrl") or ""
-        linked_name = f"[{title}]({site_url})" if site_url else f"**{title}**"
-
-        raw_status = str(entry.get("status") or "").strip()
-        if not raw_status:
-            continue
-        status_label = raw_status.capitalize()
-        progress = entry.get("progress")
-
-        if raw_status in ("watched episode", "read chapter"):
-            progress_part = f"{progress} of " if progress is not None else ""
-            activity_lines.append(f"⚬ {status_label} {progress_part}{linked_name}")
-        else:
-            preposition = "at" if raw_status == "dropped" else "of"
-            progress_part = f" {progress} {preposition} " if progress is not None else " "
-            activity_lines.append(f"⚬ {status_label}{progress_part}{linked_name}")
+    activity_lines = [line for line in map(_activity_line, activities) if line]
 
     activity_text = (
         "\n".join(activity_lines) + "\n"
@@ -200,6 +201,51 @@ async def toggle_favourites(id_: int, media: str, user: int) -> str:
     return "ok" if toggled is not None else "failed"
 
 
+def _user_stats_caption(statistics: dict[str, Any]) -> str:
+    """The anime and manga statistics block of a /user or /flex card."""
+    anime_stats = statistics.get("anime") or {}
+    manga_stats = statistics.get("manga") or {}
+    return (
+        "\n**Anime Stats**:\n\n"
+        f"Total Anime Watched: `{anime_stats.get('count', 0)}`\n"
+        f"Total Episode Watched: `{anime_stats.get('episodesWatched', 0)}`\n"
+        f"Total Time Spent: `{anime_stats.get('minutesWatched', 0)}`\n"
+        f"Average Score: `{anime_stats.get('meanScore', 0)}`\n\n"
+        "**Manga Stats**:\n\n"
+        f"Total Manga Read: `{manga_stats.get('count', 0)}`\n"
+        f"Total Chapters Read: `{manga_stats.get('chaptersRead', 0)}`\n"
+        f"Total Volumes Read: `{manga_stats.get('volumesRead', 0)}`\n"
+        f"Average Score: `{manga_stats.get('meanScore', 0)}`\n"
+    )
+
+
+def _user_card_buttons(
+    user_data: dict[str, Any],
+    user_id: Any,
+    owner_id: int | str | None,
+    *,
+    own_card: bool,
+) -> list[list[InlineKeyboardButton]]:
+    """Favourites and Activity (on the viewer's own card only) above a Profile link."""
+    button_rows: list[list[InlineKeyboardButton]] = []
+    if own_card:
+        button_rows.append(
+            [
+                InlineKeyboardButton(
+                    "Favourites",
+                    callback_data=f"myfavs_{user_id}_yes_{owner_id}",
+                ),
+                InlineKeyboardButton(
+                    "Activity",
+                    callback_data=f"myacc_{user_id}_{owner_id}",
+                ),
+            ]
+        )
+    profile_url = str(user_data.get("siteUrl") or f"https://anilist.co/user/{user_id}")
+    button_rows.append([InlineKeyboardButton("Profile", url=profile_url)])
+    return button_rows
+
+
 async def get_user(
     vars_: dict[str, Any] | None,
     req: str,
@@ -225,40 +271,9 @@ async def get_user(
         return ["User not found or authorization expired."]
 
     user_id = user_data["id"]
-    statistics = user_data.get("statistics") or {}
-    anime_stats = statistics.get("anime") or {}
-    manga_stats = statistics.get("manga") or {}
-
-    stats_caption = (
-        "\n**Anime Stats**:\n\n"
-        f"Total Anime Watched: `{anime_stats.get('count', 0)}`\n"
-        f"Total Episode Watched: `{anime_stats.get('episodesWatched', 0)}`\n"
-        f"Total Time Spent: `{anime_stats.get('minutesWatched', 0)}`\n"
-        f"Average Score: `{anime_stats.get('meanScore', 0)}`\n\n"
-        "**Manga Stats**:\n\n"
-        f"Total Manga Read: `{manga_stats.get('count', 0)}`\n"
-        f"Total Chapters Read: `{manga_stats.get('chaptersRead', 0)}`\n"
-        f"Total Volumes Read: `{manga_stats.get('volumesRead', 0)}`\n"
-        f"Average Score: `{manga_stats.get('meanScore', 0)}`\n"
-    )
-
-    button_rows: list[list[InlineKeyboardButton]] = []
-    if not is_public_lookup:
-        owner_id = user if display_user is None else display_user
-        button_rows.append(
-            [
-                InlineKeyboardButton(
-                    "Favourites",
-                    callback_data=f"myfavs_{user_id}_yes_{owner_id}",
-                ),
-                InlineKeyboardButton(
-                    "Activity",
-                    callback_data=f"myacc_{user_id}_{owner_id}",
-                ),
-            ]
-        )
-    profile_url = str(user_data.get("siteUrl") or f"https://anilist.co/user/{user_id}")
-    button_rows.append([InlineKeyboardButton("Profile", url=profile_url)])
+    stats_caption = _user_stats_caption(user_data.get("statistics") or {})
+    owner_id = user if display_user is None else display_user
+    button_rows = _user_card_buttons(user_data, user_id, owner_id, own_card=not is_public_lookup)
 
     return [
         f"https://img.anili.st/user/{user_id}?a={time.time()}",
@@ -299,7 +314,15 @@ async def update_anilist(
         user=int(user),
     )
     payload = (response.get("data") or {}).get(result_field)
-    return "ok" if payload is not None else "failed"
+    # A failed delete still returns {"deleted": false}, and an update that matched no
+    # entry returns [], so a non-null payload alone is not success.
+    if result_field == "DeleteMediaListEntry":
+        succeeded = isinstance(payload, dict) and bool(payload.get("deleted"))
+    elif result_field == "UpdateMediaListEntries":
+        succeeded = isinstance(payload, list) and bool(payload)
+    else:
+        succeeded = isinstance(payload, dict)
+    return "ok" if succeeded else "failed"
 
 
 async def get_media_progress(
@@ -356,6 +379,22 @@ def progress_limit(info: dict) -> int | None:
     return max(aired, int(info.get("progress") or 0))
 
 
+def _clamped_progress(info: dict[str, Any], progress: int) -> int:
+    """`progress`, at least 0 and at most what has come out (see `progress_limit`)."""
+    clamped = max(0, int(progress))
+    limit = progress_limit(info)
+    return clamped if limit is None else min(limit, clamped)
+
+
+def _status_for_progress(status: str | None, total: int | None, progress: int) -> str | None:
+    """COMPLETED at the last episode/chapter, CURRENT once started (or with no status yet)."""
+    if total is not None and 0 < total <= progress:
+        return "COMPLETED"
+    if (progress > 0 and status in (None, "PLANNING")) or status is None:
+        return "CURRENT"
+    return status
+
+
 async def update_media_progress(
     media_id: int,
     media_type: str,
@@ -367,18 +406,8 @@ async def update_media_progress(
     if not info:
         return None
 
-    total = info["total"]
-    clamped = max(0, int(progress))
-    limit = progress_limit(info)
-    if limit is not None:
-        clamped = min(limit, clamped)
-
-    new_status = info["status"]
-    if total is not None and total > 0 and clamped >= total:
-        new_status = "COMPLETED"
-    elif (clamped > 0 and new_status in (None, "PLANNING")) or new_status is None:
-        new_status = "CURRENT"
-
+    clamped = _clamped_progress(info, progress)
+    new_status = _status_for_progress(info["status"], info["total"], clamped)
     response = await _query_anilist(
         PROGRESS_MUTATION,
         {"id": int(media_id), "progress": clamped, "status": new_status},

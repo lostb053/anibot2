@@ -2,6 +2,7 @@
 
 import asyncio
 import os
+from contextlib import suppress
 from os.path import basename
 
 from pyrogram.types import Message
@@ -12,6 +13,38 @@ from .helper import (
     logger,
     rand_key,
 )
+
+# ffmpeg, ffprobe and lottie_convert.py finish in seconds on real media; a crafted
+# file must not keep one running for good.
+SUBPROCESS_TIMEOUT = 60.0
+
+
+# /reverse and /sauce search one frame: a bigger file is not downloaded at all.
+MAX_MEDIA_BYTES = 10 * 1024 * 1024
+TOO_BIG_TEXT = "That file is over 10 MB. Send a smaller one."
+
+
+def media_too_big(media) -> bool:
+    """True when Telegram reports the media as larger than MAX_MEDIA_BYTES."""
+    size = getattr(media, "file_size", None)
+    return isinstance(size, int) and size > MAX_MEDIA_BYTES
+
+
+async def communicate_or_kill(
+    process: asyncio.subprocess.Process, seconds: float = SUBPROCESS_TIMEOUT
+) -> tuple[bytes, bytes]:
+    """`process.communicate()`, killing the process if it times out or the caller is cancelled.
+
+    Raises TimeoutError on timeout.
+    """
+    try:
+        return await asyncio.wait_for(process.communicate(), seconds)
+    except BaseException:
+        if process.returncode is None:
+            with suppress(ProcessLookupError):
+                process.kill()
+            await process.wait()
+        raise
 
 
 async def _exec_args(*args: str) -> tuple[str, str, int, int]:
@@ -26,7 +59,10 @@ async def _exec_args(*args: str) -> tuple[str, str, int, int]:
         )
     except FileNotFoundError:
         return ("", f"Executable not found: {args[0]}", 127, 0)
-    stdout, stderr = await process.communicate()
+    try:
+        stdout, stderr = await communicate_or_kill(process)
+    except TimeoutError:
+        return ("", f"Timed out after {SUBPROCESS_TIMEOUT:g}s: {args[0]}", 124, process.pid)
     return (
         stdout.decode("utf-8", "replace").strip(),
         stderr.decode("utf-8", "replace").strip(),
@@ -79,10 +115,30 @@ async def _convert_or_fail(
     return None
 
 
-async def media_to_image(
-    client, _message: Message, status_msg: Message, replied: Message
-) -> str | None:
-    """Download photo/sticker/GIF/video and return a local image path for reverse search."""
+async def _lottie_to_png(tgs_path: str, png_path: str) -> None:
+    """Render the first frame of an animated (Lottie) sticker to PNG, logging a failure.
+
+    lottie writes PNG only with cairosvg installed, so it writes SVG and ffmpeg
+    (built with librsvg) rasterizes that.
+    """
+    svg_path = f"{os.path.splitext(png_path)[0]}.svg"
+    try:
+        for args in (
+            ("lottie_convert.py", "--frame", "0", "-if", "lottie", "-of", "svg",
+             tgs_path, svg_path),
+            ("ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", svg_path,
+             "-frames:v", "1", png_path),
+        ):
+            _, stderr, returncode, _ = await _exec_args(*args)
+            if returncode != 0:
+                logger.warning("%s failed (%s): %s", args[0], returncode, stderr)
+                return
+    finally:
+        _remove_if_exists(svg_path)
+
+
+async def _download_for_search(client, status_msg: Message, replied: Message) -> str | None:
+    """Download the replied photo/sticker/GIF/video; on failure say why and return None."""
     media = (
         replied.photo
         or replied.sticker
@@ -91,6 +147,9 @@ async def media_to_image(
     )
     if not media:
         await _fail_status(status_msg, "Media Type Is Invalid !")
+        return None
+    if media_too_big(media):
+        await _fail_status(status_msg, TOO_BIG_TEXT)
         return None
 
     os.makedirs(DOWN_PATH, exist_ok=True)
@@ -101,6 +160,41 @@ async def media_to_image(
     if not downloaded or not os.path.exists(downloaded):
         await _fail_status(status_msg, "Failed to download media.")
         return None
+    return downloaded
+
+
+async def _rename_webp(downloaded: str, out_dir: str, status_msg: Message) -> str | None:
+    """Give a WebP sticker a .png name (renamed, not converted)."""
+    # The bytes stay WebP under a .png name, which the trace.moe / SauceNAO uploads
+    # have been accepting.
+    png_file = os.path.join(out_dir, f"{rand_key()}.png")
+    try:
+        os.replace(downloaded, png_file)
+    except OSError:
+        _remove_if_exists(downloaded)
+        await _fail_status(status_msg, "```Sticker not found...```")
+        return None
+    return png_file
+
+
+async def _first_frame(downloaded: str, out_dir: str, status_msg: Message) -> str | None:
+    """The first frame of a video, GIF or video sticker as a JPEG."""
+    await status_msg.edit_text("`Converting Media To Image ...`")
+    jpg_file = os.path.join(out_dir, f"{rand_key()}.jpg")
+    return await _convert_or_fail(
+        lambda: take_screen_shot(downloaded, 0, jpg_file),
+        downloaded, jpg_file, status_msg,
+        "Failed to extract image frame from media.",
+    )
+
+
+async def media_to_image(
+    client, _message: Message, status_msg: Message, replied: Message
+) -> str | None:
+    """Download photo/sticker/GIF/video and return a local image path for reverse search."""
+    downloaded = await _download_for_search(client, status_msg, replied)
+    if downloaded is None:
+        return None
 
     out_dir = os.path.dirname(downloaded) or DOWN_PATH
     kind = _sticker_kind(replied.sticker, downloaded)
@@ -108,35 +202,14 @@ async def media_to_image(
     if kind == "tgs":
         png_file = os.path.join(out_dir, f"{rand_key()}.png")
         return await _convert_or_fail(
-            lambda: _exec_args(
-                "lottie_convert.py", "--frame", "0", "-if", "lottie", "-of", "png",
-                downloaded, png_file,
-            ),
+            lambda: _lottie_to_png(downloaded, png_file),
             downloaded, png_file, status_msg,
             "Failed to convert animated sticker to image.",
         )
-
     if kind == "video" or replied.animation or replied.video:
-        await status_msg.edit_text("`Converting Media To Image ...`")
-        jpg_file = os.path.join(out_dir, f"{rand_key()}.jpg")
-        return await _convert_or_fail(
-            lambda: take_screen_shot(downloaded, 0, jpg_file),
-            downloaded, jpg_file, status_msg,
-            "Failed to extract image frame from media.",
-        )
-
+        return await _first_frame(downloaded, out_dir, status_msg)
     if kind == "webp":
-        # Renamed, not converted: the bytes stay WebP under a .png name, which the
-        # trace.moe / SauceNAO uploads have been accepting.
-        png_file = os.path.join(out_dir, f"{rand_key()}.png")
-        try:
-            os.replace(downloaded, png_file)
-        except OSError:
-            _remove_if_exists(downloaded)
-            await _fail_status(status_msg, "```Sticker not found...```")
-            return None
-        return png_file
-
+        return await _rename_webp(downloaded, out_dir, status_msg)
     return downloaded
 
 

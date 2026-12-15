@@ -18,7 +18,7 @@ from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from .. import anibot, get_session
 from ..utils.db import get_collection
 from ..utils.helper import clog
-from ..utils.tg import failed_pic, send_photo_or_fallback
+from ..utils.tg import failed_pic, is_http_url, send_photo_or_fallback
 
 logger = logging.getLogger(__name__)
 
@@ -67,23 +67,39 @@ def get_filename(url: str) -> str:
     return name
 
 
+# Telegram rejects photos over 10 MB, so a bigger download is wasted.
+_PIC_DL_MAX_BYTES = 10 * 1024 * 1024
+
+
+async def _read_capped(response) -> bytes | None:
+    """The response body, or None when the status isn't 200 or the body is over the photo limit."""
+    if response.status != 200:
+        return None
+    if (response.content_length or 0) > _PIC_DL_MAX_BYTES:
+        return None
+    buffer = bytearray()
+    async for chunk in response.content.iter_chunked(64 * 1024):
+        buffer += chunk
+        if len(buffer) > _PIC_DL_MAX_BYTES:
+            return None
+    return bytes(buffer)
+
+
 async def pic_dl(url: str) -> BytesIO | None:
     """Download an image URL into an in-memory BytesIO buffer, or return None on failure."""
-    if not url:
+    if not is_http_url(url):
         return None
     try:
         session = await get_session()
         async with session.get(url) as response:
-            if response.status != 200:
-                return None
-            bytes_data = await response.read()
-        if not bytes_data:
-            return None
-        stream = BytesIO(bytes_data)
-        stream.name = get_filename(url)
-        return stream
+            bytes_data = await _read_capped(response)
     except (aiohttp.ClientError, OSError):  # OSError covers TimeoutError
         return None
+    if not bytes_data:
+        return None
+    stream = BytesIO(bytes_data)
+    stream.name = get_filename(url)
+    return stream
 
 
 async def _fetch_feed(url: str) -> BeautifulSoup | None:
@@ -150,7 +166,7 @@ def note_topic_change(chat_id: int, thread_id: int | None) -> None:
         topic_ids[chat_id] = thread_id
 
 
-async def _last_seen_mark(coll, feed: BeautifulSoup | None, with_guid: bool = True) -> dict | None:
+async def _last_seen_mark(coll, feed: BeautifulSoup | None) -> dict | None:
     """Seed the last-seen marker on first run so historical RSS items are not spammed.
 
     Each *_TITLE collection holds a single "high-water mark" document: the newest
@@ -167,9 +183,10 @@ async def _last_seen_mark(coll, feed: BeautifulSoup | None, with_guid: bool = Tr
     first_item = feed.find("item")
     if not first_item:
         return None
-    seed_doc = {"_id": str(first_item.find("title"))}
-    if with_guid:
-        seed_doc["guid"] = str(first_item.find("guid"))
+    seed_doc = {
+        "_id": str(first_item.find("title")),
+        "guid": str(first_item.find("guid")),
+    }
     await coll.insert_one(seed_doc)
     return None
 
@@ -177,9 +194,9 @@ async def _last_seen_mark(coll, feed: BeautifulSoup | None, with_guid: bool = Tr
 async def _update_seed(coll, feed: BeautifulSoup) -> None:
     """Replace the stored high-water mark with the feed's newest item.
 
-    The new mark is inserted before the old one is deleted, so a crash in between
-    leaves two marks rather than none. This is not atomic: with two marks,
-    `find_one()` may return either one on the next run.
+    The new mark is upserted before the other marks are deleted, so a crash in
+    between leaves two marks rather than none, and the next run still converges
+    on one: upserting a mark that already exists can't raise DuplicateKeyError.
     """
     first_item = feed.find("item")
     if not first_item:
@@ -188,14 +205,8 @@ async def _update_seed(coll, feed: BeautifulSoup) -> None:
         "_id": str(first_item.find("title")),
         "guid": str(first_item.find("guid")),
     }
-    existing = await coll.find_one()
-    if existing is None:
-        await coll.insert_one(new_doc)
-    elif existing.get("_id") == new_doc["_id"]:
-        await coll.replace_one({"_id": existing["_id"]}, new_doc, upsert=True)
-    else:
-        await coll.insert_one(new_doc)
-        await coll.delete_one({"_id": existing["_id"]})
+    await coll.replace_one({"_id": new_doc["_id"]}, new_doc, upsert=True)
+    await coll.delete_many({"_id": {"$ne": new_doc["_id"]}})
 
 
 def _is_dead_chat_error(exc: Exception) -> bool:
@@ -318,12 +329,50 @@ async def _send_photo_with_fallback(
         await clog("ANIBOT", image_url, link_log_tag)
 
 
+def _fit_caption(caption: str, suffix: str, limit: int = 1024) -> str:
+    """`caption + suffix`, cutting the caption's end so the whole fits a photo caption."""
+    room = limit - len(suffix)
+    if len(caption) > room:
+        caption = caption[: max(0, room - 3)].rstrip() + "..."
+    return caption + suffix
+
+
 def _headline_markup(item: dict) -> InlineKeyboardMarkup:
     """More Info button, plus Source when the item has one."""
     button_row = [InlineKeyboardButton(MORE_INFO, url=item["info_url"])]
     if item.get("source_url"):
         button_row.append(InlineKeyboardButton("Source", url=item["source_url"]))
     return InlineKeyboardMarkup([button_row])
+
+
+async def _photo_sender(item: dict, hashtag: str, link_log_tag: str, preload_bytes: bool):
+    """(send callable for `_send_with_topic_retry`, downloaded photo or None) for one headline."""
+    # RSS URLs come from outside: anything but http(s) could name a local file.
+    image_url: str = item["image_url"] if is_http_url(item["image_url"]) else ""
+    photo_stream: BytesIO | None = None
+    if preload_bytes:
+        photo_stream = await pic_dl(image_url)
+        await asyncio.sleep(1)
+    send = partial(
+        _send_photo_with_fallback,
+        photo_source=photo_stream if photo_stream is not None else (image_url or failed_pic),
+        image_url=image_url,
+        caption=_fit_caption(item["caption"], f"\n\n{hashtag}"),
+        markup=_headline_markup(item),
+        link_log_tag=link_log_tag,
+    )
+    return send, photo_stream
+
+
+async def _send_to_live_groups(
+    send, grps_coll, group_ids: list[int], dead_chats: set[int], log_tag: str, topic_ids: dict[int, int | None]
+) -> None:
+    """Send one item to every group not yet found dead, recording the chats that turn out dead."""
+    for chat_id in group_ids:
+        if chat_id in dead_chats:
+            continue
+        if await _send_with_topic_retry(send, grps_coll, chat_id, log_tag, topic_ids):
+            dead_chats.add(chat_id)
 
 
 async def _broadcast_photo_headlines(
@@ -343,26 +392,9 @@ async def _broadcast_photo_headlines(
 
     try:
         for item in headlines:
-            image_url: str = item["image_url"]
-            photo_stream: BytesIO | None = None
-            if preload_bytes:
-                photo_stream = await pic_dl(image_url)
-                await asyncio.sleep(1)
-
-            send = partial(
-                _send_photo_with_fallback,
-                photo_source=photo_stream if photo_stream is not None else (image_url or failed_pic),
-                image_url=image_url,
-                caption=f"{item['caption']}\n\n{hashtag}",
-                markup=_headline_markup(item),
-                link_log_tag=link_log_tag,
-            )
+            send, photo_stream = await _photo_sender(item, hashtag, link_log_tag, preload_bytes)
             try:
-                for chat_id in group_ids:
-                    if chat_id in dead_chats:
-                        continue
-                    if await _send_with_topic_retry(send, grps_coll, chat_id, log_tag, topic_ids):
-                        dead_chats.add(chat_id)
+                await _send_to_live_groups(send, grps_coll, group_ids, dead_chats, log_tag, topic_ids)
             finally:
                 if photo_stream is not None:
                     photo_stream.close()
@@ -370,21 +402,37 @@ async def _broadcast_photo_headlines(
     finally:
         _release_topic_ids(topic_ids)
 
+
+def _unseen_items(feed: BeautifulSoup, last_seen: dict):
+    """Yield (item, is_marked) for feed items newer than the stored high-water mark.
+
+    The walk stops before the item whose `<title>` matches the mark, and right after
+    the item whose `<guid>` matches it (`is_marked` is True for that one).
+    """
+    for item in feed.find_all("item"):
+        if last_seen["_id"] == str(item.find("title")):
+            return
+        is_marked = last_seen.get("guid") == str(item.find("guid"))
+        yield item, is_marked
+        if is_marked:
+            return
+
+
+def _photo_item(image_url: str, caption: str, info_url: str, source_url: str | None = None) -> dict:
+    """One item for `_broadcast_photo_headlines`."""
+    return {"image_url": image_url, "caption": caption, "info_url": info_url, "source_url": source_url}
+
 def _new_episode_entries(episodes_feed: BeautifulSoup, last_seen: dict) -> list[tuple[list[str], str]]:
     """(title split on " #", guid URL) for feed items newer than the last seen one."""
     raw_entries: list[tuple[list[str], str]] = []
-    for item in episodes_feed.find_all("item"):
+    for item, _ in _unseen_items(episodes_feed, last_seen):
         title_tag = item.find("title")
         guid_tag = item.find("guid")
-        if last_seen["_id"] == str(title_tag):
-            break
         if title_tag and guid_tag:
             title_parts = title_tag.get_text(strip=True).split(" #")
             guid_url = guid_tag.get_text(strip=True)
             if guid_url:
                 raw_entries.append((title_parts, guid_url))
-        if last_seen.get("guid") == str(guid_tag):
-            break
     return raw_entries
 
 
@@ -453,28 +501,49 @@ def _first_http_url(*candidates: str) -> str:
     return ""
 
 
+def _tag_text(tag) -> str:
+    """A tag's stripped text, or "" when the tag is missing."""
+    return tag.get_text(strip=True) if tag else ""
+
+
+def _plain_description(item, max_len: int | None = None) -> str:
+    """An item's `<description>` as plain text (it can carry escaped HTML), cut to `max_len`."""
+    raw_desc = _tag_text(item.find("description"))
+    clean_desc = BeautifulSoup(raw_desc, "html.parser").get_text(" ", strip=True) if raw_desc else ""
+    if max_len is not None and len(clean_desc) > max_len:
+        clean_desc = clean_desc[: max_len - 3] + "..."
+    return clean_desc
+
+
 def _crunchyroll_entry(item, title_tag, link_tag, guid_tag) -> tuple[str, str, str | None] | None:
     """Return (message body, article URL, image URL or None) for one RSS item, or None to skip it."""
     if not (title_tag and (link_tag or guid_tag)):
         return None
     title_text = title_tag.get_text(strip=True)
-    info_url = _first_http_url(
-        link_tag.get_text(strip=True) if link_tag else "",
-        guid_tag.get_text(strip=True) if guid_tag else "",
-    )
+    info_url = _first_http_url(_tag_text(link_tag), _tag_text(guid_tag))
     if not (title_text and info_url):
         return None
-    desc_tag = item.find("description")
-    raw_desc = desc_tag.get_text(strip=True) if desc_tag else ""
-    clean_desc = (
-        BeautifulSoup(raw_desc, "html.parser").get_text(" ", strip=True)
-        if raw_desc
-        else ""
-    )
-    if len(clean_desc) > 350:
-        clean_desc = clean_desc[:347] + "..."
+    clean_desc = _plain_description(item, 350)
     body = f"**{title_text}**\n\n{clean_desc}" if clean_desc else f"**{title_text}**"
     return body, info_url, _extract_item_image_url(item)
+
+
+def _crunchyroll_messages(
+    crunchyroll_feed: BeautifulSoup, last_seen: dict
+) -> tuple[list[dict], list[tuple[str, str]]]:
+    """Split unseen Crunchyroll items into photo headlines and (text, url) messages."""
+    photo_headlines: list[dict] = []
+    text_messages: list[tuple[str, str]] = []
+    for item, _ in _unseen_items(crunchyroll_feed, last_seen):
+        entry = _crunchyroll_entry(item, item.find("title"), item.find("link"), item.find("guid"))
+        if not entry:
+            continue
+        body, info_url, image_url = entry
+        if image_url:
+            photo_headlines.append(_photo_item(image_url, body, info_url))
+        else:
+            text_messages.append((f"{body}\n\n#Crunchyroll", info_url))
+    return photo_headlines, text_messages
 
 
 async def _process_crunchyroll(crunchyroll_feed: BeautifulSoup | None) -> None:
@@ -482,32 +551,8 @@ async def _process_crunchyroll(crunchyroll_feed: BeautifulSoup | None) -> None:
     last_seen = await _last_seen_mark(CRUNCHY_TITLE_COLL, crunchyroll_feed)
     if last_seen is None or crunchyroll_feed is None:
         return
-    photo_headlines: list[dict] = []
-    text_messages: list[tuple[str, str]] = []
-
     try:
-        for item in crunchyroll_feed.find_all("item"):
-            title_tag = item.find("title")
-            guid_tag = item.find("guid")
-            link_tag = item.find("link")
-            if last_seen["_id"] == str(title_tag):
-                break
-            entry = _crunchyroll_entry(item, title_tag, link_tag, guid_tag)
-            if entry:
-                body, info_url, image_url = entry
-                if image_url:
-                    photo_headlines.append(
-                        {
-                            "image_url": image_url,
-                            "caption": body,
-                            "info_url": info_url,
-                            "source_url": None,
-                        }
-                    )
-                else:
-                    text_messages.append((f"{body}\n\n#Crunchyroll", info_url))
-            if last_seen.get("guid") == str(guid_tag):
-                break
+        photo_headlines, text_messages = _crunchyroll_messages(crunchyroll_feed, last_seen)
     except Exception:
         await clog("ANIBOT", f"```{format_exc()}```", "RSS")
         return
@@ -527,6 +572,21 @@ async def _process_crunchyroll(crunchyroll_feed: BeautifulSoup | None) -> None:
         await _update_seed(CRUNCHY_TITLE_COLL, crunchyroll_feed)
 
 
+def _livechart_headline(item, is_updated: bool) -> dict | None:
+    """Photo item for one LiveChart.me headline, or None when a needed tag or URL is missing."""
+    tags = [item.find(name) for name in ("title", "guid", "link", "enclosure")]
+    if None in tags:
+        return None
+    title_tag, guid_tag, link_tag, enclosure_tag = tags
+    enclosure_url = str(enclosure_tag.get("url") or "").strip()
+    info_url = guid_tag.get_text(strip=True)
+    source_url = link_tag.get_text(strip=True)
+    if not (enclosure_url and info_url and source_url):
+        return None
+    prefix = "**[UPDATED]** " if is_updated else ""
+    return _photo_item(enclosure_url, prefix + title_tag.get_text(strip=True), info_url, source_url)
+
+
 async def _collect_livechart_headlines(
     lc_headlines_feed: BeautifulSoup | None,
 ) -> list[dict]:
@@ -540,33 +600,28 @@ async def _collect_livechart_headlines(
         return []
     headlines: list[dict] = []
     try:
-        for item in lc_headlines_feed.find_all("item"):
-            title_tag = item.find("title")
-            guid_tag = item.find("guid")
-            link_tag = item.find("link")
-            enclosure_tag = item.find("enclosure")
-            if last_seen["_id"] == str(title_tag):
-                break
-            is_updated = last_seen.get("guid") == str(guid_tag)
-            prefix = "**[UPDATED]** " if is_updated else ""
-            if None not in (title_tag, guid_tag, link_tag, enclosure_tag):
-                enclosure_url = str(enclosure_tag.get("url") or "").strip()
-                info_url = guid_tag.get_text(strip=True)
-                source_url = link_tag.get_text(strip=True)
-                if enclosure_url and info_url and source_url:
-                    headlines.append(
-                        {
-                            "image_url": enclosure_url,
-                            "caption": prefix + title_tag.get_text(strip=True),
-                            "info_url": info_url,
-                            "source_url": source_url,
-                        }
-                    )
-            if is_updated:
-                break
+        for item, is_updated in _unseen_items(lc_headlines_feed, last_seen):
+            headline = _livechart_headline(item, is_updated)
+            if headline:
+                headlines.append(headline)
     except Exception:
         await clog("ANIBOT", f"```{format_exc()}```", "RSS")
     return headlines
+
+
+def _mal_headline(item) -> dict | None:
+    """Photo item for one MyAnimeList news item, or None when a needed tag or URL is missing."""
+    tags = [item.find(name) for name in ("title", "guid", "description", "media:thumbnail")]
+    if None in tags:
+        return None
+    title_tag, guid_tag, _, thumb_tag = tags
+    thumb_url = str(thumb_tag.get("url") or "").strip() or thumb_tag.get_text(strip=True)
+    info_url = guid_tag.get_text(strip=True)
+    if not (thumb_url and info_url):
+        return None
+    # Descriptions can carry escaped HTML: keep the text only, as for Crunchyroll.
+    caption = f"**{title_tag.get_text(strip=True)}**\n\n{_plain_description(item)}"
+    return _photo_item(thumb_url, caption, info_url)
 
 
 async def _collect_mal_headlines(
@@ -578,32 +633,10 @@ async def _collect_mal_headlines(
         return []
     headlines: list[dict] = []
     try:
-        for item in mal_headlines_feed.find_all("item"):
-            title_tag = item.find("title")
-            guid_tag = item.find("guid")
-            desc_tag = item.find("description")
-            thumb_tag = item.find("media:thumbnail")
-            if last_seen["_id"] == str(title_tag):
-                break
-            if None not in (title_tag, guid_tag, desc_tag, thumb_tag):
-                thumb_url = (
-                    str(thumb_tag.get("url") or "").strip()
-                    or thumb_tag.get_text(strip=True)
-                )
-                info_url = guid_tag.get_text(strip=True)
-                title_text = title_tag.get_text(strip=True)
-                desc_text = desc_tag.get_text(strip=True)
-                if thumb_url and info_url:
-                    headlines.append(
-                        {
-                            "image_url": thumb_url,
-                            "caption": f"**{title_text}**\n\n{desc_text}",
-                            "info_url": info_url,
-                            "source_url": None,
-                        }
-                    )
-            if last_seen.get("guid") == str(guid_tag):
-                break
+        for item, _ in _unseen_items(mal_headlines_feed, last_seen):
+            headline = _mal_headline(item)
+            if headline:
+                headlines.append(headline)
     except Exception:
         await clog("ANIBOT", f"```{format_exc()}```", "RSS")
     return headlines

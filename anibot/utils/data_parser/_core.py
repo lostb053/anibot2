@@ -266,6 +266,27 @@ def _truncate_formatted_text(text: str, max_length: int) -> str:
     return f"{truncated}..."
 
 
+def _description_plain_text(raw_text: str, strip_spoilers: bool) -> str:
+    """AniList description HTML as plain text: line breaks and list items kept, other tags dropped."""
+    prepared = _BR_TAG_RE.sub("\n", raw_text)
+    prepared = _CLOSE_P_RE.sub("\n\n", prepared)
+    prepared = _OPEN_LI_RE.sub("• ", prepared)
+    prepared = _CLOSE_LI_RE.sub("\n", prepared)
+    if strip_spoilers:
+        prepared = _SPOILER_BLOCK_RE.sub("[Spoiler]", prepared)
+    plain = BeautifulSoup(prepared, "html.parser").get_text()
+    return _EXCESS_NEWLINES_RE.sub("\n\n", plain).strip()
+
+
+def _cut_code_safe(plain: str, max_length: int) -> str:
+    """Cut at a space near `max_length` and add "..." (text shown inside backticks has no markdown)."""
+    cutoff = max_length
+    space_idx = plain.rfind(" ", max(0, cutoff - 30), cutoff)
+    if space_idx > 0:
+        cutoff = space_idx
+    return f"{plain[:cutoff].rstrip()}..."
+
+
 def _clean_description(
     raw_text: str | None,
     max_length: int | None = None,
@@ -281,30 +302,15 @@ def _clean_description(
     if not raw_text or not raw_text.strip():
         return "", False
 
-    prepared = _BR_TAG_RE.sub("\n", raw_text)
-    prepared = _CLOSE_P_RE.sub("\n\n", prepared)
-    prepared = _OPEN_LI_RE.sub("• ", prepared)
-    prepared = _CLOSE_LI_RE.sub("\n", prepared)
-
-    if strip_spoilers:
-        prepared = _SPOILER_BLOCK_RE.sub("[Spoiler]", prepared)
-
-    plain = BeautifulSoup(prepared, "html.parser").get_text()
-    plain = _EXCESS_NEWLINES_RE.sub("\n\n", plain).strip()
-
+    plain = _description_plain_text(raw_text, strip_spoilers)
     if code_safe:
         plain = plain.replace("`", "'")
 
-    if max_length is not None and len(plain) > max_length:
-        if code_safe:
-            cutoff = max_length
-            space_idx = plain.rfind(" ", max(0, cutoff - 30), cutoff)
-            if space_idx > 0:
-                cutoff = space_idx
-            return f"{plain[:cutoff].rstrip()}...", True
-        return _truncate_formatted_text(plain, max_length), True
-
-    return plain, False
+    if max_length is None or len(plain) <= max_length:
+        return plain, False
+    if code_safe:
+        return _cut_code_safe(plain, max_length), True
+    return _truncate_formatted_text(plain, max_length), True
 
 
 
@@ -354,28 +360,19 @@ async def _fetch_tag_catalog() -> tuple[list[str], list[str], set[str]]:
     return _split_tags((response.get("data") or {}).get("MediaTagCollection"))
 
 
-async def _fetch_json(url: str, params: dict[str, Any] | None = None) -> Any:
-    """Perform an async HTTP GET and return parsed JSON on HTTP 200, or None on failure."""
-    try:
-        session = await get_session()
-        async with session.get(url, params=params) as resp:
-            if resp.status != 200:
-                return None
-            return await resp.json(content_type=None)
-    except (TimeoutError, aiohttp.ClientError, ValueError):
-        return None
-
-
 async def _fetch_text(url: str) -> str:
-    """Perform an async HTTP GET and return response text, or empty string on failure."""
-    try:
-        session = await get_session()
-        async with session.get(url) as resp:
-            if resp.status >= 400:
-                return ""
-            return await resp.text()
-    except (TimeoutError, aiohttp.ClientError):
-        return ""
+    """Perform an async HTTP GET and return the response text, or "" for a 4xx reply.
+
+    An unreachable site or a 5xx reply raises (TimeoutError or aiohttp.ClientError),
+    so callers can tell "nothing there" from "the site is down".
+    """
+    session = await get_session()
+    async with session.get(url) as resp:
+        if resp.status >= 500:
+            raise aiohttp.ClientError(f"HTTP {resp.status} from {url}")
+        if resp.status >= 400:
+            return ""
+        return await resp.text()
 
 
 _LOG = logging.getLogger("anibot.utils.data_parser")  # same logger name as before the split

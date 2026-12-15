@@ -23,39 +23,36 @@ from ..utils.helper import (
 ANIMECHAN_URL = "https://api.animechan.io/v1/quotes/random"
 
 
-async def _fetch_quote() -> dict | None:
-    """Fetch a random anime quote from Animechan v1, returning None on error or rate-limit."""
+async def _fetch_quote_payload():
+    """Animechan's JSON reply, or None on a network error, a bad status or a body that isn't JSON."""
     try:
         session = await get_session()
         async with session.get(ANIMECHAN_URL) as resp:
             if resp.status != 200:
                 return None
-            payload = await resp.json(content_type=None)
+            return await resp.json(content_type=None)
     except (TimeoutError, aiohttp.ClientError, ValueError):
         return None
 
-    if not isinstance(payload, dict):
-        return None
-    data = payload.get("data")
+
+def _name_of(info) -> str:
+    """The `name` of a character/anime object, or "Unknown"."""
+    return (info.get("name") or "Unknown") if isinstance(info, dict) else "Unknown"
+
+
+async def _fetch_quote() -> dict | None:
+    """Fetch a random anime quote from Animechan v1, returning None on error or rate-limit."""
+    payload = await _fetch_quote_payload()
+    data = payload.get("data") if isinstance(payload, dict) else None
     if not isinstance(data, dict):
         return None
     quote_content = (data.get("content") or "").strip()
     if not quote_content:
         return None
-    character_info = data.get("character")
-    anime_info = data.get("anime")
     return {
         "quote": quote_content,
-        "character": (
-            character_info.get("name", "Unknown")
-            if isinstance(character_info, dict)
-            else "Unknown"
-        ),
-        "anime": (
-            anime_info.get("name", "Unknown")
-            if isinstance(anime_info, dict)
-            else "Unknown"
-        ),
+        "character": _name_of(data.get("character")),
+        "anime": _name_of(data.get("anime")),
     }
 
 
@@ -77,7 +74,7 @@ def _quote_rich_html(quote_data: dict) -> str:
 
 
 @on_command("quote")
-async def quote(client: Client, message: Message):
+async def quote(_client: Client, message: Message):
     """Send a random anime quote with a Refresh button."""
     quote_data = await _fetch_quote()
     if not quote_data:
@@ -95,7 +92,7 @@ async def quote(client: Client, message: Message):
 
 
 @on_button(r"^quoteref_(.*)")
-async def quote_btn(client: Client, cq: CallbackQuery):
+async def quote_btn(_client: Client, cq: CallbackQuery):
     """Refresh the displayed anime quote in place."""
     user_id = callback_text(cq).split("_")[-1]
     quote_data = await _fetch_quote()

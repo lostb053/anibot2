@@ -98,19 +98,15 @@ def _patch_dp(name, new=mock.DEFAULT, **kwargs):
 
 @contextlib.contextmanager
 def _patch_helper(name, new=mock.DEFAULT, **kwargs):
-    """Patch `name` in `anibot.utils.helper` and every submodule that holds it."""
-    from anibot.utils import helper
+    """Patch `name` in `anibot.utils.helper` (and `formatting` when shared)."""
+    from anibot.utils import formatting, helper
 
     original = getattr(helper, name)
     if new is mock.DEFAULT:
         factory = mock.AsyncMock if inspect.iscoroutinefunction(original) else mock.MagicMock
         new = factory(**kwargs)
-    prefix = helper.__name__ + "."
-    modules = [helper] + [
-        module for module_name, module in list(sys.modules.items()) if module_name.startswith(prefix)
-    ]
     with contextlib.ExitStack() as stack:
-        for module in modules:
+        for module in (helper, formatting):
             if getattr(module, name, None) is original:
                 stack.enter_context(mock.patch.object(module, name, new))
         yield new
@@ -125,33 +121,19 @@ def _patch_anilist(name, new=mock.DEFAULT, **kwargs):
     """
     from anibot.plugins import (
         anilist,
-        anilist_archive,
         anilist_auth,
         anilist_common,
-        anilist_info,
+        anilist_extras,
         anilist_inline,
-        anilist_list,
-        anilist_progress,
-        anilist_progress_card,
-        anilist_score,
-        anilist_settings,
-        anilist_staff,
         anilist_user,
     )
 
     modules = (
         anilist,
-        anilist_archive,
         anilist_auth,
         anilist_common,
-        anilist_info,
+        anilist_extras,
         anilist_inline,
-        anilist_list,
-        anilist_progress,
-        anilist_progress_card,
-        anilist_score,
-        anilist_settings,
-        anilist_staff,
         anilist_user,
     )
     try:
@@ -791,11 +773,11 @@ class TestHelperUtilities(unittest.TestCase):
 
     @async_test
     async def test_settopic_binds_the_current_forum_topic(self):
-        from anibot.plugins import bot_topics
+        from anibot.plugins import bot_groups
 
         topics = mock.MagicMock(update_one=mock.AsyncMock(), delete_one=mock.AsyncMock())
         note = mock.MagicMock()
-        handler = bot_topics.set_topic_cmd.__wrapped__
+        handler = bot_groups.set_topic_cmd.__wrapped__
         # Kurigram's fields for /settopic replying to the topic root (no
         # reply_to_top_message_id) and replying inside the topic.
         for msg_id, reply_to, top in ((88, 82, None), (90, 89, 82)):
@@ -805,9 +787,9 @@ class TestHelperUtilities(unittest.TestCase):
                 id=msg_id, text="/settopic", caption=None, topic_message=True, message_thread_id=82,
                 reply_to_message_id=reply_to, reply_to_top_message_id=top,
                 chat=types.SimpleNamespace(id=-1005978823107), reply_text=mock.AsyncMock())
-            with mock.patch.object(bot_topics, "_is_chat_admin", mock.AsyncMock(return_value=True)), \
-                    mock.patch.object(bot_topics, "TOPIC_GROUPS", topics), \
-                    mock.patch.object(bot_topics, "note_topic_change", note):
+            with mock.patch.object(bot_groups, "_is_chat_admin", mock.AsyncMock(return_value=True)), \
+                    mock.patch.object(bot_groups, "TOPIC_GROUPS", topics), \
+                    mock.patch.object(bot_groups, "note_topic_change", note):
                 await handler(mock.MagicMock(), message)
             topics.update_one.assert_awaited_once_with(
                 {"_id": -1005978823107}, {"$set": {"thread_id": 82}}, upsert=True)
@@ -1411,18 +1393,14 @@ class TestNewAniListFeatures(unittest.TestCase):
         from anibot.plugins import (
             anilist,
             anilist_common,
-            anilist_info,
-            anilist_progress_card,
-            anilist_score,
+            anilist_user,
         )
         from anibot.utils import data_parser
 
         self.dp = data_parser
         self.anilist = anilist
         self.anilist_common = anilist_common
-        self.anilist_info = anilist_info
-        self.anilist_progress_card = anilist_progress_card
-        self.anilist_score = anilist_score
+        self.anilist_user = anilist_user
 
     @staticmethod
     def _query(payload):
@@ -1520,7 +1498,7 @@ class TestNewAniListFeatures(unittest.TestCase):
                     with self._query({"data": {"Media": media | rating}}) as query, \
                          mock.patch.object(self.anilist_common.SFW_GROUPS, "find_one", policy), \
                          _patch_anilist("_edit_media_safe", mock.AsyncMock()) as edit:
-                        await self.anilist_info.additional_info_btn.__wrapped__(None, cq)
+                        await self.anilist.additional_info_btn.__wrapped__(None, cq)
                     policy.assert_awaited_once_with({"_id": chat_id})
                     self.assertRegex(query.await_args.args[0], r"\bisAdult\b")
                     if allowed:
@@ -1615,8 +1593,8 @@ class TestNewAniListFeatures(unittest.TestCase):
             result = _drive(self.dp.set_media_score(9, "ANIME", 8.5, 1))
         self.assertEqual(query.await_args.args[1], {"id": 9, "scoreRaw": 85})
         self.assertEqual(result["score"], 8.5)
-        self.assertEqual(self.anilist_score._format_score_result(result), "Scored **T** `8.5/10`.")
-        self.assertIn("Cleared", self.anilist_score._format_score_result(dict(result, score=0)))
+        self.assertEqual(self.anilist_user._format_score_result(result), "Scored **T** `8.5/10`.")
+        self.assertIn("Cleared", self.anilist_user._format_score_result(dict(result, score=0)))
 
     def test_progress_capped_at_aired_episodes_when_total_unknown(self):
         media = {"data": {"Media": {"id": 9, "type": "ANIME", "title": {"romaji": "T"}, "episodes": None,
@@ -1629,7 +1607,7 @@ class TestNewAniListFeatures(unittest.TestCase):
         self.assertEqual(self.dp.progress_limit(dict(info, aired=None)), None)
         self.assertEqual(self.dp.progress_limit(dict(info, total=12)), 12)
         self.assertIsNone(self.dp._aired_episodes({"nextAiringEpisode": {"episode": 1}}, "ANIME", None))
-        self.assertIn("`3 / ?` (7 aired)", self.anilist_progress_card._format_progress_text(info))
+        self.assertIn("`3 / ?` (7 aired)", self.anilist_user._format_progress_text(info))
 
         saved = {"data": {"SaveMediaListEntry": {"progress": 7, "status": "CURRENT"}}}
         with _patch_dp("get_media_progress", mock.AsyncMock(return_value=dict(info))), \
@@ -1643,7 +1621,7 @@ class TestNewAniListFeatures(unittest.TestCase):
             self.assertIsNone(_drive(self.dp.get_media_progress(2, "MANGA", 1))["aired"])
 
     def test_progress_panel_rebuilds_from_its_own_text(self):
-        view = self.anilist_progress_card._pending_progress_view
+        view = self.anilist_user._pending_progress_view
         text, limit = view("Frieren\nEpisodes: 3 / ? (7 aired)\nStatus: CURRENT", 5)
         self.assertEqual(limit, 7)
         self.assertEqual(text, "**Frieren**\n**Episodes:** `5 / ?` (7 aired)\n**Status:** `CURRENT`")
@@ -1654,7 +1632,7 @@ class TestNewAniListFeatures(unittest.TestCase):
         self.assertIsNone(view("Closed.", 1))
 
     def test_parse_score(self):
-        parse = self.anilist_score._parse_score
+        parse = self.anilist_user._parse_score
         self.assertEqual([parse(v) for v in ("0", "7", "8.5", "10")], [0, 7, 8.5, 10])
         self.assertEqual([parse(v) for v in ("-1", "10.5", "8.25", "x")], [None] * 4)
 
@@ -1667,7 +1645,7 @@ class TestNewAniListFeatures(unittest.TestCase):
         self.assertFalse(any(d.startswith("scoremenu_") for d in unlisted))
 
     def test_score_keypad_fits_callback_limit(self):
-        keypad = self.anilist_score._score_keypad("MANGA", 123456789, CHANNEL_ID)
+        keypad = self.anilist_user._score_keypad("MANGA", 123456789, CHANNEL_ID)
         data = _all_callback_data(keypad)
         self.assertEqual(len(data), 12)
         self.assertTrue(all(len(d.encode()) <= MAX_CALLBACK_BYTES for d in data))
@@ -1941,7 +1919,7 @@ class TestResourceUse(unittest.TestCase):
 
     @async_test
     async def test_group_upgrade_moves_settings_to_the_new_id(self):
-        from anibot.plugins import bot_topics as bot
+        from anibot.plugins import bot_groups as bot
 
         old_id, new_id = -5429064460, -1005429064460
 
@@ -2022,7 +2000,7 @@ class TestResourceUse(unittest.TestCase):
 
     @async_test
     async def test_crunchyroll_toggle_lives_under_headlines(self):
-        from anibot.plugins import anilist_settings as anilist
+        from anibot.plugins import anilist_extras as anilist
 
         chat_id = -100778
 
@@ -2101,7 +2079,7 @@ class TestResourceUse(unittest.TestCase):
 
     @async_test
     async def test_sfw_check_is_cached_and_settings_toggle_applies_at_once(self):
-        from anibot.plugins import anilist_settings as anilist
+        from anibot.plugins import anilist_extras as anilist
         from anibot.utils import helper
 
         chat_id = -100777
@@ -2140,7 +2118,7 @@ class TestResourceUse(unittest.TestCase):
 
     @async_test
     async def test_spoiler_nsfw_is_on_by_default_and_toggles_off(self):
-        from anibot.plugins import anilist_settings as anilist
+        from anibot.plugins import anilist_extras as anilist
         from anibot.utils import helper
 
         chat_id = -100778
@@ -3098,7 +3076,7 @@ class TestFavouritesCoverage(unittest.TestCase):
 
     @async_test
     async def test_staff_lookup_falls_back_to_public_when_token_fails(self):
-        from anibot.plugins import anilist_staff as anilist
+        from anibot.plugins import anilist_extras as anilist
 
         public = {"id": 1, "is_fav": False}
         with (
@@ -3128,7 +3106,7 @@ class TestFavouritesCoverage(unittest.TestCase):
     async def test_favourite_toggle_is_not_replayed_when_redraw_hits_floodwait(self):
         from pyrogram.errors import FloodWait
 
-        from anibot.plugins import anilist_list as anilist
+        from anibot.plugins import anilist_user as anilist
 
         cq = SimpleNamespace(
             data=f"fav_STAFF_5_abcdef_1_{CHANNEL_ID}", answer=mock.AsyncMock(),
@@ -3148,10 +3126,10 @@ class TestFavouritesCoverage(unittest.TestCase):
         self.assertEqual(view.await_count, 2)
 
     def test_staff_and_favourites_buttons_fit_callback_limit(self):
-        from anibot.plugins import anilist_staff, anilist_user
+        from anibot.plugins import anilist_extras, anilist_user
 
         page_info = {"hasNextPage": True, "lastPage": 12}
-        markup = anilist_staff._staff_buttons(
+        markup = anilist_extras._staff_buttons(
             "abcdef", "info", 3, page_info, "https://anilist.co/staff/1", CHANNEL_ID, fav=(9999999, True)
         )
         # Tabs, then Favs/More Info, then the page row at the bottom.
@@ -3161,9 +3139,9 @@ class TestFavouritesCoverage(unittest.TestCase):
         self.assertEqual([b.text for b in markup.inline_keyboard[-1]], ["«", "Prev", "Next", "»"])
         # /staff fetches at most 5 pages, so » stops there; page 5 has no Next.
         self.assertEqual(markup.inline_keyboard[-1][-1].callback_data, f"stf_info_abcdef_5_{CHANNEL_ID}")
-        last = anilist_staff._staff_buttons("abcdef", "info", 5, page_info, None, CHANNEL_ID)
+        last = anilist_extras._staff_buttons("abcdef", "info", 5, page_info, None, CHANNEL_ID)
         self.assertEqual([b.text for b in last.inline_keyboard[-1]], ["«", "Prev"])
-        no_fav = anilist_staff._staff_buttons("abcdef", "info", 1, {"hasNextPage": False}, None, CHANNEL_ID)
+        no_fav = anilist_extras._staff_buttons("abcdef", "info", 1, {"hasNextPage": False}, None, CHANNEL_ID)
         self.assertFalse(any("fav_" in (b.callback_data or "") for r in no_fav.inline_keyboard for b in r))
 
         rows = anilist_user._fav_category_rows(99999999, "yes", CHANNEL_ID)
@@ -3286,10 +3264,9 @@ def _utcnow():
 
 class TestBotPlugin(unittest.TestCase):
     def setUp(self):
-        from anibot.plugins import bot, bot_connect, bot_groups, bot_maintenance
+        from anibot.plugins import bot, bot_groups, bot_maintenance
 
         self.bot = bot
-        self.bot_connect = bot_connect
         self.bot_groups = bot_groups
         self.bot_maintenance = bot_maintenance
         self.client = mock.AsyncMock()
@@ -3307,7 +3284,7 @@ class TestBotPlugin(unittest.TestCase):
         user_id = 4242
         self.message.from_user.id = user_id
         self.message.reply_text = mock.AsyncMock()
-        handler = inspect.unwrap(self.bot_connect.connect_)
+        handler = inspect.unwrap(self.bot_groups.connect_)
         for chat_type in (ChatType.PRIVATE, ChatType.SUPERGROUP):
             for status in (ChatMemberStatus.ADMINISTRATOR, None, ChatMemberStatus.OWNER):
                 with self.subTest(chat_type=chat_type, status=status):
@@ -3322,8 +3299,8 @@ class TestBotPlugin(unittest.TestCase):
                     )
                     collection = mock.AsyncMock()
                     with (
-                        mock.patch.object(self.bot_connect, "OWNER", {user_id}),
-                        mock.patch.object(self.bot_connect, "CONNECTED_CHANNELS", collection),
+                        mock.patch.object(self.bot_groups, "OWNER", {user_id}),
+                        mock.patch.object(self.bot_groups, "CONNECTED_CHANNELS", collection),
                     ):
                         await handler(self.client, self.message)
                     self.client.get_chat_member.assert_awaited_once_with(CHANNEL_ID, user_id)
@@ -3347,13 +3324,13 @@ class TestBotPlugin(unittest.TestCase):
         self.message.reply_text = mock.AsyncMock()
         self.message.chat = SimpleNamespace(id=user_id, type=ChatType.PRIVATE)
         self.message.text = f"/connect {CHANNEL_ID}"
-        handler = inspect.unwrap(self.bot_connect.connect_)
+        handler = inspect.unwrap(self.bot_groups.connect_)
         collection = mock.AsyncMock()
         self.client.get_chat_member = mock.AsyncMock(
             return_value=SimpleNamespace(status=ChatMemberStatus.OWNER)
         )
         with (
-            mock.patch.object(self.bot_connect, "CONNECTED_CHANNELS", collection),
+            mock.patch.object(self.bot_groups, "CONNECTED_CHANNELS", collection),
         ):
             await handler(self.client, self.message)
             # The whole link is replaced, whoever held it before.
@@ -3384,8 +3361,8 @@ class TestBotPlugin(unittest.TestCase):
         )
         self.client.get_chat = mock.AsyncMock(return_value=SimpleNamespace(title="Chan"))
         collection = mock.AsyncMock()
-        with mock.patch.object(self.bot_connect, "CONNECTED_CHANNELS", collection):
-            await inspect.unwrap(self.bot_connect.connect_)(self.client, msg)
+        with mock.patch.object(self.bot_groups, "CONNECTED_CHANNELS", collection):
+            await inspect.unwrap(self.bot_groups.connect_)(self.client, msg)
         stored = [c.args[0]["_id"] for c in collection.update_one.await_args_list]
         self.assertEqual(stored, [str(CHANNEL_ID), str(other)])
         self.assertEqual(collection.update_one.await_args.args[1]["$set"]["title"], "Chan")
@@ -3400,9 +3377,9 @@ class TestBotPlugin(unittest.TestCase):
         for cmd in ("/connect", "/disconnect"):
             msg = self._connect_msg(cmd, 4242, ChatType.PRIVATE)
             collection = mock.AsyncMock()
-            with mock.patch.object(self.bot_connect, "CONNECTED_CHANNELS", collection):
-                await inspect.unwrap(self.bot_connect.connect_)(self.client, msg)
-            msg.reply_text.assert_awaited_once_with(self.bot_connect.CONNECT_HELP_TEXT)
+            with mock.patch.object(self.bot_groups, "CONNECTED_CHANNELS", collection):
+                await inspect.unwrap(self.bot_groups.connect_)(self.client, msg)
+            msg.reply_text.assert_awaited_once_with(self.bot_groups.CONNECT_HELP_TEXT)
             self.assertEqual(collection.mock_calls, [])
 
     @async_test
@@ -3414,10 +3391,10 @@ class TestBotPlugin(unittest.TestCase):
         collection.find_one.return_value = {"_id": str(CHANNEL_ID), "usr": 4242}
         self.client.get_chat_member = mock.AsyncMock()
         with (
-            mock.patch.object(self.bot_connect, "OWNER", set()),
-            mock.patch.object(self.bot_connect, "CONNECTED_CHANNELS", collection),
+            mock.patch.object(self.bot_groups, "OWNER", set()),
+            mock.patch.object(self.bot_groups, "CONNECTED_CHANNELS", collection),
         ):
-            await inspect.unwrap(self.bot_connect.connect_)(self.client, msg)
+            await inspect.unwrap(self.bot_groups.connect_)(self.client, msg)
         # Whoever made the link may remove it without a Telegram ownership check.
         self.client.get_chat_member.assert_not_awaited()
         collection.delete_one.assert_awaited_once_with({"_id": str(CHANNEL_ID), "usr": 4242})
@@ -3433,10 +3410,10 @@ class TestBotPlugin(unittest.TestCase):
             return_value=SimpleNamespace(status=ChatMemberStatus.MEMBER)
         )
         with (
-            mock.patch.object(self.bot_connect, "OWNER", set()),
-            mock.patch.object(self.bot_connect, "CONNECTED_CHANNELS", collection),
+            mock.patch.object(self.bot_groups, "OWNER", set()),
+            mock.patch.object(self.bot_groups, "CONNECTED_CHANNELS", collection),
         ):
-            await inspect.unwrap(self.bot_connect.connect_)(self.client, msg)
+            await inspect.unwrap(self.bot_groups.connect_)(self.client, msg)
         collection.delete_one.assert_not_awaited()
         self.assertIn("someone else", msg.reply_text.await_args.args[0])
 
@@ -3453,10 +3430,10 @@ class TestBotPlugin(unittest.TestCase):
                     return_value=SimpleNamespace(status=status)
                 )
                 with (
-                    mock.patch.object(self.bot_connect, "OWNER", owners),
-                    mock.patch.object(self.bot_connect, "CONNECTED_CHANNELS", collection),
+                    mock.patch.object(self.bot_groups, "OWNER", owners),
+                    mock.patch.object(self.bot_groups, "CONNECTED_CHANNELS", collection),
                 ):
-                    await inspect.unwrap(self.bot_connect.connect_)(self.client, msg)
+                    await inspect.unwrap(self.bot_groups.connect_)(self.client, msg)
                 collection.delete_one.assert_awaited_once_with({"_id": str(CHANNEL_ID), "usr": 999})
 
     @async_test
@@ -3469,8 +3446,8 @@ class TestBotPlugin(unittest.TestCase):
             return_value=SimpleNamespace(status=ChatMemberStatus.OWNER)
         )
         collection = mock.AsyncMock()
-        with mock.patch.object(self.bot_connect, "CONNECTED_CHANNELS", collection):
-            await inspect.unwrap(self.bot_connect.connect_)(self.client, msg)
+        with mock.patch.object(self.bot_groups, "CONNECTED_CHANNELS", collection):
+            await inspect.unwrap(self.bot_groups.connect_)(self.client, msg)
         self.assertEqual(collection.update_one.await_count, 10)
         self.assertIn("first 10 IDs", msg.reply_text.await_args.args[0])
 
@@ -3482,10 +3459,10 @@ class TestBotPlugin(unittest.TestCase):
         collection = mock.AsyncMock()
         collection.find_one.return_value = {"_id": "-123456789", "usr": 4242}
         with (
-            mock.patch.object(self.bot_connect, "OWNER", set()),
-            mock.patch.object(self.bot_connect, "CONNECTED_CHANNELS", collection),
+            mock.patch.object(self.bot_groups, "OWNER", set()),
+            mock.patch.object(self.bot_groups, "CONNECTED_CHANNELS", collection),
         ):
-            await inspect.unwrap(self.bot_connect.connect_)(self.client, msg)
+            await inspect.unwrap(self.bot_groups.connect_)(self.client, msg)
         collection.delete_one.assert_awaited_once_with({"_id": "-123456789", "usr": 4242})
 
     @async_test
@@ -3507,8 +3484,8 @@ class TestBotPlugin(unittest.TestCase):
 
         collection = mock.MagicMock()
         collection.find.return_value = _Cursor()
-        with mock.patch.object(self.bot_connect, "CONNECTED_CHANNELS", collection):
-            await inspect.unwrap(self.bot_connect.connected_cmd)(self.client, msg)
+        with mock.patch.object(self.bot_groups, "CONNECTED_CHANNELS", collection):
+            await inspect.unwrap(self.bot_groups.connected_cmd)(self.client, msg)
         texts = [c.args[0] for c in msg.reply_text.await_args_list]
         self.assertGreater(len(texts), 1)
         self.assertTrue(all(len(t) < 4096 for t in texts))
@@ -3525,8 +3502,8 @@ class TestBotPlugin(unittest.TestCase):
             return_value=SimpleNamespace(status=ChatMemberStatus.OWNER)
         )
         collection = mock.AsyncMock()
-        with mock.patch.object(self.bot_connect, "CONNECTED_CHANNELS", collection):
-            await inspect.unwrap(self.bot_connect.connect_)(self.client, msg)
+        with mock.patch.object(self.bot_groups, "CONNECTED_CHANNELS", collection):
+            await inspect.unwrap(self.bot_groups.connect_)(self.client, msg)
         collection.update_one.assert_awaited_once()
         self.assertEqual(collection.update_one.await_args.args[0], {"_id": str(CHANNEL_ID)})
         texts = [c.args[0] for c in msg.reply_text.await_args_list]
@@ -3552,8 +3529,8 @@ class TestBotPlugin(unittest.TestCase):
 
         collection = mock.MagicMock()
         collection.find.return_value = _Cursor()
-        with mock.patch.object(self.bot_connect, "CONNECTED_CHANNELS", collection):
-            await inspect.unwrap(self.bot_connect.connected_cmd)(self.client, msg)
+        with mock.patch.object(self.bot_groups, "CONNECTED_CHANNELS", collection):
+            await inspect.unwrap(self.bot_groups.connected_cmd)(self.client, msg)
         collection.find.assert_called_once_with({"usr": 4242})
         text = msg.reply_text.await_args.args[0]
         self.assertIn("&lt;b&gt;x&lt;/b&gt;", text)
@@ -4900,7 +4877,7 @@ class TestRichMessages(unittest.TestCase):
         self.assertNotIn(" tg-spoiler", unspoiled)
 
     def test_close_keeps_the_picker_when_restoring_the_cards_buttons_fails(self):
-        from anibot.plugins import anilist_progress as anilist
+        from anibot.plugins import anilist_user as anilist
 
         cq = SimpleNamespace(message=SimpleNamespace(chat=SimpleNamespace(id=-100), id=7))
         rows = ["card rows"]
@@ -4919,7 +4896,7 @@ class TestRichMessages(unittest.TestCase):
 
     @staticmethod
     def test_close_never_deletes_a_rich_card_when_picker_state_is_gone():
-        from anibot.plugins import anilist_progress as anilist
+        from anibot.plugins import anilist_user as anilist
 
         message = SimpleNamespace(delete=mock.AsyncMock(), chat=SimpleNamespace(id=-100), id=7)
         cq = SimpleNamespace(message=message)
@@ -4969,7 +4946,7 @@ class TestRichMessages(unittest.TestCase):
     def test_save_in_a_picker_refetches_once_and_keeps_the_cards_buttons(self):
         from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
-        from anibot.plugins import anilist_progress_card as anilist
+        from anibot.plugins import anilist_user as anilist
 
         rows = self.rich.markup_to_raw_rows(
             InlineKeyboardMarkup([
@@ -5004,7 +4981,7 @@ class TestRichMessages(unittest.TestCase):
     def test_save_in_a_picker_honours_filter_nsfw(self):
         from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
-        from anibot.plugins import anilist_progress_card as anilist
+        from anibot.plugins import anilist_user as anilist
 
         rows = self.rich.markup_to_raw_rows(
             InlineKeyboardMarkup([[InlineKeyboardButton("Add to Favs", callback_data="fav_MANGA_9_5")]])
@@ -5021,7 +4998,7 @@ class TestRichMessages(unittest.TestCase):
         self.assertNotIn("reply_markup", edit.await_args.kwargs)
 
     def test_rich_trim_never_splits_a_spoiler(self):
-        from anibot.plugins import anilist_info as anilist
+        from anibot.plugins import anilist
 
         text, _ = anilist._fit_info_text("A" * 3300 + "~!" + "S" * 400 + "!~", "ANI", "1", "desc", rich_card=True)
         self.assertEqual(text, "A" * 3300 + "...")
@@ -5070,9 +5047,9 @@ class TestRichMessages(unittest.TestCase):
         self.assertIsNone(self.rich.first_photo_file_id(SimpleNamespace(rich_message=None)))
 
     def test_help_topic_becomes_heading_and_command_table(self):
-        from anibot.plugins import bot_help
+        from anibot.plugins import bot
 
-        html_out = bot_help._help_rich_html("**Other tools**\n\n/quote - A random quote.\n/watch `<anime>` - Watch order.\n\nA note.")
+        html_out = bot._help_rich_html("**Other tools**\n\n/quote - A random quote.\n/watch `<anime>` - Watch order.\n\nA note.")
         self.assertTrue(html_out.startswith("<h3>Other tools</h3><table"))
         self.assertIn("<tr><td>/quote</td><td>A random quote.</td></tr>", html_out)
         self.assertIn("<tr><td>/watch <code>&lt;anime&gt;</code></td><td>Watch order.</td></tr>", html_out)
@@ -5120,7 +5097,7 @@ class TestRichMessages(unittest.TestCase):
         self.assertEqual(media[0].media.media, "b")
 
     def test_archive_page_becomes_a_table(self):
-        from anibot.plugins import anilist_archive as anilist
+        from anibot.plugins import anilist_extras as anilist
 
         text = (
             "**Archive: Spring 2020** (Page 1/5, Total: 50)\n"
@@ -5415,7 +5392,7 @@ class TestRichMessages(unittest.TestCase):
     def test_list_status_picker_opens_inside_a_rich_card_else_redraws(self):
         from pyrogram import raw
 
-        from anibot.plugins import anilist_common, anilist_list, anilist_progress
+        from anibot.plugins import anilist_common, anilist_user
 
         for helper_name in ("cache_delete", "cache_get", "cache_set"):
             patcher = mock.patch.object(anilist_common, helper_name, mock.AsyncMock(return_value=None))
@@ -5429,9 +5406,9 @@ class TestRichMessages(unittest.TestCase):
         cq.message.rich_message = object()
         cq.message.chat.id, cq.message.id = -5, 77
         anilist_common._CARD_PICKERS.clear()
-        with mock.patch.object(anilist_list.rich, "swap_buttons", mock.AsyncMock(return_value=[own_row])) as swap, \
+        with mock.patch.object(anilist_user.rich, "swap_buttons", mock.AsyncMock(return_value=[own_row])) as swap, \
                 _patch_anilist("_fetch_media_result", mock.AsyncMock()) as fetch:
-            _drive(anilist_list.list_update_anilist_btn.__wrapped__(None, cq))
+            _drive(anilist_user.list_update_anilist_btn.__wrapped__(None, cq))
         fetch.assert_not_awaited()
         rows = swap.await_args.args[1].inline_keyboard
         self.assertEqual(rows[0][0].text, "Pick a list status")
@@ -5440,21 +5417,21 @@ class TestRichMessages(unittest.TestCase):
         self.assertEqual(rows[-1][0].callback_data, "progclose_123")
         self.assertEqual(anilist_common._CARD_PICKERS[(-5, 77)], {"rows": [own_row]})
         stored = anilist_common.cache_set.await_args.args[1]
-        self.assertEqual([row.write() for row in anilist_list.rich.rows_from_bytes(stored["rows"])], [own_row.write()])
+        self.assertEqual([row.write() for row in anilist_user.rich.rows_from_bytes(stored["rows"])], [own_row.write()])
 
         # Close puts the card's own button rows back.
         cq.data = "progclose_123"
-        with mock.patch.object(anilist_progress.rich, "swap_buttons", mock.AsyncMock(return_value=[])) as swap:
-            _drive(anilist_progress.progress_btn_cb.__wrapped__(None, cq))
+        with mock.patch.object(anilist_user.rich, "swap_buttons", mock.AsyncMock(return_value=[])) as swap:
+            _drive(anilist_user.progress_btn_cb.__wrapped__(None, cq))
         self.assertEqual(swap.await_args.kwargs["raw_rows"], [own_row])
         self.assertNotIn((-5, 77), anilist_common._CARD_PICKERS)
 
         cq.data = "lsadd_ANIME_101_123"
-        with mock.patch.object(anilist_list.rich, "swap_buttons", mock.AsyncMock(return_value=None)), \
+        with mock.patch.object(anilist_user.rich, "swap_buttons", mock.AsyncMock(return_value=None)), \
                 _patch_anilist("_fetch_media_result", mock.AsyncMock(return_value=("u", "c"))) as fetch, \
                 _patch_anilist("_resolve_auth_user", mock.AsyncMock(return_value=9)), \
                 _patch_anilist("_refresh_media_message", mock.AsyncMock()) as refresh:
-            _drive(anilist_list.list_update_anilist_btn.__wrapped__(None, cq))
+            _drive(anilist_user.list_update_anilist_btn.__wrapped__(None, cq))
         fetch.assert_awaited_once_with("ANIME", 101, None, None, 9, 123)
         self.assertTrue(refresh.await_args.kwargs["buttons"].inline_keyboard[0][0].callback_data.startswith("lsas_"))
 
@@ -5462,7 +5439,7 @@ class TestRichMessages(unittest.TestCase):
         from pyrogram import raw
 
         from anibot.plugins import anilist_common
-        from anibot.plugins import anilist_progress as anilist
+        from anibot.plugins import anilist_user as anilist
 
         for helper_name in ("cache_delete", "cache_get", "cache_set"):
             patcher = mock.patch.object(anilist_common, helper_name, mock.AsyncMock(return_value=None))

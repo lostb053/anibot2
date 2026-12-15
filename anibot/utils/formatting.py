@@ -1,19 +1,13 @@
 """Pure text, time, date, ID, and Telegram update-parsing helpers."""
 
-import logging
 from datetime import UTC, datetime
 from typing import Any, cast
 from uuid import uuid4
 
 from pyrogram.types import Message
 
-from ... import TRIGGERS
-
-logger = logging.getLogger(__name__)
-
 _MAX_TG_TEXT_LEN = 4096
 LISTING_CHAR_BUDGET = 3800  # leaves room under Telegram's 4096-character limit
-_MAX_CALLBACK_BYTES = 64
 
 _COUNTRY_FLAGS = {
     "JP": "\U0001F1EF\U0001F1F5",
@@ -100,21 +94,6 @@ def _update_chat_id(update: Any) -> int | None:
     return getattr(chat, "id", None)
 
 
-def _extract_raw_cmd(text: str) -> str:
-    """Extract lowercase command name from message text if prefixed by TRIGGERS."""
-    stripped = text.lstrip()
-    if not stripped:
-        return ""
-    for prefix in sorted(TRIGGERS, key=len, reverse=True):
-        if stripped.startswith(prefix):
-            remainder = stripped[len(prefix):]
-            if not remainder or remainder[0].isspace():
-                return ""
-            token = remainder.split(None, 1)[0]
-            return token.split("@", 1)[0].lower()
-    return ""
-
-
 def matched_command(message: Message) -> str:
     """Name of the command the handler's filter matched, lowercased, without `@bot`.
 
@@ -149,19 +128,6 @@ def get_thread_id(message: Message | None) -> int | None:
 def rand_key() -> str:
     """Return a short collision-resistant hex key safe for 64-byte callback_data."""
     return uuid4().hex[:6]
-
-
-def _checked_cb(callback_data: str) -> str:
-    """Warn if callback_data exceeds Telegram's 64-byte limit."""
-    byte_len = len(callback_data.encode("utf-8"))
-    if byte_len > _MAX_CALLBACK_BYTES:
-        logger.warning(
-            "callback_data exceeds %d bytes (%d bytes): %s",
-            _MAX_CALLBACK_BYTES,
-            byte_len,
-            callback_data,
-        )
-    return callback_data
 
 
 def extract_user_id(message: Message) -> int:

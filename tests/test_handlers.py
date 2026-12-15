@@ -828,5 +828,78 @@ class TestAniListGraphQL(unittest.TestCase):
         self.assertEqual([helper._retry_delay(v) for v in ("0", "3", "9", "x")], [1, 3, 5, 2])
 
 
+class TestProcessLifecycle(unittest.TestCase):
+    @async_test
+    async def test_main_shuts_everything_down_even_when_steps_fail(self):
+        import anibot.__main__ as entry
+
+        runner = mock.MagicMock(cleanup=mock.AsyncMock(side_effect=RuntimeError("cleanup")))
+        user = mock.MagicMock(stop=mock.AsyncMock(side_effect=ConnectionError()))
+        with (
+            mock.patch.object(entry, "init_db", mock.AsyncMock()),
+            mock.patch.object(entry, "_start_oauth_server", mock.AsyncMock(return_value=runner)),
+            mock.patch.object(entry.anibot, "start", mock.AsyncMock(), create=True),
+            mock.patch.object(entry.anibot, "stop", mock.AsyncMock(side_effect=RuntimeError("stop")), create=True)
+            as bot_stop,
+            mock.patch.object(entry, "_start_user_client", mock.AsyncMock(return_value=user)),
+            mock.patch.object(entry, "start_helper_scheduler"),
+            mock.patch.object(entry, "start_livechart_scheduler"),
+            mock.patch.object(entry, "stop_helper_scheduler") as stop_helper,
+            mock.patch.object(entry, "stop_livechart_scheduler") as stop_feeds,
+            mock.patch.object(entry, "idle", mock.AsyncMock(side_effect=KeyboardInterrupt)),
+            mock.patch.object(entry, "close_session", mock.AsyncMock(side_effect=RuntimeError("http"))) as close,
+            mock.patch.object(entry, "_close_db", side_effect=RuntimeError("db")) as close_db,
+            self.assertLogs(entry.logger, "ERROR") as logs,
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            await entry.main()
+        stop_helper.assert_called_once()
+        stop_feeds.assert_called_once()
+        runner.cleanup.assert_awaited_once()
+        user.stop.assert_awaited_once()
+        bot_stop.assert_awaited_once()
+        close.assert_awaited_once()
+        close_db.assert_called_once()
+        self.assertEqual(len(logs.records), 4)  # the lost user connection is not an error
+
+    @async_test
+    async def test_main_skips_what_never_started(self):
+        import anibot.__main__ as entry
+
+        with (
+            mock.patch.object(entry, "init_db", mock.AsyncMock(side_effect=RuntimeError("no db"))),
+            mock.patch.object(entry.anibot, "stop", mock.AsyncMock(), create=True) as bot_stop,
+            mock.patch.object(entry, "stop_helper_scheduler"),
+            mock.patch.object(entry, "stop_livechart_scheduler"),
+            mock.patch.object(entry, "close_session", mock.AsyncMock()),
+            mock.patch.object(entry, "_close_db"),
+            self.assertRaises(RuntimeError),
+        ):
+            await entry.main()
+        bot_stop.assert_not_awaited()
+
+    def test_restart_updates_requirements_and_closes_handles(self):
+        from anibot.utils import misc
+
+        handles = [SimpleNamespace(fd=1), SimpleNamespace(fd=7), SimpleNamespace(fd=8), SimpleNamespace()]
+        proc = mock.MagicMock()
+        proc.open_files.return_value = handles[:2]
+        proc.net_connections.side_effect = misc.psutil.Error()
+        with (
+            mock.patch.object(misc.subprocess, "run") as run,
+            mock.patch.object(misc.psutil, "Process", return_value=proc),
+            mock.patch.object(misc.os, "close", side_effect=OSError) as close,
+            mock.patch.object(misc.os, "execl") as execl,
+        ):
+            misc.restart_anibot(update_req=True)
+        self.assertEqual(run.call_count, 2)
+        close.assert_called_once_with(7)
+        self.assertEqual(execl.call_args.args[-2:], ("-m", "anibot"))
+        with mock.patch.object(misc.os, "kill") as kill, mock.patch.object(misc.os, "execl") as execl:
+            misc.restart_anibot(hard=True)
+        kill.assert_called_once()
+        execl.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

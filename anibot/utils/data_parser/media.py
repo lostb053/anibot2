@@ -110,6 +110,15 @@ def _media_section(section: str | None, entity_data: dict[str, Any], media_pic: 
     return media_pic, _related_series(entity_data, sfw=sfw), None
 
 
+def _media_allowed(entity_id: int, entity_data: dict[str, Any], sfw: bool) -> bool:
+    """Remember the media's 18+ flag; with sfw, only media marked non-adult is allowed."""
+    if sfw and entity_data.get("isAdult") is not False:
+        return False
+    if "isAdult" in entity_data:
+        remember_adult_media(entity_id, entity_data["isAdult"])
+    return True
+
+
 async def get_additional_info(
     entity_id: int | str,
     category: str,
@@ -138,10 +147,8 @@ async def get_additional_info(
         return await _description_section(raw_data.get("Character") or {}, None)
 
     entity_data = raw_data.get("Media") or {}
-    if sfw and entity_data.get("isAdult") is not False:
+    if not _media_allowed(entity_id, entity_data, sfw):
         return None
-    if "isAdult" in entity_data:
-        remember_adult_media(entity_id, entity_data["isAdult"])
     media_pic = f"https://img.anili.st/media/{entity_id}"
     if section == "desc":
         return await _description_section(entity_data, media_pic)

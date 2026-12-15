@@ -354,6 +354,11 @@ def resolve_settings(stored: dict) -> tuple[str, str, str]:
     return token, repo, branch
 
 
+def _repo_dir(argv: list[str]) -> Path:
+    """The checkout to update: the first argument, else the current directory."""
+    return Path(argv[0]).resolve() if argv else Path.cwd()
+
+
 def _auto_update_off() -> bool:
     return os.environ.get("AUTO_UPDATE", "true").strip().lower() in ("0", "false", "no", "off")
 
@@ -384,8 +389,7 @@ def _pull(repo_dir: Path) -> tuple[Updater, bool] | None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    argv = sys.argv[1:] if argv is None else argv
-    repo_dir = Path(argv[0]).resolve() if argv else Path.cwd()
+    repo_dir = _repo_dir(sys.argv[1:] if argv is None else argv)
     _load_dotenv(repo_dir)
     if _auto_update_off():
         print("AUTO_UPDATE is off; skipping the git pull.")

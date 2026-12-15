@@ -329,15 +329,28 @@ def _visible_recommendations(media: dict, adult: bool) -> list[dict]:
     ]
 
 
+def _token_rejected(response: dict) -> bool:
+    """True when AniList refused the whole request because of the user's token."""
+    if response.get("data") is not None:
+        return False
+    errors = response.get("errors")
+    return isinstance(errors, list) and any(
+        isinstance(err, dict) and "token" in str(err.get("message", "")).lower()
+        for err in errors
+    )
+
+
 async def op_media(body: dict, user_id: int, query: QueryFn, adult: bool = False) -> dict:
     """One title's details, with the user's list entry when linked; 18+ data hidden unless opted in."""
     media_id = _int(body, "id", 1, 10**9)
     if media_id is None:
         raise ApiError("Invalid id")
     response = await query(MEDIA_QUERY, {"id": media_id}, auth=True, user=user_id)
-    if response.get("errors") and response.get("data") is None:
+    if _token_rejected(response):
         # AniList refuses the whole request when the stored token was revoked or
-        # expired: show the public details, without the user's list entry.
+        # expired: show the public details, without the user's list entry. Other
+        # errors don't fall back, so a passing outage can't show a tracked title as
+        # untracked (and let a save overwrite its progress and score with zeros).
         response = await query(MEDIA_QUERY, {"id": media_id})
     media = _data_or_raise(response).get("Media")
     if not media:

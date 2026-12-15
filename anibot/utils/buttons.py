@@ -119,8 +119,11 @@ def _shows_auth_row(media: str, auth: bool, hide_adult: bool) -> bool:
     return auth is True and media != "SCHEDULED" and not hide_adult
 
 
-def _is_paginated(list_query: str | None, list_page: int | None, result) -> bool:
-    return list_query is not None and list_page is not None and len(result) > 1
+def _paginated_page(list_query: str | None, list_page: int | None, result) -> int | None:
+    """The page number when the result list is paginated, else None."""
+    if list_query is not None and list_page is not None and len(result) > 1:
+        return int(list_page)
+    return None
 
 
 def get_btns(
@@ -162,11 +165,10 @@ def get_btns(
             get_auth_btns(media, user, result[2], list_page=list_page, list_query=list_query)
         )
     buttons.extend(_relation_buttons(result, auth, user))
-    if _is_paginated(list_query, list_page, result):
+    page = _paginated_page(list_query, list_page, result)
+    if page is not None:
         buttons.extend(
-            _pagination_buttons(
-                media, query_suffix, int(list_page), result[1][1], auth, user
-            )
+            _pagination_buttons(media, query_suffix, page, result[1][1], auth, user)
         )
     return InlineKeyboardMarkup(buttons)
 

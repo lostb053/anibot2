@@ -413,9 +413,9 @@ async def _cleanup_summary(removed_count: int, ping_ms: float) -> str:
     )
 
 
-async def _send_removed_groups(status_msg: Message, removed_groups: list[str]) -> None:
+async def _send_removed_groups(status_msg: Message | None, removed_groups: list[str]) -> None:
     """List the removed groups under the status message, as a file when too long."""
-    if not removed_groups:
+    if not removed_groups or status_msg is None:
         return
     entries_text = "\n\n".join(removed_groups)
     if len(entries_text) > 4095:

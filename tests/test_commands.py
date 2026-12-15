@@ -128,7 +128,8 @@ class TestTerminal(unittest.TestCase):
         self.bo = bot_owner
         self.handler = inspect.unwrap(bot_owner.terminal)
 
-    def _message(self, text):
+    @staticmethod
+    def _message(text):
         return SimpleNamespace(text=text, caption=None, reply_text=mock.AsyncMock())
 
     @async_test

@@ -93,7 +93,8 @@ class TestTraceButton(unittest.TestCase):
         self.tm = tracemoepy
         self.handler = inspect.unwrap(tracemoepy.tracemoe_btn)
 
-    def _cq(self, data):
+    @staticmethod
+    def _cq(data):
         return SimpleNamespace(
             data=data, message=SimpleNamespace(chat=SimpleNamespace(id=-100)),
             answer=mock.AsyncMock(), edit_message_media=mock.AsyncMock(),
@@ -160,7 +161,8 @@ class TestExtractFrames(unittest.TestCase):
             fh.write(b"v")
         return path
 
-    def _shots(self, good_ts):
+    @staticmethod
+    def _shots(good_ts):
         """take_screen_shot stand-in that writes a frame only at the timestamps in good_ts."""
 
         async def shot(_video, ts, out_jpg):
@@ -313,7 +315,8 @@ class TestSauceButton(unittest.TestCase):
         self.sn = saucenao
         self.handler = inspect.unwrap(saucenao.sauce_cb)
 
-    def _cq(self, data, photo=True):
+    @staticmethod
+    def _cq(data, photo=True):
         return SimpleNamespace(
             data=data, message=SimpleNamespace(photo=object() if photo else None, chat=SimpleNamespace(id=-1)),
             answer=mock.AsyncMock(), edit_message_media=mock.AsyncMock(), edit_message_text=mock.AsyncMock(),

@@ -258,10 +258,10 @@ class TestPhotoBroadcast(unittest.TestCase):
 
 class _Chunks:
     def __init__(self, chunks):
-        self._chunks = chunks
+        self._parts = chunks
 
     async def iter_chunked(self, _size):
-        for chunk in self._chunks:
+        for chunk in self._parts:
             yield chunk
 
 
@@ -279,7 +279,8 @@ class _Response:
 
 
 class TestPicDownload(unittest.TestCase):
-    def _session(self, response):
+    @staticmethod
+    def _session(response):
         return SimpleNamespace(get=mock.MagicMock(return_value=response))
 
     @async_test

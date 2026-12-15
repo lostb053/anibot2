@@ -592,11 +592,9 @@ async def _run_op(
 
 
 async def _refusal(
-    op: str, body: Any, user: dict | None, is_banned: Callable[[int], Awaitable[bool]] | None
+    op: str, body: Any, user: dict, is_banned: Callable[[int], Awaitable[bool]] | None
 ) -> tuple[int, dict] | None:
     """(status, error body) when the call must not run, checked in this order; else None."""
-    if user is None:
-        return 401, {"error": "Open this page from the bot in Telegram."}
     if is_banned is not None and await is_banned(user["id"]):
         return 403, {"error": "Forbidden"}
     if op not in PUBLIC_OPS and op not in ACCOUNT_OPS and op not in SETTINGS_OPS:
@@ -620,6 +618,8 @@ async def handle_api_call(
 ) -> tuple[int, dict]:
     """Validate and run one API call; return (HTTP status, JSON body). Banned users get 403."""
     user = verify_init_data(init_data, signing_key)
+    if user is None:
+        return 401, {"error": "Open this page from the bot in Telegram."}
     refusal = await _refusal(op, body, user, is_banned)
     if refusal is not None:
         return refusal

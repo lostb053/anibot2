@@ -544,7 +544,7 @@ async def _handle_paginated_media_search(
         auth=is_authorized,
         **({"hide_adult": True} if hide_adult else {}),
     )
-    if hide_adult:
+    if hide_adult and sfw_caption is not None:  # hide_adult implies a caption was given
         await _reply_photo_safe(message, secrets.choice(no_pic), sfw_caption, reply_markup=buttons)
         return
 

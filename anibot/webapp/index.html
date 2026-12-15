@@ -182,7 +182,7 @@ function applyTheme() {
   try {
     if (tg && tg.isVersionAtLeast && tg.isVersionAtLeast("6.1")) { tg.setHeaderColor(bg); tg.setBackgroundColor(bg); }
     if (tg && tg.isVersionAtLeast && tg.isVersionAtLeast("7.10")) tg.setBottomBarColor(bg);
-  } catch (e) {}
+  } catch {}
 }
 applyTheme();
 if (tg && tg.onEvent) tg.onEvent("themeChanged", applyTheme);
@@ -211,7 +211,7 @@ function statusName(s, type) {
   if (s !== "CURRENT") return pretty(s);
   return type === "MANGA" ? "Reading" : "Watching";
 }
-const haptic = (kind) => { try { tg && tg.HapticFeedback.impactOccurred(kind || "light"); } catch (e) {} };
+const haptic = (kind) => { try { if (tg) tg.HapticFeedback.impactOccurred(kind || "light"); } catch {} };
 function cleanText(raw) {
   // AniList text can carry <br>, <i> and ~!spoiler!~ markers; show plain text only.
   return (raw || "")
@@ -225,7 +225,7 @@ function siteChip(l) {
   const colour = /^#[0-9a-f]{3,8}$/i.test(l.color || "") ? l.color : null;
   const ico = h("span", { class: "ico", style: colour ? `--site:${colour}` : null });
   const initial = () => h("b", {}, (l.site || "?").trim().charAt(0).toUpperCase());
-  if (/^https:\/\//.test(l.icon || "")) {
+  if (typeof l.icon === "string" && l.icon.startsWith("https://")) {
     const img = h("img", { src: l.icon, alt: "", loading: "lazy", referrerpolicy: "no-referrer" });
     img.addEventListener("error", () => img.replaceWith(initial()));
     ico.append(img);
@@ -234,7 +234,7 @@ function siteChip(l) {
     ico, l.site + (l.language ? ` (${l.language})` : ""));
 }
 function openLink(url) {
-  if (!/^https:\/\//.test(url)) return;
+  if (typeof url !== "string" || !url.startsWith("https://")) return;
   if (tg && tg.openLink) tg.openLink(url); else window.open(url, "_blank", "noopener");
 }
 function toast(msg) {
@@ -258,7 +258,7 @@ async function api(op, body) {
     body: JSON.stringify(body || {}),
   });
   let data = {};
-  try { data = await res.json(); } catch (e) {}
+  try { data = await res.json(); } catch {}
   if (!res.ok) { const err = new Error(data.error || "Something went wrong"); err.status = res.status; throw err; }
   return data;
 }
@@ -341,7 +341,6 @@ function miniCard(img, name, sub, onclick, adult) {
 }
 
 // ---------- Discover ----------
-const FILTER_LABELS = { format: "Format", status: "Status", season: "Season", sort: "Sort" };
 const OPTIONS = {
   ANIME_FORMAT: ["TV", "TV_SHORT", "MOVIE", "SPECIAL", "OVA", "ONA", "MUSIC"],
   MANGA_FORMAT: ["MANGA", "NOVEL", "ONE_SHOT"],
@@ -589,7 +588,7 @@ function browseBy(type, filters) {
 
 async function ensureViewer() {
   if (state.viewer === undefined) {
-    try { state.viewer = (await api("me")).viewer; } catch (e) { return null; }
+    try { state.viewer = (await api("me")).viewer; } catch { return null; }
   }
   return state.viewer;
 }
@@ -842,9 +841,9 @@ function renderList(view) {
           if (cap.limit != null && next > cap.limit) { toast(cap.total ? "Already finished" : "No newer episode has aired yet"); return; }
           plus.disabled = true;
           try {
-            const body = { mediaId: m.id, progress: next };
-            if (total && next === total) body.status = "COMPLETED";
-            const saved = (await api("save", body)).entry;
+            const payload = { mediaId: m.id, progress: next };
+            if (total && next === total) payload.status = "COMPLETED";
+            const saved = (await api("save", payload)).entry;
             Object.assign(e, saved); paint();
             if (saved.status === "COMPLETED") toast("Completed 🎉");
             if (L.status && saved.status && saved.status !== L.status) { row.remove(); return; }
@@ -867,7 +866,7 @@ function avatarEl(cls) {
   const u = tgUser();
   const el = h("span", { class: cls || "avatar" });
   const initial = h("span", {}, ((u.first_name || "?")[0] || "?").toUpperCase());
-  if (u.photo_url && /^https:\/\//.test(u.photo_url)) {
+  if (typeof u.photo_url === "string" && u.photo_url.startsWith("https://")) {
     const img = h("img", { src: u.photo_url, alt: "", onerror: () => img.replaceWith(initial) });
     el.append(img);
   } else el.append(initial);

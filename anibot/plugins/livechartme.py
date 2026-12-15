@@ -323,6 +323,14 @@ async def _send_photo_with_fallback(
         await clog("ANIBOT", image_url, link_log_tag)
 
 
+def _fit_caption(caption: str, suffix: str, limit: int = 1024) -> str:
+    """`caption + suffix`, cutting the caption's end so the whole fits a photo caption."""
+    room = limit - len(suffix)
+    if len(caption) > room:
+        caption = caption[: max(0, room - 3)].rstrip() + "..."
+    return caption + suffix
+
+
 def _headline_markup(item: dict) -> InlineKeyboardMarkup:
     """More Info button, plus Source when the item has one."""
     button_row = [InlineKeyboardButton(MORE_INFO, url=item["info_url"])]
@@ -359,7 +367,7 @@ async def _broadcast_photo_headlines(
                 _send_photo_with_fallback,
                 photo_source=photo_stream if photo_stream is not None else (image_url or failed_pic),
                 image_url=image_url,
-                caption=f"{item['caption']}\n\n{hashtag}",
+                caption=_fit_caption(item["caption"], f"\n\n{hashtag}"),
                 markup=_headline_markup(item),
                 link_log_tag=link_log_tag,
             )
@@ -598,7 +606,10 @@ async def _collect_mal_headlines(
                 )
                 info_url = guid_tag.get_text(strip=True)
                 title_text = title_tag.get_text(strip=True)
-                desc_text = desc_tag.get_text(strip=True)
+                # Descriptions can carry escaped HTML: keep the text only, as for Crunchyroll.
+                desc_text = BeautifulSoup(
+                    desc_tag.get_text(strip=True), "html.parser"
+                ).get_text(" ", strip=True)
                 if thumb_url and info_url:
                     headlines.append(
                         {

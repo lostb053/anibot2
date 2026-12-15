@@ -125,7 +125,8 @@ async def get_additional_info(
     if is_media and "isAdult" in entity_data:
         remember_adult_media(entity_id, entity_data["isAdult"])
 
-    if section == "desc":
+    # A character has only a description (DESC_INFO_QUERY), whatever section was asked.
+    if section == "desc" or not is_media:
         return await _description_section(entity_data, media_pic if is_media else None)
 
     if section == "char":

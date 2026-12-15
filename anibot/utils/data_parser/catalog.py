@@ -484,9 +484,13 @@ def _staff_credit_lines(staff: dict[str, Any], bot_username: str) -> list[str]:
             continue
         node = edge.get("node") or {}
         media_id = node.get("id", "")
-        media_url = _bot_or_anilist_url(
-            bot_username, "anime", media_id,
-            node.get("siteUrl") or f"https://anilist.co/anime/{media_id}",
+        media_type = (node.get("type") or "ANIME").lower()
+        site_url = node.get("siteUrl") or f"https://anilist.co/{media_type}/{media_id}"
+        # The bot has an anime deep link only: manga credits open on AniList.
+        media_url = (
+            _bot_or_anilist_url(bot_username, "anime", media_id, site_url)
+            if media_type == "anime"
+            else site_url
         )
         role_label = edge.get("staffRole") or "Staff"
         lines.append(

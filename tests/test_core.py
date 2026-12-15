@@ -2662,6 +2662,25 @@ class TestDataParserAsync(unittest.TestCase):
                 self.assertEqual(await self.dp.check_if_adult(101), expected)
 
     @async_test
+    async def test_update_anilist_reports_failed_mutations(self):
+        for req, payload, expected in (
+            ("lsas", {"id": 1}, "ok"),
+            ("lsas", None, "failed"),
+            ("lsus", [{"id": 1}], "ok"),
+            ("lsus", [], "failed"),
+            ("dlt", {"deleted": True}, "ok"),
+            ("dlt", {"deleted": False}, "failed"),
+            ("dlt", None, "failed"),
+        ):
+            field = {"lsas": "SaveMediaListEntry", "lsus": "UpdateMediaListEntries"}.get(
+                req, "DeleteMediaListEntry"
+            )
+            response = {"data": {field: payload}}
+            with _patch_dp("_query_anilist", mock.AsyncMock(return_value=response)):
+                result = await self.dp.update_anilist(5, req, 9, eid=7, status="CURRENT")
+            self.assertEqual(result, expected, (req, payload))
+
+    @async_test
     async def test_check_if_adult_fail_closed(self):
         for response, expected in (
             ({"data": None, "errors": [{"message": "x"}]}, "True"),

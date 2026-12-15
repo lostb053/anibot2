@@ -67,18 +67,36 @@ def _filler_rich_html(title: str, result: dict | None) -> str:
     )
 
 
+def _query_arg(message: Message) -> str:
+    """The text after the command, stripped ("" when there is none)."""
+    args = (message.text or message.caption or "").split(None, 1)
+    return args[1].strip() if len(args) == 2 else ""
+
+
+async def _reply_single_filler(message: Message, slug: str, title: str):
+    """Answer a search with exactly one match with its filler breakdown."""
+    try:
+        result = await parse_filler(slug)
+    except (TimeoutError, aiohttp.ClientError):
+        return await message.reply_text(
+            "Could not fetch filler details right now. Try again later."
+        )
+    return await rich.reply_rich(
+        message, _filler_rich_html(title, result), _format_filler_text(title, result)
+    )
+
+
 @on_command("fillers")
 async def fillers_cmd(_client: Client, message: Message):
     """Search anime filler episodes from animefillerlist.com."""
     user_id = extract_user_id(message)
-    args = (message.text or message.caption or "").split(None, 1)
-    if len(args) < 2 or not args[1].strip():
+    query = _query_arg(message)
+    if not query:
         return await message.reply_text(
             "Give some anime name to search fillers for\n"
             "example: /fillers Detective Conan"
         )
 
-    query = args[1].strip()
     try:
         matches = await search_filler(query)
     except (TimeoutError, aiohttp.ClientError):
@@ -91,16 +109,7 @@ async def fillers_cmd(_client: Client, message: Message):
 
     entries = [[slug, title] for title, slug in list(matches.items())[:_MAX_FILLER_BUTTONS]]
     if len(entries) == 1:
-        slug, title = entries[0]
-        try:
-            result = await parse_filler(slug)
-        except (TimeoutError, aiohttp.ClientError):
-            return await message.reply_text(
-                "Could not fetch filler details right now. Try again later."
-            )
-        return await rich.reply_rich(
-            message, _filler_rich_html(title, result), _format_filler_text(title, result)
-        )
+        return await _reply_single_filler(message, *entries[0])
 
     cache_key = rand_key()
     FILLERS[cache_key] = entries
@@ -121,6 +130,42 @@ async def fillers_cmd(_client: Client, message: Message):
     )
 
 
+_EXPIRED = "Query expired, please search again."
+
+
+async def _cached_filler_entries(cache_key: str):
+    """The search results stored under `cache_key`, from memory or the shared cache."""
+    cached_value = FILLERS.get(cache_key)
+    if not cached_value:
+        cached_value = await cache_get(f"fillers:{cache_key}")
+        if cached_value:
+            FILLERS[cache_key] = cached_value
+    return cached_value
+
+
+def _is_indexed_entries(cached_value) -> bool:
+    """True for the `[[slug, title], ...]` format of `fill_<key>_<idx>_<user>` buttons."""
+    return isinstance(cached_value, list) and bool(cached_value) and isinstance(cached_value[0], list)
+
+
+def _is_legacy_entry(cached_value) -> bool:
+    """True for the `[slug, title]` format of legacy `fill_<key>_<user>` buttons."""
+    return isinstance(cached_value, list) and len(cached_value) == 2 and isinstance(cached_value[0], str)
+
+
+def _pick_filler_entry(parts: list[str], cached_value) -> tuple[tuple[str, str] | None, str]:
+    """((slug, title), "") for the pressed button, or (None, alert text) when it can't be used."""
+    if len(parts) >= 4 and _is_indexed_entries(cached_value):
+        try:
+            slug, title = cached_value[int(parts[2])]
+        except (ValueError, IndexError):
+            return None, "Invalid selection."
+        return (slug, title), ""
+    if _is_legacy_entry(cached_value):
+        return (cached_value[0], cached_value[1]), ""
+    return None, _EXPIRED
+
+
 @on_button(r"^fill_(.*)")
 async def filler_btn(_client: Client, cq: CallbackQuery):
     """Display filler breakdown for a selected anime from the search list."""
@@ -128,26 +173,14 @@ async def filler_btn(_client: Client, cq: CallbackQuery):
     if len(parts) < 3:
         return await cq.answer("Invalid callback data.", show_alert=True)
 
-    cache_key = parts[1]
-    cached_value = FILLERS.get(cache_key)
+    cached_value = await _cached_filler_entries(parts[1])
     if not cached_value:
-        cached_value = await cache_get(f"fillers:{cache_key}")
-        if cached_value:
-            FILLERS[cache_key] = cached_value
-    if not cached_value:
-        return await cq.answer("Query expired, please search again.", show_alert=True)
+        return await cq.answer(_EXPIRED, show_alert=True)
 
-    # Support both indexed list format `fill_<key>_<idx>_<user>` and legacy `fill_<key>_<user>`
-    if len(parts) >= 4 and isinstance(cached_value, list) and cached_value and isinstance(cached_value[0], list):
-        try:
-            idx = int(parts[2])
-            slug, title = cached_value[idx]
-        except (ValueError, IndexError):
-            return await cq.answer("Invalid selection.", show_alert=True)
-    elif isinstance(cached_value, list) and len(cached_value) == 2 and isinstance(cached_value[0], str):
-        slug, title = cached_value[0], cached_value[1]
-    else:
-        return await cq.answer("Query expired, please search again.", show_alert=True)
+    entry, alert = _pick_filler_entry(parts, cached_value)
+    if entry is None:
+        return await cq.answer(alert, show_alert=True)
+    slug, title = entry
 
     try:
         result = await parse_filler(slug)

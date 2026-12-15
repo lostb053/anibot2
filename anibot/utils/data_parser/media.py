@@ -496,7 +496,9 @@ async def check_if_adult(id_: int | str, *, fail_closed: bool = False) -> str:
     response = await _query_anilist(ISADULT, {"id": int(id_)}, auth=False)
     media = (response.get("data") or {}).get("Media")
     if fail_closed and (
-        response.get("errors") or not isinstance(media, dict) or "isAdult" not in media
+        response.get("errors")
+        or not isinstance(media, dict)
+        or not isinstance(media.get("isAdult"), bool)  # missing or null: unknown
     ):
         return "True"
     media = media if isinstance(media, dict) else {}

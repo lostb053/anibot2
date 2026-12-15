@@ -10,7 +10,7 @@ reply instead of resending it.
 
 import asyncio
 from contextlib import suppress
-from typing import Any
+from typing import Any, TypeGuard
 
 from pyrogram.enums import ButtonStyle, ParseMode
 from pyrogram.errors import (
@@ -45,7 +45,7 @@ no_pic = [
 URL_MEDIA_ERRORS = (WebpageMediaEmpty, WebpageCurlFailed, MediaEmpty)
 
 
-def is_http_url(value: Any) -> bool:
+def is_http_url(value: Any) -> TypeGuard[str]:
     """True for an http(s) URL string.
 
     Pyrogram uploads a string media argument from disk when it names an existing

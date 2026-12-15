@@ -2696,6 +2696,7 @@ class TestDataParserAsync(unittest.TestCase):
             ({}, "True"),
             ({"data": {"Media": None}}, "True"),
             ({"data": {"Media": {}}}, "True"),
+            ({"data": {"Media": {"isAdult": None}}}, "True"),
             ({"data": {"Media": {"isAdult": False}}}, "False"),
             ({"data": {"Media": {"isAdult": True}}}, "True"),
         ):

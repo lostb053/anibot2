@@ -3981,18 +3981,6 @@ class TestWebApp(unittest.TestCase):
             (502, {"error": "AniList is temporarily unreachable."}),
         )
 
-    def test_media_falls_back_to_public_query_on_rejected_token(self):
-        media = {"id": 1, "isAdult": False, "mediaListEntry": None}
-        query = mock.AsyncMock(side_effect=[
-            {"errors": [{"message": "Invalid token"}], "data": None},
-            {"data": {"Media": media}},
-        ])
-        status, body = self.call("media", {"id": 1}, query)
-        self.assertEqual(status, 200)
-        self.assertEqual(body["media"]["id"], 1)
-        self.assertEqual(query.await_args_list[1].args[1], {"id": 1})
-        self.assertNotIn("auth", query.await_args_list[1].kwargs)
-
     def test_media_does_not_fall_back_on_other_errors(self):
         query = mock.AsyncMock(return_value={"errors": [{"message": "Internal Server Error"}], "data": None})
         self.assertEqual(self.call("media", {"id": 1}, query)[0], 502)

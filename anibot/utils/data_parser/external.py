@@ -278,7 +278,7 @@ async def _filler_episode_spans(filler_id: str) -> list:
 def _filler_span_key(span) -> str | None:
     """The result key named by a span's Label text or parent classes, or None."""
     parent = span.parent
-    parent_classes = " ".join(parent.get("class") or []).lower() if parent else ""
+    parent_classes = " ".join(parent.get("class", [])).lower() if parent else ""
     label_span = parent.find("span", attrs={"class": "Label"}) if parent else None
     label_text = (label_span.get_text(strip=True).lower() if label_span else "") + " " + parent_classes
     return next((key for keyword, key in _FILLER_LABEL_KEYS if keyword in label_text), None)

@@ -182,7 +182,12 @@ _OWNER_HELP_TEXT = (
     "- __/eval__ `to run a python code like `__/eval print('UwU')__` `\n"
     "- __/stats__ `to get stats on bot like no. of users, grps and authorised users`\n"
     "- __/dbcleanup__ `to remove obsolete/useless entries in database`\n"
-    "- __/resetcache__ `to clear in-memory caches so they are rebuilt from fresh data`\n\n"
+    "- __/resetcache__ `to clear in-memory caches so they are rebuilt from fresh data`\n"
+    "- __/ban__, __/unban__ `to block or unblock a user from the bot, by reply or user ID`\n"
+    "- __/gitpull__ `to pull new code and restart if any arrived (/gitpull force always restarts)`\n"
+    "- __/restart__ `to pull new code and restart`\n"
+    "- __/git__ `to set the repo, branch and token for updates (in my PM only)`\n"
+    "- __/generatesession__ `to log in the user account for link previews; status or clear manage it (in my PM only)`\n\n"
     "Apart from above shown cmds"
 )
 
@@ -709,6 +714,17 @@ def _owner_help_rich_html() -> str:
         ("/stats", "Users, groups and authorised users, repo stats and ping"),
         ("/dbcleanup", "Remove obsolete entries from the database"),
         ("/resetcache", "Clear in-memory caches so they are rebuilt from fresh data"),
+        ("/ban, /unban", "Block or unblock a user from the bot, by reply or user ID"),
+        ("/gitpull", "Pull new code and restart if any arrived; <code>/gitpull force</code> always restarts"),
+        ("/restart", "Pull new code and restart"),
+        ("/git", "Set the repo, branch and token for updates. In my PM only"),
+        (
+            "/generatesession",
+            (
+                "Log in the user account for link previews; <code>status</code> or "
+                "<code>clear</code> manage it. In my PM only"
+            ),
+        ),
     ]
     return rich.join(
         rich.heading("Owner commands", 3),

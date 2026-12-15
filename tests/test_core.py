@@ -320,6 +320,8 @@ def _install_simple_stubs() -> None:
     if _missing("tracemoepy"):
         tracemoepy = _register("tracemoepy", types.ModuleType("tracemoepy"))
         tracemoepy.AsyncTrace = mock.MagicMock(name="AsyncTrace")
+        async_trace_mod = _register("tracemoepy.async_trace", types.ModuleType("tracemoepy.async_trace"))
+        async_trace_mod.AsyncTrace = tracemoepy.AsyncTrace
         errors_mod = _register("tracemoepy.errors", types.ModuleType("tracemoepy.errors"))
         errors_mod.ServerError = type("ServerError", (Exception,), {})
 
@@ -965,6 +967,23 @@ class TestOAuthState(unittest.TestCase):
             redirect.exception.location,
             f"https://telegram.me/testbot?start=code_{doc['link_token']}",
         )
+
+
+class TestSettingsButtonBan(unittest.TestCase):
+    @async_test
+    async def test_banned_admin_is_ignored_without_an_answer(self):
+        from anibot.plugins import anilist_common
+
+        client = mock.MagicMock()
+        client.get_chat_member = mock.AsyncMock()
+        cq = mock.MagicMock()
+        cq.from_user.id = 777
+        cq.answer = mock.AsyncMock()
+        with mock.patch.object(anilist_common, "is_user_ignored", mock.AsyncMock(return_value=True)):
+            allowed = await anilist_common._require_callback_admin(client, cq, -100123)
+        self.assertFalse(allowed)
+        cq.answer.assert_not_awaited()
+        client.get_chat_member.assert_not_awaited()
 
 
 class TestOAuthCodeExchange(unittest.TestCase):
@@ -1622,7 +1641,7 @@ class TestTraceMoeFrames(unittest.TestCase):
             {"result": []},                            # frame 3: no match
         ])
         with mock.patch.object(tm, "get_session", mock.AsyncMock()), \
-                mock.patch.object(tm.tracemoepy, "AsyncTrace", return_value=tracer):
+                mock.patch.object(tm, "AsyncTrace", return_value=tracer):
             self.assertEqual(_drive(tm._search_frames(["f1", "f2", "f3"])), [[{"a": 1}]])
 
     def test_frame_timestamps_scale_with_duration(self):
@@ -3863,6 +3882,17 @@ class TestWebApp(unittest.TestCase):
         future = _signed_init_data(self.SIGNING_KEY, {"id": 42}, self.now + 3600)
         self.assertIsNone(verify(future, self.SIGNING_KEY, now=self.now))
         self.assertEqual(verify(future, self.SIGNING_KEY, now=self.now + 3500)["id"], 42)
+
+    def test_banned_user_is_refused_before_any_query(self):
+        query = mock.AsyncMock()
+        banned = mock.AsyncMock(return_value=True)
+        with mock.patch.object(self.wa.time, "time", return_value=self.now + 5):
+            result = _drive(self.wa.handle_api_call(
+                "search", self.init, {}, self.SIGNING_KEY, query, mock.AsyncMock(), None, banned
+            ))
+        self.assertEqual(result, (403, {"error": "Forbidden"}))
+        banned.assert_awaited_once_with(42)
+        query.assert_not_awaited()
 
     def test_rejects_unsigned_unknown_and_malformed_calls(self):
         query = mock.AsyncMock()

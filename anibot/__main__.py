@@ -15,7 +15,7 @@ from .plugins.livechartme import start_livechart_scheduler, stop_livechart_sched
 from .utils.bot_config import get_stored_user_session
 from .utils.data_parser import get_taxonomy_response
 from .utils.db import _close_db, get_collection, init_db
-from .utils.helper import AUTH_USERS, consume_oauth_state, query_anilist_graphql
+from .utils.helper import AUTH_USERS, consume_oauth_state, is_user_ignored, query_anilist_graphql
 from .utils.pic_cache import start_helper_scheduler, stop_helper_scheduler
 from .webapp import register_routes as register_webapp_routes
 
@@ -109,6 +109,7 @@ async def _start_oauth_server() -> web.AppRunner:
         _is_linked,
         _MongoPrefs(),
         taxonomy_source=get_taxonomy_response,
+        is_banned=is_user_ignored,
     )
     runner = web.AppRunner(app)
     await runner.setup()

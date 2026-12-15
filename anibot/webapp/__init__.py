@@ -559,11 +559,14 @@ async def handle_api_call(
     query: QueryFn,
     is_linked: Callable[[int], Awaitable[bool]],
     prefs: PrefsStore | None = None,
+    is_banned: Callable[[int], Awaitable[bool]] | None = None,
 ) -> tuple[int, dict]:
-    """Validate and run one API call; return (HTTP status, JSON body)."""
+    """Validate and run one API call; return (HTTP status, JSON body). Banned users get 403."""
     user = verify_init_data(init_data, signing_key)
     if user is None:
         return 401, {"error": "Open this page from the bot in Telegram."}
+    if is_banned is not None and await is_banned(user["id"]):
+        return 403, {"error": "Forbidden"}
     if op not in PUBLIC_OPS and op not in ACCOUNT_OPS and op not in SETTINGS_OPS:
         return 404, {"error": "Unknown operation"}
     if not isinstance(body, dict):
@@ -590,11 +593,13 @@ def register_routes(
     is_linked: Callable[[int], Awaitable[bool]],
     prefs: PrefsStore | None = None,
     taxonomy_source: Callable[[], Awaitable[dict]] | None = None,
+    is_banned: Callable[[int], Awaitable[bool]] | None = None,
 ) -> None:
     """Serve the Mini App page at /app and its API at /app/api/<op>.
 
     `taxonomy_source`, when given, supplies the cached genre/tag response so the
-    Mini App shares the bot's cache instead of keeping its own.
+    Mini App shares the bot's cache instead of keeping its own. `is_banned`, when
+    given, refuses every API call from a user the owner banned.
     """
     _taxonomy_source["source"] = taxonomy_source
     # The page is static, so read it on the first visit and reuse it after that.
@@ -623,6 +628,7 @@ def register_routes(
             query,
             is_linked,
             prefs,
+            is_banned,
         )
         return web.json_response(payload, status=status)
 

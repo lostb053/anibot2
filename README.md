@@ -6,14 +6,10 @@
 [![Live Bot](https://img.shields.io/badge/Bot-%40klein__anibot-26A5E4?logo=telegram&logoColor=white)](https://t.me/klein_anibot)
 
 [![Codacy Badge](https://app.codacy.com/project/badge/Grade/2403bbb5cd3642918727e065b3d17544)](https://app.codacy.com/gh/lostb053/anibot2/dashboard?utm_source=gh&utm_medium=referral&utm_content=&utm_campaign=Badge_grade)
-[![CodeFactor](https://www.codefactor.io/repository/github/lostb053/anibot2/badge)](https://www.codefactor.io/repository/github/lostb053/anibot2)
-[![Scrutinizer Code Quality](https://scrutinizer-ci.com/g/lostb053/anibot2/badges/quality-score.png?b=main)](https://scrutinizer-ci.com/g/lostb053/anibot2/?branch=main)
-[![Scrutinizer Coverage](https://scrutinizer-ci.com/g/lostb053/anibot2/badges/coverage.png?b=main)](https://scrutinizer-ci.com/g/lostb053/anibot2/?branch=main)
 [![Codacy Coverage](https://app.codacy.com/project/badge/Coverage/2403bbb5cd3642918727e065b3d17544)](https://app.codacy.com/gh/lostb053/anibot2/dashboard)
 [![Tests](https://github.com/lostb053/anibot2/actions/workflows/tests.yml/badge.svg)](https://github.com/lostb053/anibot2/actions/workflows/tests.yml)
 [![Lint](https://github.com/lostb053/anibot2/actions/workflows/lint.yml/badge.svg)](https://github.com/lostb053/anibot2/actions/workflows/lint.yml)
 [![Quality Gate](https://sonarcloud.io/api/project_badges/measure?project=lostb053_anibot2&metric=alert_status)](https://sonarcloud.io/summary/new_code?id=lostb053_anibot2)
-[![Scrutinizer Build](https://scrutinizer-ci.com/g/lostb053/anibot2/badges/build.png?b=main)](https://scrutinizer-ci.com/g/lostb053/anibot2/build-status/main)
 
 [![DeepSource](https://app.deepsource.com/gh/lostb053/anibot2.svg/?label=active+issues&show_trend=true)](https://app.deepsource.com/gh/lostb053/anibot2/)
 ![Lines of code](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Flostb053%2Fanibot2%2Fbadges%2Floc.json)

@@ -452,7 +452,8 @@ def _is_link_line(line: str) -> bool:
     Scanned with plain string searches: a regex with a repeated group of links can
     backtrack badly on a long line that almost matches.
     """
-    pos = _LINK_LEAD.match(line).end()
+    lead = _LINK_LEAD.match(line)
+    pos = lead.end() if lead else 0
     pos = len(line) - len(line[pos:].lstrip())
     if pos == len(line):
         return False

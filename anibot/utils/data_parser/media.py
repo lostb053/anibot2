@@ -91,6 +91,17 @@ async def _description_section(
     return image_url, synopsis, None
 
 
+def _additional_info_request(
+    entity_id: int, is_media: bool, section: str | None, page: int
+) -> tuple[str, dict[str, Any]]:
+    """The GraphQL query and variables get_additional_info sends for this section."""
+    variables: dict[str, Any] = {"id": entity_id}
+    if section == "char":
+        variables["page"] = max(1, int(page))
+    query = _MEDIA_SECTION_QUERIES.get(section or "", REL_INFO_QUERY) if is_media else DESC_INFO_QUERY
+    return query, variables
+
+
 async def get_additional_info(
     entity_id: int | str,
     category: str,
@@ -110,12 +121,8 @@ async def get_additional_info(
     With sfw enabled, return None unless the selected media is explicitly non-adult.
     """
     entity_id = int(entity_id)
-    variables: dict[str, Any] = {"id": entity_id}
-    if section == "char":
-        variables["page"] = max(1, int(page))
-
     is_media = category == "ANI"
-    query = _MEDIA_SECTION_QUERIES.get(section or "", REL_INFO_QUERY) if is_media else DESC_INFO_QUERY
+    query, variables = _additional_info_request(entity_id, is_media, section, page)
     response = await _query_anilist(query, variables, auth=auth, user=user)
     raw_data = response.get("data") or {}
     entity_data = (raw_data.get("Media") if is_media else raw_data.get("Character")) or {}

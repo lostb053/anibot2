@@ -61,6 +61,12 @@ TRACE_MOE: BoundedDict = BoundedDict(maxsize=300)
 _NSFW_NOTICE = "The results seems to be 18+ and not allowed in this group"
 
 
+def _preview_url(entry: dict) -> str | None:
+    """trace.moe's preview clip URL, or None unless it is http(s)."""
+    video = entry.get("video")
+    return video if is_http_url(video) else None
+
+
 def _extract_entry_details(entry: dict) -> tuple[str, int | None, str | None, bool | None]:
     """Return (caption, anilist_id, preview_video_url, inline_is_adult) from a trace.moe result."""
     anilist_info = entry.get("anilist")
@@ -114,8 +120,7 @@ def _extract_entry_details(entry: dict) -> tuple[str, int | None, str | None, bo
         f"**Similarity**: `{similarity_str}`\n"
         f"**Episode**: `{episode_str}`"
     )
-    video = entry.get("video")
-    return caption, anilist_id, video if is_http_url(video) else None, inline_adult
+    return caption, anilist_id, _preview_url(entry), inline_adult
 
 
 async def _match_is_adult(anilist_id: int | None, inline_adult: bool | None) -> bool:
@@ -376,7 +381,7 @@ def _trace_rich_layouts(
         frame_block,
         rich.footer(rich.esc(match_line)),
     )
-    preview_url = entry.get("video") if is_http_url(entry.get("video")) else None
+    preview_url = _preview_url(entry)
     layouts = []
     if preview_url:
         layouts.append(rich.video(str(preview_url), spoiler=spoiler) + text_blocks)

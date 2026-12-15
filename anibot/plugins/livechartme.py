@@ -18,7 +18,7 @@ from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from .. import anibot, get_session
 from ..utils.db import get_collection
 from ..utils.helper import clog
-from ..utils.tg import failed_pic, send_photo_or_fallback
+from ..utils.tg import failed_pic, is_http_url, send_photo_or_fallback
 
 logger = logging.getLogger(__name__)
 
@@ -67,16 +67,27 @@ def get_filename(url: str) -> str:
     return name
 
 
+# Telegram rejects photos over 10 MB, so a bigger download is wasted.
+_PIC_DL_MAX_BYTES = 10 * 1024 * 1024
+
+
 async def pic_dl(url: str) -> BytesIO | None:
     """Download an image URL into an in-memory BytesIO buffer, or return None on failure."""
-    if not url:
+    if not is_http_url(url):
         return None
     try:
         session = await get_session()
         async with session.get(url) as response:
             if response.status != 200:
                 return None
-            bytes_data = await response.read()
+            if (response.content_length or 0) > _PIC_DL_MAX_BYTES:
+                return None
+            buffer = bytearray()
+            async for chunk in response.content.iter_chunked(64 * 1024):
+                buffer += chunk
+                if len(buffer) > _PIC_DL_MAX_BYTES:
+                    return None
+            bytes_data = bytes(buffer)
         if not bytes_data:
             return None
         stream = BytesIO(bytes_data)
@@ -337,7 +348,8 @@ async def _broadcast_photo_headlines(
 
     try:
         for item in headlines:
-            image_url: str = item["image_url"]
+            # RSS URLs come from outside: anything but http(s) could name a local file.
+            image_url: str = item["image_url"] if is_http_url(item["image_url"]) else ""
             photo_stream: BytesIO | None = None
             if preload_bytes:
                 photo_stream = await pic_dl(image_url)

@@ -45,6 +45,16 @@ no_pic = [
 URL_MEDIA_ERRORS = (WebpageMediaEmpty, WebpageCurlFailed, MediaEmpty)
 
 
+def is_http_url(value: Any) -> bool:
+    """True for an http(s) URL string.
+
+    Pyrogram uploads a string media argument from disk when it names an existing
+    file, so a URL from an outside service must pass this check before it reaches
+    send_photo, InputMediaPhoto and the like.
+    """
+    return isinstance(value, str) and value.startswith(("http://", "https://"))
+
+
 def flood_wait_seconds(exc: FloodWait) -> int:
     """Seconds to sleep for a FloodWait, plus one for margin."""
     return int(getattr(exc, "value", getattr(exc, "x", 5))) + 1

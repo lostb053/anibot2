@@ -52,7 +52,7 @@ from ..utils.helper import (
     on_command,
     rand_key,
 )
-from ..utils.tg import URL_MEDIA_ERRORS, failed_pic, nav_row, no_pic
+from ..utils.tg import URL_MEDIA_ERRORS, failed_pic, is_http_url, nav_row, no_pic
 
 logger = logging.getLogger(__name__)
 
@@ -114,7 +114,8 @@ def _extract_entry_details(entry: dict) -> tuple[str, int | None, str | None, bo
         f"**Similarity**: `{similarity_str}`\n"
         f"**Episode**: `{episode_str}`"
     )
-    return caption, anilist_id, entry.get("video"), inline_adult
+    video = entry.get("video")
+    return caption, anilist_id, video if is_http_url(video) else None, inline_adult
 
 
 async def _match_is_adult(anilist_id: int | None, inline_adult: bool | None) -> bool:
@@ -373,7 +374,7 @@ def _trace_rich_layouts(
         frame_block,
         rich.footer(rich.esc(match_line)),
     )
-    preview_url = entry.get("video")
+    preview_url = entry.get("video") if is_http_url(entry.get("video")) else None
     layouts = []
     if preview_url:
         layouts.append(rich.video(str(preview_url), spoiler=spoiler) + text_blocks)

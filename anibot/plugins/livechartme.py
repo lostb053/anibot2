@@ -161,7 +161,7 @@ def note_topic_change(chat_id: int, thread_id: int | None) -> None:
         topic_ids[chat_id] = thread_id
 
 
-async def _last_seen_mark(coll, feed: BeautifulSoup | None, with_guid: bool = True) -> dict | None:
+async def _last_seen_mark(coll, feed: BeautifulSoup | None) -> dict | None:
     """Seed the last-seen marker on first run so historical RSS items are not spammed.
 
     Each *_TITLE collection holds a single "high-water mark" document: the newest
@@ -178,9 +178,10 @@ async def _last_seen_mark(coll, feed: BeautifulSoup | None, with_guid: bool = Tr
     first_item = feed.find("item")
     if not first_item:
         return None
-    seed_doc = {"_id": str(first_item.find("title"))}
-    if with_guid:
-        seed_doc["guid"] = str(first_item.find("guid"))
+    seed_doc = {
+        "_id": str(first_item.find("title")),
+        "guid": str(first_item.find("guid")),
+    }
     await coll.insert_one(seed_doc)
     return None
 

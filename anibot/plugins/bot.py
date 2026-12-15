@@ -130,7 +130,6 @@ def _is_stale_login(auth_doc: dict) -> bool:
 
 
 CHAT_OWNER = ChatMemberStatus.OWNER
-MEMBER = ChatMemberStatus.MEMBER
 ADMINISTRATOR = ChatMemberStatus.ADMINISTRATOR
 
 # Canonical allowlist for `/disable` and `/enable` — keep in sync with plugin commands.
@@ -740,7 +739,7 @@ def _owner_help_rich_html() -> str:
 async def _send_help(client: Client, message: Message) -> None:
     """Render interactive help menu in PM (or for owners) or a PM redirect link in groups."""
     chat_id = message.chat.id
-    bot_username = (await client.get_me()).username
+    bot_username = (client.me or await client.get_me()).username
     help_pm_markup = InlineKeyboardMarkup(
         [[InlineKeyboardButton("Help", url=f"https://t.me/{bot_username}?start=help")]]
     )

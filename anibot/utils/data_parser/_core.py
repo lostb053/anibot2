@@ -354,18 +354,6 @@ async def _fetch_tag_catalog() -> tuple[list[str], list[str], set[str]]:
     return _split_tags((response.get("data") or {}).get("MediaTagCollection"))
 
 
-async def _fetch_json(url: str, params: dict[str, Any] | None = None) -> Any:
-    """Perform an async HTTP GET and return parsed JSON on HTTP 200, or None on failure."""
-    try:
-        session = await get_session()
-        async with session.get(url, params=params) as resp:
-            if resp.status != 200:
-                return None
-            return await resp.json(content_type=None)
-    except (TimeoutError, aiohttp.ClientError, ValueError):
-        return None
-
-
 async def _fetch_text(url: str) -> str:
     """Perform an async HTTP GET and return the response text, or "" for a 4xx reply.
 

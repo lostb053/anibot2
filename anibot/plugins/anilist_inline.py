@@ -396,7 +396,7 @@ def _media_status_lines(item: dict, media_type: str, media_id: Any, fmt: str, st
     next_air = item.get("nextAiringEpisode")
     if next_air and next_air.get("timeUntilAiring") is not None:
         countdown = format_countdown(next_air["timeUntilAiring"]) or "Airing now"
-        ep_no = next_air.get("episode", "?")
+        ep_no = next_air.get("episode") or "?"
         lines.append(
             f"<b>Status:</b> <code>{html.escape(str(status))}</code>\n"
             f"<b>Next Airing:</b> <code>{html.escape(countdown)} ({ep_no}{ordinal_suffix(ep_no)} ep)</code>"
@@ -462,7 +462,7 @@ def _inline_progress_rows(item: dict, media_type: str) -> list[tuple[str, str]]:
     next_air = item.get("nextAiringEpisode")
     if next_air and next_air.get("timeUntilAiring") is not None:
         countdown = format_countdown(next_air["timeUntilAiring"]) or "Airing now"
-        ep_no = next_air.get("episode", "?")
+        ep_no = next_air.get("episode") or "?"
         rows.append(("Next episode", rich.esc(f"{ep_no}{ordinal_suffix(ep_no)} in {countdown}")))
     elif item.get("episodes"):
         rows.append(("Episodes", rich.esc(item["episodes"])))

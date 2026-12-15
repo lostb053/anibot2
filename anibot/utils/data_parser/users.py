@@ -389,7 +389,7 @@ async def update_media_progress(
         clamped = min(limit, clamped)
 
     new_status = info["status"]
-    if total is not None and total > 0 and clamped >= total:
+    if total is not None and 0 < total <= clamped:
         new_status = "COMPLETED"
     elif (clamped > 0 and new_status in (None, "PLANNING")) or new_status is None:
         new_status = "CURRENT"

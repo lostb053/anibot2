@@ -102,6 +102,14 @@ def _additional_info_request(
     return query, variables
 
 
+def _media_section(section: str | None, entity_data: dict[str, Any], media_pic: str, sfw: bool):
+    """(banner, cast text, page info) for "char", else (banner, related series, None)."""
+    if section == "char":
+        cast_text, page_info = _cast_list(entity_data)
+        return media_pic, cast_text, page_info
+    return media_pic, _related_series(entity_data, sfw=sfw), None
+
+
 async def get_additional_info(
     entity_id: int | str,
     category: str,
@@ -125,22 +133,34 @@ async def get_additional_info(
     query, variables = _additional_info_request(entity_id, is_media, section, page)
     response = await _query_anilist(query, variables, auth=auth, user=user)
     raw_data = response.get("data") or {}
-    entity_data = (raw_data.get("Media") if is_media else raw_data.get("Character")) or {}
-    if sfw and is_media and entity_data.get("isAdult") is not False:
+    if not is_media:
+        # A character has only a description (DESC_INFO_QUERY), whatever section was asked.
+        return await _description_section(raw_data.get("Character") or {}, None)
+
+    entity_data = raw_data.get("Media") or {}
+    if sfw and entity_data.get("isAdult") is not False:
         return None
-    media_pic = f"https://img.anili.st/media/{entity_id}"
-    if is_media and "isAdult" in entity_data:
+    if "isAdult" in entity_data:
         remember_adult_media(entity_id, entity_data["isAdult"])
+    media_pic = f"https://img.anili.st/media/{entity_id}"
+    if section == "desc":
+        return await _description_section(entity_data, media_pic)
+    return _media_section(section, entity_data, media_pic, sfw)
 
-    # A character has only a description (DESC_INFO_QUERY), whatever section was asked.
-    if section == "desc" or not is_media:
-        return await _description_section(entity_data, media_pic if is_media else None)
 
-    if section == "char":
-        cast_text, page_info = _cast_list(entity_data)
-        return media_pic, cast_text, page_info
-
-    return media_pic, _related_series(entity_data, sfw=sfw), None
+def _anime_relation(edge) -> tuple[str | None, str, int | str] | None:
+    """(relation type, title, AniList ID or "None") of an anime relation edge; None for others."""
+    if not isinstance(edge, dict):
+        return None
+    node = edge.get("node") or {}
+    if node.get("type") != "ANIME":
+        return None
+    node_id = node.get("id")
+    return (
+        edge.get("relationType"),
+        _pick_title(node.get("title"), prefer_english=True),
+        "None" if node_id is None else node_id,
+    )
 
 
 def _extract_relations(
@@ -148,27 +168,33 @@ def _extract_relations(
     ui_labels: dict[str, str],
 ) -> tuple[str, int | str, str, int | str]:
     """Extract first anime prequel and sequel lines and IDs from relation edges."""
-    prequel_line, sequel_line = "", ""
-    prequel_id: int | str = "None"
-    sequel_id: int | str = "None"
+    found: dict[str, tuple[str, int | str]] = {}
     for edge in edges:
-        if not isinstance(edge, dict):
+        relation = _anime_relation(edge)
+        if relation is None:
             continue
-        node = edge.get("node") or {}
-        if node.get("type") != "ANIME":
-            continue
-        rel_type = edge.get("relationType")
-        rel_title = _pick_title(node.get("title"), prefer_english=True)
-        node_id = node.get("id")
-        if node_id is None:
-            node_id = "None"
-        if rel_type == "PREQUEL" and prequel_id == "None":
-            prequel_line = f"**{ui_labels['prequel']}:** `{rel_title}`\n"
-            prequel_id = node_id
-        elif rel_type == "SEQUEL" and sequel_id == "None":
-            sequel_line = f"**{ui_labels['sequel']}:** `{rel_title}`\n"
-            sequel_id = node_id
+        rel_type, rel_title, node_id = relation
+        # A relation without an ID ("None") doesn't count as found: a later one may replace it.
+        if rel_type in ("PREQUEL", "SEQUEL") and found.get(rel_type, ("", "None"))[1] == "None":
+            label = ui_labels["prequel" if rel_type == "PREQUEL" else "sequel"]
+            found[rel_type] = (f"**{label}:** `{rel_title}`\n", node_id)
+    prequel_line, prequel_id = found.get("PREQUEL", ("", "None"))
+    sequel_line, sequel_id = found.get("SEQUEL", ("", "None"))
     return prequel_line, prequel_id, sequel_line, sequel_id
+
+
+def _entry_progress_suffix(list_entry: dict[str, Any], media_type: str | None) -> str:
+    """", 12EPs watched" / ", 30 Chapters read", or "" before any progress."""
+    entry_progress = list_entry.get("progress") or 0
+    if entry_progress <= 0:
+        return ""
+    unit = " Chapters read" if media_type == "MANGA" else "EPs watched"
+    return f", {entry_progress}{unit}"
+
+
+def _user_data_line(bullet: str, ui_labels: dict[str, str], value: str, trailing_newline: bool) -> str:
+    line = f"{bullet}**{ui_labels['user_data']}:** `{value}`"
+    return f"{line}\n" if trailing_newline else f"\n{line}"
 
 
 def _format_user_entry(
@@ -184,24 +210,15 @@ def _format_user_entry(
         return False, "", ""
     list_entry = media_data.get("mediaListEntry")
     if not isinstance(list_entry, dict):
-        if fav_suffix:
-            line = f"{bullet}**{ui_labels['user_data']}:** `{fav_suffix.lstrip(', ')}`"
-            formatted = f"{line}\n" if trailing_newline else f"\n{line}"
-            return False, "", formatted
-        return False, "", ""
+        if not fav_suffix:
+            return False, "", ""
+        return False, "", _user_data_line(bullet, ui_labels, fav_suffix.lstrip(", "), trailing_newline)
     entry_score = list_entry.get("score")
-    entry_progress = list_entry.get("progress") or 0
-    if entry_progress > 0:
-        unit = " Chapters read" if media_data.get("type") == "MANGA" else "EPs watched"
-        progress_suffix = f", {entry_progress}{unit}"
-    else:
-        progress_suffix = ""
+    progress_suffix = _entry_progress_suffix(list_entry, media_data.get("type"))
     score_suffix = f" and scored {entry_score}" if entry_score else ""
     entry_status = list_entry.get("status") or "UNKNOWN"
-    entry_id = list_entry.get("id", "")
-    line = f"{bullet}**{ui_labels['user_data']}:** `{entry_status}{progress_suffix}{fav_suffix}{score_suffix}`"
-    formatted = f"{line}\n" if trailing_newline else f"\n{line}"
-    return True, entry_id, formatted
+    value = f"{entry_status}{progress_suffix}{fav_suffix}{score_suffix}"
+    return True, list_entry.get("id", ""), _user_data_line(bullet, ui_labels, value, trailing_newline)
 
 
 def _format_airing_status(

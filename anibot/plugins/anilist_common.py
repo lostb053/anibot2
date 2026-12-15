@@ -51,6 +51,7 @@ from ..utils.helper import (
     chat_id_of,
     clog,
     get_user_from_channel,
+    is_int_text,
     is_sfw_chat,
     is_user_ignored,
     nsfw_spoiler,
@@ -799,3 +800,14 @@ async def _close_card_picker(cq: CallbackQuery) -> bool:
 async def _forget_card_picker(key: tuple[int, int]) -> None:
     _CARD_PICKERS.pop(key, None)
     await cache_delete(_picker_cache_key(key))
+
+
+def _iter_buttons(markup: Any):
+    """Every button of an inline keyboard `markup`, row by row."""
+    for row in markup.inline_keyboard:
+        yield from row
+
+
+def _is_media_ref(tokens: list[str]) -> bool:
+    """`tokens[1:3]` name a media type and a numeric AniList ID (`anime 154587`)."""
+    return tokens[1].lower() in ("anime", "manga") and is_int_text(tokens[2])

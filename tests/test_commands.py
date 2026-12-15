@@ -10,16 +10,18 @@ from test_core import async_test  # installs the offline dependency stubs first
 
 class TestBotCommands(unittest.TestCase):
     def setUp(self):
-        from anibot.plugins import bot
+        from anibot.plugins import bot, bot_groups, bot_maintenance
 
         self.bot = bot
+        self.bot_groups = bot_groups
+        self.bot_maintenance = bot_maintenance
         self.message = mock.MagicMock()
         self.message.reply_text = mock.AsyncMock()
         self.message.reply_to_message = None
 
     @async_test
     async def test_eval_reports_output_errors_and_long_results(self):
-        eval_ = inspect.unwrap(self.bot.eval_)
+        eval_ = inspect.unwrap(self.bot_maintenance.eval_)
         status = mock.MagicMock(delete=mock.AsyncMock())
         cases = [
             ("print('UwU')", "UwU"),
@@ -79,7 +81,7 @@ class TestBotCommands(unittest.TestCase):
 
     @async_test
     async def test_enable_and_disable_commands(self):
-        toggle = inspect.unwrap(self.bot.toggle_command_cmd)
+        toggle = inspect.unwrap(self.bot_groups.toggle_command_cmd)
         disabled = mock.AsyncMock()
         sent = []
 
@@ -101,9 +103,9 @@ class TestBotCommands(unittest.TestCase):
                 disabled.find_one.return_value = doc
                 disabled.insert_one.reset_mock()
                 with (
-                    mock.patch.object(self.bot, "_is_chat_admin", mock.AsyncMock(return_value=True)),
-                    mock.patch.object(self.bot, "DISABLED_CMDS", disabled),
-                    mock.patch.object(self.bot, "reply_temp", reply_temp),
+                    mock.patch.object(self.bot_groups, "_is_chat_admin", mock.AsyncMock(return_value=True)),
+                    mock.patch.object(self.bot_groups, "DISABLED_CMDS", disabled),
+                    mock.patch.object(self.bot_groups, "reply_temp", reply_temp),
                 ):
                     await toggle(None, self.message)
                 if expected is None:
@@ -113,8 +115,8 @@ class TestBotCommands(unittest.TestCase):
         disabled.insert_one.assert_awaited_once()
         self.assertEqual(disabled.insert_one.await_args.args[0]["cmd_list"], "anime")
         with (
-            mock.patch.object(self.bot, "_is_chat_admin", mock.AsyncMock(return_value=False)),
-            mock.patch.object(self.bot, "DISABLED_CMDS", disabled),
+            mock.patch.object(self.bot_groups, "_is_chat_admin", mock.AsyncMock(return_value=False)),
+            mock.patch.object(self.bot_groups, "DISABLED_CMDS", disabled),
         ):
             disabled.find_one.reset_mock()
             await toggle(None, self.message)

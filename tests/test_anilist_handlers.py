@@ -5,7 +5,12 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
-from test_core import FAKE_BEARER, _patch_anilist, async_test  # installs the offline dependency stubs first
+from test_core import (  # installs the offline dependency stubs first
+    FAKE_BEARER,
+    _patch_anilist,
+    _patch_helper,
+    async_test,
+)
 
 
 def _callback(data, *, photo=None, text=None):
@@ -17,9 +22,19 @@ def _callback(data, *, photo=None, text=None):
 
 class TestAniListButtons(unittest.TestCase):
     def setUp(self):
-        from anibot.plugins import anilist
+        from anibot.plugins import (
+            anilist,
+            anilist_info,
+            anilist_progress,
+            anilist_staff,
+            anilist_user,
+        )
 
         self.al = anilist
+        self.al_info = anilist_info
+        self.al_progress = anilist_progress
+        self.al_staff = anilist_staff
+        self.al_user = anilist_user
 
     @async_test
     async def test_page_button_fetches_the_right_search(self):
@@ -66,10 +81,10 @@ class TestAniListButtons(unittest.TestCase):
 
     @async_test
     async def test_favourite_toggle_redraws_media_cards(self):
-        fav = inspect.unwrap(self.al.toggle_favourites_btn)
+        fav = inspect.unwrap(self.al_user.toggle_favourites_btn)
         with _patch_anilist("_ensure_cached_query", mock.AsyncMock(return_value="q")), \
                 _patch_anilist("_resolve_auth_user", mock.AsyncMock(return_value=9)), \
-                mock.patch.object(self.al, "toggle_favourites", mock.AsyncMock(side_effect=["ok", "ok", "err"])), \
+                mock.patch.object(self.al_user, "toggle_favourites", mock.AsyncMock(side_effect=["ok", "ok", "err"])), \
                 _patch_anilist("_fetch_media_result", mock.AsyncMock(return_value="R")) as fetch, \
                 _patch_anilist("_refresh_media_message", mock.AsyncMock()) as refresh:
             await fav(None, _callback("fav_ANIME_5_42"))
@@ -87,9 +102,9 @@ class TestAniListButtons(unittest.TestCase):
 
     @async_test
     async def test_featured_in_pages_and_switch(self):
-        featured = inspect.unwrap(self.al.featured_in_switch_btn)
+        featured = inspect.unwrap(self.al_info.featured_in_switch_btn)
         with _patch_anilist("_ensure_cached_query", mock.AsyncMock(return_value="q")), \
-                mock.patch.object(self.al, "get_featured_in_lists", mock.AsyncMock(
+                mock.patch.object(self.al_info, "get_featured_in_lists", mock.AsyncMock(
                     side_effect=[(("cap", 40), "pic"), (("cap", 10), "pic"), (False, None)])) as get, \
                 _patch_anilist("_edit_media_safe", mock.AsyncMock()) as edit:
             await featured(None, _callback("lscm_9_1_key_2_True_42"))
@@ -119,34 +134,34 @@ class TestAniListButtons(unittest.TestCase):
         for view, message, override, kind, text in cases:
             with self.subTest(view=view), \
                     _patch_anilist("_ensure_cached_query", mock.AsyncMock(return_value="q")), \
-                    mock.patch.object(self.al, "_staff_lookup", mock.AsyncMock(
+                    mock.patch.object(self.al_staff, "_staff_lookup", mock.AsyncMock(
                         return_value=({**staff, **(override or {})}, True))), \
                     _patch_anilist("_edit_media_safe", mock.AsyncMock()) as edit, \
-                    mock.patch.object(self.al, "edit_caption_safe", mock.AsyncMock()) as caption, \
-                    mock.patch.object(self.al, "edit_text_safe", mock.AsyncMock()) as edit_text:
+                    mock.patch.object(self.al_staff, "edit_caption_safe", mock.AsyncMock()) as caption, \
+                    mock.patch.object(self.al_staff, "edit_text_safe", mock.AsyncMock()) as edit_text:
                 cq = _callback("stf", **message)
-                self.assertTrue(await self.al._show_staff_view(cq, "key", view, 1, 42))
+                self.assertTrue(await self.al_staff._show_staff_view(cq, "key", view, 1, 42))
                 called = {"edit": edit, "caption": caption, "text": edit_text}[kind]
                 args = called.await_args.args
                 self.assertEqual(args[2] if kind == "edit" else args[1], text)
         for lookup, alert in (((None, False), "No data found."),):
             with _patch_anilist("_ensure_cached_query", mock.AsyncMock(return_value="q")), \
-                    mock.patch.object(self.al, "_staff_lookup", mock.AsyncMock(return_value=lookup)):
+                    mock.patch.object(self.al_staff, "_staff_lookup", mock.AsyncMock(return_value=lookup)):
                 cq = _callback("stf")
-                self.assertFalse(await self.al._show_staff_view(cq, "key", "info", 1, 42))
+                self.assertFalse(await self.al_staff._show_staff_view(cq, "key", "info", 1, 42))
                 cq.answer.assert_awaited_once_with(alert, show_alert=True)
         with _patch_anilist("_ensure_cached_query", mock.AsyncMock(return_value=None)):
             cq = _callback("stf")
-            self.assertFalse(await self.al._show_staff_view(cq, "key", "info", 1, 42))
+            self.assertFalse(await self.al_staff._show_staff_view(cq, "key", "info", 1, 42))
 
     @async_test
     async def test_progress_apply_and_plain_steps(self):
-        prog = inspect.unwrap(self.al.progress_btn_cb)
+        prog = inspect.unwrap(self.al_progress.progress_btn_cb)
         info = {"type": "ANIME", "progress": 3, "total": 12, "title": "T", "status": "CURRENT"}
         with _patch_anilist("_resolve_auth_user", mock.AsyncMock(return_value=9)), \
-                mock.patch.object(self.al, "update_media_progress", mock.AsyncMock(side_effect=[{"progress": 4}, None])), \
-                mock.patch.object(self.al, "_redraw_saved_card", mock.AsyncMock(return_value=False)), \
-                mock.patch.object(self.al, "_close_progress_picker", mock.AsyncMock()) as close:
+                mock.patch.object(self.al_progress, "update_media_progress", mock.AsyncMock(side_effect=[{"progress": 4}, None])), \
+                mock.patch.object(self.al_progress, "_redraw_saved_card", mock.AsyncMock(return_value=False)), \
+                mock.patch.object(self.al_progress, "_close_progress_picker", mock.AsyncMock()) as close:
             cq = _callback("progapply_ANIME_5_4_42")
             await prog(None, cq)
             close.assert_awaited_once_with(cq, "Saved: 4")
@@ -156,15 +171,15 @@ class TestAniListButtons(unittest.TestCase):
             cq.answer.assert_awaited_once_with("Failed to update progress.", show_alert=True)
 
         with _patch_anilist("_resolve_auth_user", mock.AsyncMock(return_value=9)), \
-                mock.patch.object(self.al, "get_media_progress", mock.AsyncMock(side_effect=[info, None])), \
-                mock.patch.object(self.al, "edit_text_safe", mock.AsyncMock()) as edit:
+                mock.patch.object(self.al_progress, "get_media_progress", mock.AsyncMock(side_effect=[info, None])), \
+                mock.patch.object(self.al_progress, "edit_text_safe", mock.AsyncMock()) as edit:
             cq = _callback("prog_ANIME_5_40_42")
             await prog(None, cq)
             cq.answer.assert_awaited_once_with("Pending: 12")  # capped at the episode count
             self.assertIn("12", edit.await_args.args[1])
             cq = _callback("prog_ANIME_5_4_42")
             await prog(None, cq)
-            cq.answer.assert_awaited_once_with(self.al._PROGRESS_LOAD_FAILED, show_alert=True)
+            cq.answer.assert_awaited_once_with(self.al_progress._PROGRESS_LOAD_FAILED, show_alert=True)
 
 
 class TestAniListCommon(unittest.TestCase):
@@ -269,8 +284,8 @@ class TestAniListGraphQL(unittest.TestCase):
         auth_users = mock.AsyncMock()
         auth_users.find_one.return_value = {"token": FAKE_BEARER}
         with (
-            mock.patch.object(helper, "get_session", mock.AsyncMock(return_value=session)),
-            mock.patch.object(helper, "AUTH_USERS", auth_users),
+            _patch_helper("get_session", mock.AsyncMock(return_value=session)),
+            _patch_helper("AUTH_USERS", auth_users),
             mock.patch.object(helper.asyncio, "sleep", mock.AsyncMock()) as sleep,
         ):
             result = await helper.query_anilist_graphql("q", {"a": 1}, auth=True, user="5")
@@ -286,7 +301,7 @@ class TestAniListGraphQL(unittest.TestCase):
         responses = [_GraphQLResponse(503, retry_after="soon"), _GraphQLResponse(503, {"errors": ["down"]})]
         session = SimpleNamespace(post=mock.MagicMock(side_effect=responses))
         with (
-            mock.patch.object(helper, "get_session", mock.AsyncMock(return_value=session)),
+            _patch_helper("get_session", mock.AsyncMock(return_value=session)),
             mock.patch.object(helper.asyncio, "sleep", mock.AsyncMock()) as sleep,
         ):
             result = await helper.query_anilist_graphql("q", {}, auth=False, user=5)
